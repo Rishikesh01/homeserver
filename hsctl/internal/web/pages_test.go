@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Rishikesh01/homeserver/hsctl/internal/config"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/itest"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
 )
@@ -62,6 +63,28 @@ func TestPages(t *testing.T) {
 	_, body = d.get("/")
 	if strings.Contains(body, "https://10.0.0.5:8444") {
 		t.Error("the switched-off Nextcloud still has a tile")
+	}
+	// In VPN mode the tiles link the way the page was reached: over the VPN to the apps' VPN names,
+	// on the LAN to their LAN addresses.
+	store := config.NewStore(repo, config.LocalHost{})
+	c := store.Loaded()
+	c.VPN, c.AppDomain = true, "home.example.com"
+	if err := store.Save(c); err != nil {
+		t.Fatal(err)
+	}
+	vpnPage := map[string]string{"Host": "dash.home.example.com", "X-Forwarded-Proto": "https"}
+	for _, tc := range []struct {
+		name      string
+		hdr       map[string]string
+		want, not string
+	}{
+		{"over the VPN", vpnPage, "https://vault.home.example.com", "https://10.0.0.5:8443"},
+		{"on the LAN", nil, "https://10.0.0.5:8443", "https://vault.home.example.com"},
+	} {
+		_, body := d.do("GET", "/", nil, tc.hdr)
+		if !strings.Contains(body, tc.want) || strings.Contains(body, tc.not) {
+			t.Errorf("home page %s: want %s, not %s", tc.name, tc.want, tc.not)
+		}
 	}
 }
 

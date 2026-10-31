@@ -220,6 +220,9 @@ func TestSameOrigin(t *testing.T) {
 		{"referer only, sibling", map[string]string{"Referer": "https://10.0.0.5:8447/x"}, false},
 		{"referer only, own", map[string]string{"Referer": "http://" + host + "/admin"}, true},
 		{"opaque origin", map[string]string{"Origin": "null"}, false},
+		// VPN mode: the dashboard is dash.<app domain>, and its sibling apps live on the same site.
+		{"own page over the VPN", map[string]string{"Origin": "https://dash.home.example.com", "X-Forwarded-Proto": "https", "Host": "dash.home.example.com"}, true},
+		{"sibling app over the VPN", map[string]string{"Origin": "https://vault.home.example.com", "X-Forwarded-Proto": "https", "Host": "dash.home.example.com"}, false},
 		{"no browser headers (curl)", nil, true},
 	}
 	for _, tc := range cases {

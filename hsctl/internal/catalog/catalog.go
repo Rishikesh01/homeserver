@@ -1,6 +1,6 @@
 // Package catalog is the dashboard's list of apps (its tiles): services.json at the repo root, or
-// the built-in defaults. Each app is reached at https://<server-ip>:<HTTPSPort><Path> (Caddy
-// terminates TLS).
+// the built-in defaults. Each app is reached at https://<server-ip>:<HTTPSPort><Path> on the LAN, and
+// in VPN mode also at https://<key>.<app domain><Path> (Caddy terminates TLS either way).
 package catalog
 
 import (
@@ -48,4 +48,10 @@ func Load(path string) []Tile {
 // URL builds the https address a tile links to.
 func (t Tile) URL(ip string) string {
 	return fmt.Sprintf("https://%s:%d%s", ip, t.HTTPSPort, t.Path)
+}
+
+// DomainURL is the tile's address in VPN mode: its own name under the app domain — its key, as
+// caddy/vpn.caddy routes it — e.g. https://vault.home.example.com.
+func (t Tile) DomainURL(domain string) string {
+	return fmt.Sprintf("https://%s.%s%s", t.Key, domain, t.Path)
 }
