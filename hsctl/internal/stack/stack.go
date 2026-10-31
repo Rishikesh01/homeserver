@@ -109,11 +109,17 @@ func (s *Service) Up() error {
 		return err
 	})
 	// Nextcloud only reads NC_TRUSTED_DOMAINS on first install; keep its own list in step with the
-	// server IP so an IP change doesn't lock it behind "untrusted domain". Best-effort: a fresh
-	// Nextcloud may still be installing (and then takes the env value anyway).
+	// server IP (and its VPN name) so a change doesn't lock it behind "untrusted domain".
+	// Best-effort: a fresh Nextcloud may still be installing (and then takes the env value anyway).
 	if !cfg.IsDisabled("nextcloud") {
-		if added, err := s.Provision.EnsureNextcloudTrusts(cfg.ServerIP); err == nil && added {
-			fmt.Fprintf(s.Out, "nextcloud: added %s to its trusted domains\n", cfg.ServerIP)
+		hosts := []string{cfg.ServerIP}
+		if cfg.VPN {
+			hosts = append(hosts, "cloud."+cfg.AppDomain)
+		}
+		for _, h := range hosts {
+			if added, err := s.Provision.EnsureNextcloudTrusts(h); err == nil && added {
+				fmt.Fprintf(s.Out, "nextcloud: added %s to its trusted domains\n", h)
+			}
 		}
 	}
 	fmt.Fprintln(s.Out)

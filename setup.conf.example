@@ -14,7 +14,7 @@
 # Timezone, e.g. Europe/Brussels or Asia/Kolkata. Autodetected if unset.
 #TZ_VAL=Etc/UTC
 
-# Contact email, only used if you ever switch to a real domain + Let's Encrypt.
+# Contact email for Let's Encrypt's expiry notices, used by VPN mode's public certificates.
 #ACME_EMAIL=you@example.com
 
 # The apps aren't published on the LAN — Caddy reaches them by container name over the shared
@@ -33,3 +33,11 @@ VW_SIGNUPS_ALLOWED=true
 # Apps switched off, comma-separated, e.g. pihole,stirling (their data is kept). Pi-hole is
 # opt-in per device either way: nothing on your network uses it until you point a device at it.
 DISABLED_APPS=
+
+# VPN mode: every app also gets its own name under APP_DOMAIN (vault.home.example.com, …), reachable
+# over NetBird only and with a publicly trusted certificate; LAN access stays as it is. It needs a
+# DNS provider API token too, which isn't a setting — see docs/configuration.md (VPN mode).
+#VPN=false
+#APP_DOMAIN=home.example.com
+#DNS_PROVIDER=cloudflare
+#VPN_RANGE=100.64.0.0/10
