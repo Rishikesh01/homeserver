@@ -572,6 +572,14 @@ func safeNext(next string) string {
 // isHTTPS reports whether the browser reached us over TLS, so we only flag the cookie
 // Secure then. Caddy terminates TLS and proxies in plain HTTP, so trust its forwarded
 // header; direct http://host:port access (no TLS) keeps the cookie usable.
+// hostOnly is a Host header without its port.
+func hostOnly(hostport string) string {
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		return h
+	}
+	return hostport
+}
+
 func isHTTPS(r *http.Request) bool {
 	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 }
@@ -595,12 +603,19 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c := s.Settings.Loaded()
+	// The tiles link the way this page was reached, which is the way that works from this device:
+	// to the apps' VPN names when it came over the VPN, to their LAN addresses otherwise.
+	overVPN := c.VPN && strings.EqualFold(hostOnly(r.Host), "dash."+c.AppDomain)
 	var links []serviceLink
 	for _, svc := range catalog.Load(s.Repo.Path(paths.Services)) {
 		if svc.Dir != "" && c.IsDisabled(svc.Dir) {
 			continue
 		}
-		links = append(links, serviceLink{svc.Name, svc.Icon, svc.Desc, svc.URL(c.ServerIP)})
+		u := svc.URL(c.ServerIP)
+		if overVPN {
+			u = svc.DomainURL(c.AppDomain)
+		}
+		links = append(links, serviceLink{svc.Name, svc.Icon, svc.Desc, u})
 	}
 	render(w, homeTmpl, homeData{Cfg: c, Services: links})
 }
