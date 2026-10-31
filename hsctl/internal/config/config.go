@@ -44,7 +44,7 @@ type Settings struct {
 }
 
 // DNSProviders are the DNS providers VPN mode can issue certificates through: the DNS modules
-// compiled into its Caddy image (caddy/dns/Dockerfile).
+// compiled into its Caddy image (caddy/docker-compose.vpn.yml).
 var DNSProviders = []string{"cloudflare"}
 
 // DefaultVPNRange is NetBird's address space (the shared 100.64.0.0/10 block); a NetBird network

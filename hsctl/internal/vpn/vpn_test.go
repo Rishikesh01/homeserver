@@ -16,7 +16,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -25,6 +24,7 @@ import (
 	"github.com/Rishikesh01/homeserver/hsctl/internal/config"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/docker"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/envfile"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/images"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/itest"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/layout"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
@@ -80,6 +80,22 @@ func tlsServer(t *testing.T, name string, notAfter time.Time) (string, *x509.Cer
 	pool := x509.NewCertPool()
 	pool.AddCert(ca)
 	return ln.Addr().String(), pool
+}
+
+// vpnImage is the image VPN mode runs Caddy from: the overlay's pin.
+func vpnImage(t *testing.T) string {
+	t.Helper()
+	pins, err := images.New(paths.Repo{Root: itest.SourceRoot(t)}, nil).Pins()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range pins {
+		if p.Var == "CADDY_DNS_IMAGE" {
+			return p.Default
+		}
+	}
+	t.Fatal("no CADDY_DNS_IMAGE pin")
+	return ""
 }
 
 // dropped reports whether a request failed because the server hung up on it (Caddy's abort), as
@@ -213,6 +229,7 @@ func TestEnableDisable(t *testing.T) {
 	}
 	caddy := repo.Path(layout.Proxy)
 	stock := itest.Image(t, "caddy", "caddy")
+	vpnCaddy := vpnImage(t)
 	if err := dk.Run(caddy, dk.ComposeUpArgs()...); err != nil {
 		t.Fatalf("start Caddy: %v\n%s", err, out.String())
 	}
@@ -301,14 +318,14 @@ func TestEnableDisable(t *testing.T) {
 			return rolledBack(enable(vpn.EnableOptions{AppDomain: domain, Token: token}), "Caddy can't load the VPN configuration", before)
 		}},
 		{"on", func() error {
-			itest.BuildImage(t, filepath.Join(itest.SourceRoot(t), "caddy", "dns"), "hs/caddy-dns:test")
-			pin("hs/caddy-dns:test")
+			itest.Pull(t, vpnCaddy)
+			pin(vpnCaddy)
 			if err := enable(vpn.EnableOptions{AppDomain: domain, Token: token}); err != nil {
 				return err
 			}
 			kv := itest.ReadFile(repo.Path("caddy/.env"))
 			switch {
-			case dk.ContainerImage("caddy") != "hs/caddy-dns:test":
+			case dk.ContainerImage("caddy") != vpnCaddy:
 				return fmt.Errorf("Caddy runs %s", dk.ContainerImage("caddy"))
 			case !strings.Contains(kv, "COMPOSE_FILE="+layout.VPNComposeFiles) || !strings.Contains(kv, "APP_DOMAIN="+domain) ||
 				!strings.Contains(kv, "CF_API_TOKEN="+token):
