@@ -21,6 +21,7 @@ import (
 	"github.com/Rishikesh01/homeserver/hsctl/internal/stack"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/sysinfo"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/updates"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/vpn"
 	"github.com/spf13/cobra"
 )
 
@@ -43,6 +44,7 @@ type app struct {
 	sysinfo *sysinfo.Service
 	updates *updates.Checker
 	images  *images.Checker
+	vpn     *vpn.Service
 }
 
 func newApp(repo paths.Repo) *app {
@@ -65,6 +67,7 @@ func newApp(repo paths.Repo) *app {
 	a.sysinfo = sysinfo.New(a.devices, root, a.backupDisk)
 	a.updates = updates.New(repo, a.docker, reg, a.stack.ContainerNames, a.term)
 	a.images = images.New(repo, reg)
+	a.vpn = vpn.New(repo, a.store, a.prov, a.docker)
 	return a
 }
 
