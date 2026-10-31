@@ -1,0 +1,19 @@
+# VPN mode's additions to Caddy, layered on docker-compose.yml. Compose reads COMPOSE_FILE from
+# this folder's .env, and VPN mode sets it there to docker-compose.yml:docker-compose.vpn.yml — so
+# every `docker compose` run in this folder, hsctl's and your own, picks this up, and switching VPN
+# mode off is just dropping that line. LAN mode never sees this file.
+services:
+  caddy:
+    # Stock Caddy plus the Cloudflare DNS module, which the public certificates for the VPN-only
+    # names need (see dns/Dockerfile). The same Caddy release as the stock pin; CI publishes it.
+    image: ${CADDY_DNS_IMAGE:-ghcr.io/rishikesh01/homeserver-caddy:2.11.7.1}
+    environment:
+      # The apps live at <app>.APP_DOMAIN, e.g. vault.home.example.com.
+      APP_DOMAIN: ${APP_DOMAIN}
+      # A Cloudflare API token allowed to edit DNS in APP_DOMAIN's zone — used only to write the
+      # temporary _acme-challenge TXT record when a certificate is issued or renewed.
+      CF_API_TOKEN: ${CF_API_TOKEN}
+      # The addresses NetBird gives peers. Requests from anywhere else are dropped.
+      VPN_RANGE: ${VPN_RANGE:-100.64.0.0/10}
+    volumes:
+      - ./vpn.caddy:/etc/caddy/sites.d/vpn.caddy:ro

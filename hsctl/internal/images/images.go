@@ -91,36 +91,57 @@ func New(repo paths.Repo, reg Registry) *Checker {
 	return &Checker{Repo: repo, Registry: reg, Out: os.Stdout, Err: os.Stderr}
 }
 
-// Pins lists every image pinned by a service's compose file, in path order, resolved against that
-// service's .env override (if any). It reads the files rather than asking Docker, so it reports
-// what the repo + local overrides declare even when nothing is running.
-func (c *Checker) Pins() ([]Pin, error) {
-	files, err := filepath.Glob(c.Repo.Path("*", "docker-compose.yml"))
+// ComposeFiles lists a service folder's compose files: docker-compose.yml first, then its overlays
+// (docker-compose.<mode>.yml, like Caddy's docker-compose.vpn.yml) in name order. An overlay's pins
+// count whether or not its mode is on, so a mode nobody has switched on yet still gets its images
+// checked, and one in use gets its updates.
+func ComposeFiles(dir string) ([]string, error) {
+	overlays, err := filepath.Glob(filepath.Join(dir, "docker-compose.*.yml"))
 	if err != nil {
 		return nil, err
 	}
-	sort.Strings(files)
+	sort.Strings(overlays)
+	return append([]string{filepath.Join(dir, "docker-compose.yml")}, overlays...), nil
+}
+
+// Pins lists every image pinned by a service's compose files, in path order (each folder's
+// docker-compose.yml, then its overlays), resolved against that service's .env override (if any).
+// It reads the files rather than asking Docker, so it reports what the repo + local overrides
+// declare even when nothing is running.
+func (c *Checker) Pins() ([]Pin, error) {
+	bases, err := filepath.Glob(c.Repo.Path("*", "docker-compose.yml"))
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(bases)
 	var pins []Pin
-	for _, f := range files {
-		data, err := os.ReadFile(f)
-		if err != nil {
-			return nil, err
-		}
-		rel, err := filepath.Rel(c.Repo.Root, f)
-		if err != nil {
-			rel = f
-		}
-		env, err := envfile.Read(filepath.Join(filepath.Dir(f), ".env"))
+	for _, base := range bases {
+		dir := filepath.Dir(base)
+		env, err := envfile.Read(filepath.Join(dir, ".env"))
 		if err != nil {
 			env = nil // no .env (or unreadable) — the compose defaults apply
 		}
-		for _, line := range strings.Split(string(data), "\n") {
-			varName, def, ok := ParseComposeImage(line)
-			if !ok {
-				continue
+		files, err := ComposeFiles(dir)
+		if err != nil {
+			return nil, err
+		}
+		for _, f := range files {
+			data, err := os.ReadFile(f)
+			if err != nil {
+				return nil, err
 			}
-			if ref := EffectiveRef(varName, def, env); ref != "" {
-				pins = append(pins, Pin{File: rel, Var: varName, Default: def, Image: ref})
+			rel, err := filepath.Rel(c.Repo.Root, f)
+			if err != nil {
+				rel = f
+			}
+			for _, line := range strings.Split(string(data), "\n") {
+				varName, def, ok := ParseComposeImage(line)
+				if !ok {
+					continue
+				}
+				if ref := EffectiveRef(varName, def, env); ref != "" {
+					pins = append(pins, Pin{File: rel, Var: varName, Default: def, Image: ref})
+				}
 			}
 		}
 	}

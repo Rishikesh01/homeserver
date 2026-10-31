@@ -369,17 +369,28 @@ func (c *Checker) Apply(statuses []Status, targets []string, yes bool) error {
 		}
 		svc := layout.FolderFor(st.Container)
 		dir := c.Repo.Path(svc)
-		data, err := os.ReadFile(filepath.Join(dir, "docker-compose.yml"))
+		// The running image can come from an overlay (Caddy's VPN-mode image is pinned in
+		// docker-compose.vpn.yml), so look for its pin in every compose file of the folder.
+		files, err := images.ComposeFiles(dir)
 		if err != nil {
 			return err
+		}
+		var compose strings.Builder
+		for _, f := range files {
+			data, err := os.ReadFile(f)
+			if err != nil {
+				return err
+			}
+			compose.Write(data)
+			compose.WriteByte('\n')
 		}
 		env, err := envfile.Read(filepath.Join(dir, ".env"))
 		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		varName, err := PinVarFor(string(data), env, st.Image)
+		varName, err := PinVarFor(compose.String(), env, st.Image)
 		if err != nil {
-			return fmt.Errorf("%s: %w", filepath.Join(svc, "docker-compose.yml"), err)
+			return fmt.Errorf("%s compose files: %w", svc, err)
 		}
 		newRef := registry.Retag(st.Image, st.Newer)
 		if err := envfile.Upsert(filepath.Join(dir, ".env"), varName, newRef); err != nil {
