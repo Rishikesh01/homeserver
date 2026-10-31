@@ -238,8 +238,12 @@ func (s *Service) Apply(c config.Settings) ([]string, error) {
 	// Switched off, the overlay goes and the VPN values stay, so switching back on needs nothing
 	// re-entered. (The DNS token is a secret: `hsctl vpn enable` writes it, never this.)
 	if c.VPN {
+		files := layout.VPNComposeFiles
+		if fsutil.Exists(s.Repo.Path(layout.Proxy, layout.ComposeOverride)) {
+			files += ":" + layout.ComposeOverride
+		}
 		steps = append(steps,
-			step{"caddy/.env", "COMPOSE_FILE", layout.VPNComposeFiles},
+			step{"caddy/.env", "COMPOSE_FILE", files},
 			step{"caddy/.env", "APP_DOMAIN", c.AppDomain},
 			step{"caddy/.env", "VPN_RANGE", c.VPNRange})
 	} else if cur, ok := caddy["COMPOSE_FILE"]; ok {

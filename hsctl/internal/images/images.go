@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/envfile"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/layout"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/registry"
 )
@@ -94,14 +95,21 @@ func New(repo paths.Repo, reg Registry) *Checker {
 // ComposeFiles lists a service folder's compose files: docker-compose.yml first, then its overlays
 // (docker-compose.<mode>.yml, like Caddy's docker-compose.vpn.yml) in name order. An overlay's pins
 // count whether or not its mode is on, so a mode nobody has switched on yet still gets its images
-// checked, and one in use gets its updates.
+// checked, and one in use gets its updates. docker-compose.override.yml isn't one of them: it's the
+// admin's own local change, not a pin the repo ships.
 func ComposeFiles(dir string) ([]string, error) {
-	overlays, err := filepath.Glob(filepath.Join(dir, "docker-compose.*.yml"))
+	matches, err := filepath.Glob(filepath.Join(dir, "docker-compose.*.yml"))
 	if err != nil {
 		return nil, err
 	}
-	sort.Strings(overlays)
-	return append([]string{filepath.Join(dir, "docker-compose.yml")}, overlays...), nil
+	sort.Strings(matches)
+	files := []string{filepath.Join(dir, "docker-compose.yml")}
+	for _, m := range matches {
+		if filepath.Base(m) != layout.ComposeOverride {
+			files = append(files, m)
+		}
+	}
+	return files, nil
 }
 
 // Pins lists every image pinned by a service's compose files, in path order (each folder's

@@ -111,11 +111,12 @@ func TestPins(t *testing.T) {
 			{File: "nextcloud/docker-compose.yml", Var: "NEXTCLOUD_IMAGE", Default: "nextcloud:35.0.2-apache", Image: "nextcloud:35.0.3-apache"},
 		}},
 		// An overlay's pin counts whether or not its mode is on, after the folder's own file, and
-		// the folder's .env overrides it like any other.
+		// the folder's .env overrides it like any other. The admin's own override file isn't a pin.
 		{"overlay files", map[string]string{
-			"caddy/docker-compose.yml":     "services:\n  caddy:\n    image: ${CADDY_IMAGE:-caddy:2.11.7-alpine}\n",
-			"caddy/docker-compose.vpn.yml": "services:\n  caddy:\n    image: ${CADDY_DNS_IMAGE:-ghcr.io/x/caddy:2.11.7.1}\n",
-			"caddy/.env":                   "CADDY_DNS_IMAGE=ghcr.io/x/caddy:2.11.7.2\n",
+			"caddy/docker-compose.yml":          "services:\n  caddy:\n    image: ${CADDY_IMAGE:-caddy:2.11.7-alpine}\n",
+			"caddy/docker-compose.vpn.yml":      "services:\n  caddy:\n    image: ${CADDY_DNS_IMAGE:-ghcr.io/x/caddy:2.11.7.1}\n",
+			"caddy/docker-compose.override.yml": "services:\n  caddy:\n    image: busybox:1.37.0\n",
+			"caddy/.env":                        "CADDY_DNS_IMAGE=ghcr.io/x/caddy:2.11.7.2\n",
 		}, []images.Pin{
 			{File: "caddy/docker-compose.yml", Var: "CADDY_IMAGE", Default: "caddy:2.11.7-alpine", Image: "caddy:2.11.7-alpine"},
 			{File: "caddy/docker-compose.vpn.yml", Var: "CADDY_DNS_IMAGE", Default: "ghcr.io/x/caddy:2.11.7.1", Image: "ghcr.io/x/caddy:2.11.7.2"},

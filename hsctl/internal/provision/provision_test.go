@@ -369,3 +369,36 @@ func TestNextcloudTrust(t *testing.T) {
 		t.Errorf("TrustNextcloudIP: %q; trusted_domains now %q", out.String(), got)
 	}
 }
+
+// TestVPNKeepsOverride: compose merges docker-compose.override.yml by itself only while COMPOSE_FILE
+// is unset, so VPN mode names a local Caddy override too — and only when there is one.
+func TestVPNKeepsOverride(t *testing.T) {
+	cases := []struct {
+		name     string
+		override bool
+		want     string
+	}{
+		{"no override", false, "docker-compose.yml:docker-compose.vpn.yml"},
+		{"a local override", true, "docker-compose.yml:docker-compose.vpn.yml:docker-compose.override.yml"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := itest.Checkout(t)
+			s, _ := newService(t, repo)
+			if _, err := s.Generate(base, false); err != nil {
+				t.Fatal(err)
+			}
+			if tc.override {
+				itest.WriteFile(t, repo.Root, "caddy/docker-compose.override.yml", "services: {}\n")
+			}
+			c := base
+			c.VPN, c.AppDomain, c.VPNRange = true, "home.example.com", "100.64.0.0/10"
+			if _, err := s.Apply(c); err != nil {
+				t.Fatal(err)
+			}
+			if got := env(t, repo, "caddy/.env")["COMPOSE_FILE"]; got != tc.want {
+				t.Errorf("COMPOSE_FILE = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

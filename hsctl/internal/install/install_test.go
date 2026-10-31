@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/config"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/docker"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/envfile"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/install"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/itest"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
@@ -265,6 +267,15 @@ func TestUninstall(t *testing.T) {
 				itest.WriteFile(t, repo.Root, svc+"/docker-compose.override.yml",
 					"services:\n  "+svc+":\n    image: "+itest.Busybox+"\n    command: [\"sleep\", \"3600\"]\n    healthcheck: {disable: true}\n")
 			}
+			// VPN mode's Caddy, switched off: no compose run includes its overlay any more, yet its image
+			// is still on disk.
+			vpnCaddy := "hs/caddy-dns:" + itest.Name("uninstall")
+			itest.Pull(t, itest.Busybox) // an earlier case's uninstall removed it
+			itest.Docker(t, "tag", itest.Busybox, vpnCaddy)
+			t.Cleanup(func() { _ = exec.Command("docker", "rmi", vpnCaddy).Run() })
+			if err := envfile.Set(repo.Path("caddy/.env"), "CADDY_DNS_IMAGE", vpnCaddy); err != nil {
+				t.Fatal(err)
+			}
 			dk := docker.New(repo.Root)
 			if err := dk.EnsureNetwork("homeserver-edge"); err != nil {
 				t.Fatal(err)
@@ -298,6 +309,7 @@ func TestUninstall(t *testing.T) {
 				want bool
 			}{
 				{"Caddy container", itest.DockerOK("inspect", "caddy"), false},
+				{"switched-off VPN Caddy image", itest.DockerOK("image", "inspect", vpnCaddy), false},
 				{"Vaultwarden container", itest.DockerOK("inspect", "vaultwarden"), false},
 				{"edge network", itest.DockerOK("network", "inspect", "homeserver-edge"), false},
 				{"unit file", fileExists(filepath.Join(install.UnitDir, "hsctl-ui.service")), false},
