@@ -4,9 +4,11 @@
 # mode off is just dropping that line. LAN mode never sees this file.
 services:
   caddy:
-    # Stock Caddy plus the Cloudflare DNS module, which the public certificates for the VPN-only
-    # names need (see dns/Dockerfile). The same Caddy release as the stock pin; CI publishes it.
-    image: ${CADDY_DNS_IMAGE:-ghcr.io/rishikesh01/homeserver-caddy:2.11.7.1}
+    # The public certificates for the VPN-only names need the DNS-01 challenge, and stock Caddy ships
+    # no DNS provider modules. This is the same Caddy release as the stock pin with the Cloudflare
+    # module compiled in — caddybuilds' automated build (github.com/CaddyBuilds/caddy-cloudflare),
+    # pinned by tag like every other image here.
+    image: ${CADDY_DNS_IMAGE:-ghcr.io/caddybuilds/caddy-cloudflare:2.11.7-alpine}
     environment:
       # The apps live at <app>.APP_DOMAIN, e.g. vault.home.example.com.
       APP_DOMAIN: ${APP_DOMAIN}

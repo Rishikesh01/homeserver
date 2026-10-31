@@ -114,12 +114,12 @@ func TestPins(t *testing.T) {
 		// the folder's .env overrides it like any other. The admin's own override file isn't a pin.
 		{"overlay files", map[string]string{
 			"caddy/docker-compose.yml":          "services:\n  caddy:\n    image: ${CADDY_IMAGE:-caddy:2.11.7-alpine}\n",
-			"caddy/docker-compose.vpn.yml":      "services:\n  caddy:\n    image: ${CADDY_DNS_IMAGE:-ghcr.io/x/caddy:2.11.7.1}\n",
+			"caddy/docker-compose.vpn.yml":      "services:\n  caddy:\n    image: ${CADDY_DNS_IMAGE:-ghcr.io/x/caddy-dns:2.11.7-alpine}\n",
 			"caddy/docker-compose.override.yml": "services:\n  caddy:\n    image: busybox:1.37.0\n",
-			"caddy/.env":                        "CADDY_DNS_IMAGE=ghcr.io/x/caddy:2.11.7.2\n",
+			"caddy/.env":                        "CADDY_DNS_IMAGE=ghcr.io/x/caddy-dns:2.11.8-alpine\n",
 		}, []images.Pin{
 			{File: "caddy/docker-compose.yml", Var: "CADDY_IMAGE", Default: "caddy:2.11.7-alpine", Image: "caddy:2.11.7-alpine"},
-			{File: "caddy/docker-compose.vpn.yml", Var: "CADDY_DNS_IMAGE", Default: "ghcr.io/x/caddy:2.11.7.1", Image: "ghcr.io/x/caddy:2.11.7.2"},
+			{File: "caddy/docker-compose.vpn.yml", Var: "CADDY_DNS_IMAGE", Default: "ghcr.io/x/caddy-dns:2.11.7-alpine", Image: "ghcr.io/x/caddy-dns:2.11.8-alpine"},
 		}},
 	}
 	for _, tc := range cases {
@@ -204,11 +204,9 @@ func TestCheck(t *testing.T) {
 }
 
 // TestVPNCaddyImage: VPN mode's Caddy is the stock pin's release with one module compiled in, so the
-// two pins have to move together: the overlay pins the tag CI publishes (caddy/dns/tag), and that tag
-// and the Dockerfile's base are both the stock pin's Caddy version.
+// two pins move together — same tag.
 func TestVPNCaddyImage(t *testing.T) {
-	root := itest.SourceRoot(t)
-	pins, err := images.New(paths.Repo{Root: root}, nil).Pins()
+	pins, err := images.New(paths.Repo{Root: itest.SourceRoot(t)}, nil).Pins()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,29 +218,7 @@ func TestVPNCaddyImage(t *testing.T) {
 	if stock.Default == "" || dns.Default == "" {
 		t.Fatalf("missing a Caddy pin: stock %+v, VPN %+v", stock, dns)
 	}
-	stockVersion := strings.TrimSuffix(registry.Tag(stock.Default), "-alpine")
-	tag := strings.TrimSpace(itest.ReadFile(filepath.Join(root, "caddy", "dns", "tag")))
-	tagVersion := tag
-	if i := strings.LastIndex(tag, "."); i > 0 {
-		tagVersion = tag[:i]
-	}
-	dockerfileVersion := ""
-	for _, line := range strings.Split(itest.ReadFile(filepath.Join(root, "caddy", "dns", "Dockerfile")), "\n") {
-		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "ARG CADDY_VERSION="); ok {
-			dockerfileVersion = v
-		}
-	}
-	cases := []struct {
-		name      string
-		got, want string
-	}{
-		{"the overlay pins the tag CI publishes", registry.Tag(dns.Default), tag},
-		{"that tag is the stock release plus a build number", tagVersion, stockVersion},
-		{"the Dockerfile builds the stock release", dockerfileVersion, stockVersion},
-	}
-	for _, tc := range cases {
-		if tc.got != tc.want {
-			t.Errorf("%s: got %q, want %q", tc.name, tc.got, tc.want)
-		}
+	if registry.Tag(dns.Default) != registry.Tag(stock.Default) {
+		t.Errorf("VPN mode's Caddy is %s, the stock one %s — not the same release", dns.Default, stock.Default)
 	}
 }

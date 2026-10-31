@@ -18,7 +18,7 @@ const AdminUID, AdminGID = 1000, 1000
 var stackFiles = []string{
 	"services.json", "ONBOARDING.md", "setup.conf.example", "backup.conf.example",
 	"caddy/docker-compose.yml", "caddy/Caddyfile", "caddy/.env.example",
-	"caddy/docker-compose.vpn.yml", "caddy/vpn.caddy", "caddy/dns/Dockerfile", "caddy/dns/tag",
+	"caddy/docker-compose.vpn.yml", "caddy/vpn.caddy",
 	"vaultwarden/docker-compose.yml", "vaultwarden/.env.example",
 	"nextcloud/docker-compose.yml", "nextcloud/.env.example",
 	"pihole/docker-compose.yml", "pihole/.env.example", "pihole/custom.list.example",

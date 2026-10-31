@@ -100,8 +100,8 @@ peers — and Caddy drops any request to them that doesn't come from a NetBird a
 
 They carry **publicly trusted certificates**, so no device installs a CA for them: one Let's Encrypt
 wildcard certificate for `*.APP_DOMAIN`, proved through the DNS-01 challenge. That needs a DNS
-module stock Caddy doesn't ship, so VPN mode runs `ghcr.io/rishikesh01/homeserver-caddy` — the
-same Caddy release with the Cloudflare module compiled in (`caddy/dns/`).
+module stock Caddy doesn't ship, so VPN mode runs `ghcr.io/caddybuilds/caddy-cloudflare` — the
+same Caddy release with the Cloudflare module compiled in, pinned by tag like every other image.
 
 What switches it on is one line in `caddy/.env`, which compose reads for every run in that folder:
 
