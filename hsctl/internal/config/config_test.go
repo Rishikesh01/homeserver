@@ -59,16 +59,19 @@ func TestStore(t *testing.T) {
 		want func(config.Settings) bool
 	}{
 		{"defaults", nil, nil, func(c config.Settings) bool {
-			return c.ServerIP == h.IP() && c.UIPort == 8088 && c.TZ == h.Timezone() && c.PiholeDNSBind == "0.0.0.0" && c.VWSignupsAllowed
+			return c.ServerIP == h.IP() && c.UIPort == 8088 && c.TZ == h.Timezone() && c.PiholeDNSBind == "0.0.0.0" && c.VWSignupsAllowed &&
+				!c.VPN && c.AppDomain == "" && c.DNSProvider == "cloudflare" && c.VPNRange == "100.64.0.0/10"
 		}},
 		{"busy ports skipped", []int{8088, 8089}, nil, func(c config.Settings) bool { return c.UIPort == 8090 }},
 		{"resolver on :53 binds Pi-hole to the IP", []int{53}, nil, func(c config.Settings) bool { return c.PiholeDNSBind == h.IP() }},
 		{"every field survives", nil, func(c *config.Settings) {
 			*c = config.Settings{ServerIP: "10.0.0.9", TZ: "Asia/Kolkata", ACMEEmail: "me@example.com", UIPort: 9000,
-				PiholeDNSBind: "10.0.0.9", VWSignupsAllowed: false, DisabledApps: []string{"stirling", "it-tools"}}
+				PiholeDNSBind: "10.0.0.9", VWSignupsAllowed: false, DisabledApps: []string{"stirling", "it-tools"},
+				VPN: true, AppDomain: "home.example.com", DNSProvider: "cloudflare", VPNRange: "100.70.0.0/16"}
 		}, func(c config.Settings) bool {
 			return c.ServerIP == "10.0.0.9" && c.TZ == "Asia/Kolkata" && c.ACMEEmail == "me@example.com" && c.UIPort == 9000 &&
-				c.PiholeDNSBind == "10.0.0.9" && !c.VWSignupsAllowed && slices.Equal(c.DisabledApps, []string{"stirling", "it-tools"})
+				c.PiholeDNSBind == "10.0.0.9" && !c.VWSignupsAllowed && slices.Equal(c.DisabledApps, []string{"stirling", "it-tools"}) &&
+				c.VPN && c.AppDomain == "home.example.com" && c.DNSProvider == "cloudflare" && c.VPNRange == "100.70.0.0/16"
 		}},
 	}
 	for _, tc := range cases {
@@ -92,11 +95,13 @@ func TestStore(t *testing.T) {
 	}
 }
 
-// TestOverlays: settings follow the deployed .env files (so they match a running stack), and a
-// saved setup.conf — the admin's next values — wins over both.
+// TestOverlays: settings follow the deployed .env files (so they match a running stack) — VPN mode
+// is on exactly when Caddy's compose run includes its overlay — and a saved setup.conf, the admin's
+// next values, wins over both.
 func TestOverlays(t *testing.T) {
 	deployed := map[string]string{
-		"caddy/.env":       "SERVER_IP=10.0.0.5\nACME_EMAIL=ops@example.com\nHOME_UPSTREAM=host.docker.internal:8099\n",
+		"caddy/.env": "SERVER_IP=10.0.0.5\nACME_EMAIL=ops@example.com\nHOME_UPSTREAM=host.docker.internal:8099\n" +
+			"COMPOSE_FILE=docker-compose.yml:docker-compose.vpn.yml\nAPP_DOMAIN=home.example.com\nVPN_RANGE=100.70.0.0/16\n",
 		"vaultwarden/.env": "VW_SIGNUPS_ALLOWED=false\n",
 		"pihole/.env":      "TZ=Europe/Berlin\nPIHOLE_DNS_BIND=10.0.0.5\n",
 	}
@@ -106,10 +111,13 @@ func TestOverlays(t *testing.T) {
 		want      config.Settings
 	}{
 		{"from the deployed .env files", "", config.Settings{ServerIP: "10.0.0.5", TZ: "Europe/Berlin", ACMEEmail: "ops@example.com",
-			UIPort: 8099, PiholeDNSBind: "10.0.0.5", VWSignupsAllowed: false}},
-		{"setup.conf wins", "SERVER_IP=10.0.0.9\nTZ_VAL=Asia/Kolkata\nUI_PORT=9000\nVW_SIGNUPS_ALLOWED=true\nPIHOLE_DNS_BIND=\nDISABLED_APPS=pihole, stirling\n",
+			UIPort: 8099, PiholeDNSBind: "10.0.0.5", VWSignupsAllowed: false,
+			VPN: true, AppDomain: "home.example.com", DNSProvider: "cloudflare", VPNRange: "100.70.0.0/16"}},
+		{"setup.conf wins", "SERVER_IP=10.0.0.9\nTZ_VAL=Asia/Kolkata\nUI_PORT=9000\nVW_SIGNUPS_ALLOWED=true\nPIHOLE_DNS_BIND=\nDISABLED_APPS=pihole, stirling\n" +
+			"VPN=false\nAPP_DOMAIN=int.example.org\n",
 			config.Settings{ServerIP: "10.0.0.9", TZ: "Asia/Kolkata", ACMEEmail: "ops@example.com", UIPort: 9000,
-				PiholeDNSBind: "0.0.0.0", VWSignupsAllowed: true, DisabledApps: []string{"pihole", "stirling"}}},
+				PiholeDNSBind: "0.0.0.0", VWSignupsAllowed: true, DisabledApps: []string{"pihole", "stirling"},
+				VPN: false, AppDomain: "int.example.org", DNSProvider: "cloudflare", VPNRange: "100.70.0.0/16"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -196,7 +204,8 @@ func TestApps(t *testing.T) {
 
 // TestValidate refuses each kind of bad value before anything is written, naming every problem.
 func TestValidate(t *testing.T) {
-	good := config.Settings{ServerIP: "10.0.0.5", TZ: "Etc/UTC", UIPort: 8088, PiholeDNSBind: "0.0.0.0"}
+	good := config.Settings{ServerIP: "10.0.0.5", TZ: "Etc/UTC", UIPort: 8088, PiholeDNSBind: "0.0.0.0",
+		DNSProvider: "cloudflare", VPNRange: "100.64.0.0/10"}
 	cases := []struct {
 		name string
 		edit func(*config.Settings)
@@ -211,6 +220,19 @@ func TestValidate(t *testing.T) {
 		{"bad bind", func(c *config.Settings) { c.PiholeDNSBind = "x" }, []string{`"x" isn't an IPv4 address`}},
 		{"unknown app", func(c *config.Settings) { c.DisabledApps = []string{"nope"} }, []string{`unknown app "nope"`}},
 		{"several at once", func(c *config.Settings) { c.ServerIP, c.TZ = "x", "y" }, []string{`"x" isn't`, `"y" isn't`}},
+		{"vpn", func(c *config.Settings) { c.VPN, c.AppDomain = true, "home.example.com" }, nil},
+		{"vpn without a domain", func(c *config.Settings) { c.VPN = true }, []string{`"" isn't a domain name`}},
+		{"vpn domain with a scheme", func(c *config.Settings) { c.VPN, c.AppDomain = true, "https://home.example.com" }, []string{"isn't a domain name"}},
+		{"vpn domain in capitals", func(c *config.Settings) { c.VPN, c.AppDomain = true, "Home.Example.com" }, []string{"isn't a domain name"}},
+		{"vpn domain that's one label", func(c *config.Settings) { c.VPN, c.AppDomain = true, "home" }, []string{"isn't a domain name"}},
+		{"vpn domain that's an IP", func(c *config.Settings) { c.VPN, c.AppDomain = true, "10.0.0.5" }, []string{"isn't a domain name"}},
+		{"vpn domain with a wildcard", func(c *config.Settings) { c.VPN, c.AppDomain = true, "*.example.com" }, []string{"isn't a domain name"}},
+		{"vpn label edge hyphen", func(c *config.Settings) { c.VPN, c.AppDomain = true, "home-.example.com" }, []string{"isn't a domain name"}},
+		{"unknown dns provider", func(c *config.Settings) { c.VPN, c.AppDomain, c.DNSProvider = true, "home.example.com", "route53" },
+			[]string{`unknown DNS provider "route53"`}},
+		{"bad vpn range", func(c *config.Settings) { c.VPN, c.AppDomain, c.VPNRange = true, "home.example.com", "100.64.0.0" },
+			[]string{`"100.64.0.0" isn't an IPv4 network`}},
+		{"vpn off keeps old values unchecked", func(c *config.Settings) { c.AppDomain, c.VPNRange = "junk", "junk" }, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -251,6 +273,30 @@ func TestParsers(t *testing.T) {
 	for _, tc := range cases {
 		if tc.got != tc.want {
 			t.Errorf("%s = %v, want %v", tc.name, tc.got, tc.want)
+		}
+	}
+}
+
+// TestValidDNSToken: a token Caddy's DNS module would refuse — which takes every site down with it —
+// is refused first, with the module's own patterns.
+func TestValidDNSToken(t *testing.T) {
+	cases := []struct {
+		name, provider, token string
+		ok                    bool
+	}{
+		{"classic token", "cloudflare", "abcdefghijklmnopqrstuvwxyz0123456789ABCD", true},
+		{"user token", "cloudflare", "cfut_abcdefghijklmnopqrstuvwxyz0123456789", true},
+		{"account token", "cloudflare", "cfat_abcdefghijklmnopqrstuvwxyz0123456789", true},
+		{"too short", "cloudflare", "abc123", false},
+		{"quoted", "cloudflare", `"abcdefghijklmnopqrstuvwxyz0123456789ABCD"`, false},
+		{"a placeholder", "cloudflare", "{env.CF_API_TOKEN}", false},
+		{"trailing newline", "cloudflare", "abcdefghijklmnopqrstuvwxyz0123456789ABCD\n", false},
+		{"empty", "cloudflare", "", false},
+		{"unknown provider", "route53", "abcdefghijklmnopqrstuvwxyz0123456789ABCD", false},
+	}
+	for _, tc := range cases {
+		if err := config.ValidDNSToken(tc.provider, tc.token); (err == nil) != tc.ok {
+			t.Errorf("%s: ValidDNSToken = %v, want ok=%v", tc.name, err, tc.ok)
 		}
 	}
 }

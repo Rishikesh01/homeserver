@@ -28,6 +28,18 @@ var ComposeProjects = []string{"caddy", "vaultwarden", "nextcloud", "pihole", "s
 // by its container name over this network, so the apps expose no plaintext HTTP on the LAN.
 const EdgeNetwork = "homeserver-edge"
 
+// VPNOverlay is Caddy's VPN-mode compose overlay (the image with the DNS module, the VPN sites).
+// VPN mode switches it on by naming it in caddy/.env's COMPOSE_FILE — VPNComposeFiles — which
+// compose reads for every run in that folder.
+const (
+	VPNOverlay      = "docker-compose.vpn.yml"
+	VPNComposeFiles = "docker-compose.yml:" + VPNOverlay
+)
+
+// VPNHosts are the names VPN mode serves under the app domain, as caddy/vpn.caddy routes them:
+// the dashboard, then each app's tile key (services.json).
+var VPNHosts = []string{"dash", "vault", "cloud", "pihole", "pdf", "tools", "image"}
+
 // The apps whose data needs special care in a backup.
 const (
 	Vaultwarden       = "vaultwarden"         // container

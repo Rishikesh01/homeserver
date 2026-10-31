@@ -93,8 +93,17 @@ func TestGenerate(t *testing.T) {
 	}
 }
 
+// vpnDeployed are the .env values of a stack running in VPN mode under home.example.com.
+var vpnDeployed = map[string]string{
+	"caddy/.env:COMPOSE_FILE":           "docker-compose.yml:docker-compose.vpn.yml",
+	"caddy/.env:APP_DOMAIN":             "home.example.com",
+	"vaultwarden/.env:VW_DOMAIN":        "https://vault.home.example.com",
+	"nextcloud/.env:NC_TRUSTED_DOMAINS": "10.0.0.5 cloud.home.example.com",
+}
+
 // TestRerunAppliesSettings: running setup again with new settings reaches the existing .env files
 // (non-secret keys only, hand-set values left alone), reports each change and keeps every secret.
+// VPN mode switches Caddy's overlay on and off and moves the addresses hsctl gave the apps.
 func TestRerunAppliesSettings(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -122,6 +131,26 @@ func TestRerunAppliesSettings(t *testing.T) {
 			"nextcloud/.env:NC_TRUSTED_DOMAINS": "cloud.example.com 10.0.0.9",
 			"caddy/.env:HOME_UPSTREAM":          "dashboard:8088",
 		}},
+		{"vpn on", nil, func(c *config.Settings) { c.VPN, c.AppDomain, c.VPNRange = true, "home.example.com", "100.64.0.0/10" }, map[string]string{
+			"caddy/.env:COMPOSE_FILE":           "docker-compose.yml:docker-compose.vpn.yml",
+			"caddy/.env:APP_DOMAIN":             "home.example.com",
+			"caddy/.env:VPN_RANGE":              "100.64.0.0/10",
+			"vaultwarden/.env:VW_DOMAIN":        "https://vault.home.example.com",
+			"nextcloud/.env:NC_TRUSTED_DOMAINS": "10.0.0.5 cloud.home.example.com",
+		}},
+		{"vpn off again keeps the domain for next time", vpnDeployed, func(c *config.Settings) {}, map[string]string{
+			"caddy/.env:COMPOSE_FILE":    "",
+			"caddy/.env:APP_DOMAIN":      "home.example.com",
+			"vaultwarden/.env:VW_DOMAIN": "https://10.0.0.5:8443",
+		}},
+		{"new app domain", vpnDeployed, func(c *config.Settings) { c.VPN, c.AppDomain, c.VPNRange = true, "int.example.org", "100.64.0.0/10" }, map[string]string{
+			"caddy/.env:APP_DOMAIN":             "int.example.org",
+			"vaultwarden/.env:VW_DOMAIN":        "https://vault.int.example.org",
+			"nextcloud/.env:NC_TRUSTED_DOMAINS": "10.0.0.5 cloud.int.example.org",
+		}},
+		{"vpn keeps a hand-set vault address", map[string]string{"vaultwarden/.env:VW_DOMAIN": "https://pw.example.net"},
+			func(c *config.Settings) { c.VPN, c.AppDomain, c.VPNRange = true, "home.example.com", "100.64.0.0/10" },
+			map[string]string{"vaultwarden/.env:VW_DOMAIN": "https://pw.example.net"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

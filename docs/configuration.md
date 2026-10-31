@@ -37,11 +37,15 @@ comments on their own lines (an inline `# …` after a value is ignored, as in a
 |-----|---------|------|
 | `SERVER_IP` | Server LAN IP (cert SAN, DNS, upstreams) | `--server-ip` |
 | `TZ_VAL` | Timezone (e.g. `Asia/Kolkata`) | `--tz` |
-| `ACME_EMAIL` | Certificate contact email (only used if you move to a real domain; edit `setup.conf` manually) | — |
+| `ACME_EMAIL` | Certificate contact email: Let's Encrypt's expiry notices for VPN mode's public certificates (unused in LAN mode; edit `setup.conf` manually) | — |
 | `UI_PORT` | Dashboard (hsctl ui) port — the one app still on a host port, since it runs on the host | — |
 | `PIHOLE_DNS_BIND` | Pi-hole `:53` bind IP (`0.0.0.0` or the LAN IP) | `--pihole-dns-bind` |
 | `VW_SIGNUPS_ALLOWED` | Open Vaultwarden signups (`true`/`false`) | `--vw-signups` |
 | `DISABLED_APPS` | Comma-separated apps switched off (compose dir names, e.g. `stirling,it-tools`). `hsctl up` skips them, their tiles are hidden; data volumes are kept. Toggle from Admin → Apps or `hsctl apps enable|disable` | `--disable-apps` |
+| `VPN` | VPN mode (`true`/`false`): every app also gets its own name under `APP_DOMAIN`, reachable over NetBird only, with a public certificate. LAN access is unchanged. See [VPN mode](#vpn-mode--caddyenv) | — |
+| `APP_DOMAIN` | The base the VPN names live under, e.g. `home.example.com` → `vault.home.example.com`. A name used for nothing else; it never goes into public DNS | — |
+| `DNS_PROVIDER` | Where `APP_DOMAIN`'s zone is hosted, for the certificate's DNS-01 challenge. `cloudflare` (the only one so far) | — |
+| `VPN_RANGE` | Where NetBird gives peers their addresses (default `100.64.0.0/10`); the VPN names drop anything else | — |
 
 **Changing a value:** re-run `hsctl setup` (or edit `setup.conf` and run `hsctl setup --yes`),
 then `hsctl up`. Setup writes the changed settings into the existing `.env` files and lists each
@@ -85,6 +89,33 @@ The **dashboard's own port** is different: it's a setting (`UI_PORT`). Change it
 `hsctl up` and `sudo systemctl restart hsctl-ui`. The dashboard always listens on the port Caddy
 forwards to, so a `UI_PORT` edited by hand but not yet applied can't leave Caddy pointing at
 nothing.
+
+## VPN mode — `caddy/.env`
+
+VPN mode keeps every LAN site and adds one name per app under `APP_DOMAIN`, served by the same
+Caddy on port 443: `dash.` (the dashboard), `vault.`, `cloud.`, `pihole.`, `pdf.`, `tools.` and
+`image.` (see `caddy/vpn.caddy`). Those names never go into public DNS — NetBird serves them to its
+peers — and Caddy drops any request to them that doesn't come from a NetBird address
+(`VPN_RANGE`).
+
+They carry **publicly trusted certificates**, so no device installs a CA for them: one Let's Encrypt
+wildcard certificate for `*.APP_DOMAIN`, proved through the DNS-01 challenge. That needs a DNS
+module stock Caddy doesn't ship, so VPN mode runs `ghcr.io/rishikesh01/homeserver-caddy` — the
+same Caddy release with the Cloudflare module compiled in (`caddy/dns/`).
+
+What switches it on is one line in `caddy/.env`, which compose reads for every run in that folder:
+
+| Key in `caddy/.env` | Meaning |
+|---------------------|---------|
+| `COMPOSE_FILE` | `docker-compose.yml:docker-compose.vpn.yml` — layers the VPN overlay (image, sites, settings) on Caddy. Absent in LAN mode |
+| `APP_DOMAIN`, `VPN_RANGE` | Copied from `setup.conf` |
+| `CF_API_TOKEN` | A Cloudflare API token with **Zone → DNS → Edit** on `APP_DOMAIN`'s zone. Used only to write the temporary `_acme-challenge` TXT record. A secret (`0600`) |
+| `CADDY_DNS_IMAGE` | Only after `hsctl updates --apply caddy`: the newer pin of the VPN image |
+
+Switching VPN mode off drops `COMPOSE_FILE` and moves Vaultwarden's `VW_DOMAIN` back to its LAN
+address; the domain, range and token stay, so switching it on again needs nothing re-entered.
+In VPN mode `VW_DOMAIN` is `https://vault.APP_DOMAIN` — the origin Vaultwarden's passkeys are
+bound to — and Nextcloud also trusts `cloud.APP_DOMAIN`.
 
 ## Dashboard tiles — `services.json`
 

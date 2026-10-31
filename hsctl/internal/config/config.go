@@ -5,6 +5,7 @@ package config
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,7 +29,27 @@ type Settings struct {
 	// DisabledApps are compose folders the admin switched off: `hsctl up` skips them and the
 	// dashboard hides their tiles. Their data volumes are kept.
 	DisabledApps []string
+
+	// VPN mode: every app also gets its own name under AppDomain (vault.<AppDomain>, …), reachable
+	// over NetBird only and with a publicly trusted certificate. LAN access is the same either way.
+	VPN bool
+	// AppDomain is the base the app names live under — a name in DNSProvider's account used for
+	// nothing else, e.g. home.example.com. The names never go into public DNS.
+	AppDomain string
+	// DNSProvider holds AppDomain's zone: Caddy proves the certificate's ownership (DNS-01) by
+	// writing a TXT record through its API. One of DNSProviders.
+	DNSProvider string
+	// VPNRange is where NetBird gives peers their addresses; the VPN sites drop everything else.
+	VPNRange string
 }
+
+// DNSProviders are the DNS providers VPN mode can issue certificates through: the DNS modules
+// compiled into its Caddy image (caddy/dns/Dockerfile).
+var DNSProviders = []string{"cloudflare"}
+
+// DefaultVPNRange is NetBird's address space (the shared 100.64.0.0/10 block); a NetBird network
+// hands its peers addresses from inside it.
+const DefaultVPNRange = "100.64.0.0/10"
 
 // Host is what the store asks the machine it runs on.
 type Host interface {
@@ -62,7 +83,7 @@ func (s *Store) Defaults() Settings {
 			ip = "192.168.1.10"
 		}
 		s.defaults = Settings{ServerIP: ip, TZ: s.Host.Timezone(), ACMEEmail: "you@example.com",
-			VWSignupsAllowed: true, UIPort: s.pickPort(8088)}
+			VWSignupsAllowed: true, UIPort: s.pickPort(8088), DNSProvider: DNSProviders[0], VPNRange: DefaultVPNRange}
 	})
 	return s.defaults
 }
@@ -130,6 +151,10 @@ func (s *Store) overlayFromConf(c *Settings) {
 	c.PiholeDNSBind = get("PIHOLE_DNS_BIND", c.PiholeDNSBind)
 	c.VWSignupsAllowed = get("VW_SIGNUPS_ALLOWED", BoolStr(c.VWSignupsAllowed, "true", "false")) == "true"
 	c.DisabledApps = SplitCSV(get("DISABLED_APPS", ""))
+	c.VPN = get("VPN", BoolStr(c.VPN, "true", "false")) == "true"
+	c.AppDomain = get("APP_DOMAIN", c.AppDomain)
+	c.DNSProvider = get("DNS_PROVIDER", c.DNSProvider)
+	c.VPNRange = get("VPN_RANGE", c.VPNRange)
 }
 
 // overlayFromEnv reflects the deployed .env files into c (so settings match a live stack, and
@@ -146,6 +171,14 @@ func (s *Store) overlayFromEnv(c *Settings) {
 		// The dashboard is a host process reached via host.docker.internal:<port>.
 		if v := PortFromUpstream(kv["HOME_UPSTREAM"]); v > 0 {
 			c.UIPort = v
+		}
+		// VPN mode is on exactly when Caddy's compose run includes its VPN overlay.
+		c.VPN = slices.Contains(strings.Split(kv["COMPOSE_FILE"], ":"), layout.VPNOverlay)
+		if v := kv["APP_DOMAIN"]; v != "" {
+			c.AppDomain = v
+		}
+		if v := kv["VPN_RANGE"]; v != "" {
+			c.VPNRange = v
 		}
 	}
 	if kv, err := envfile.Read(s.Repo.Path("vaultwarden/.env")); err == nil {
@@ -174,6 +207,10 @@ func (s *Store) Save(c Settings) error {
 		{"PIHOLE_DNS_BIND", c.PiholeDNSBind},
 		{"VW_SIGNUPS_ALLOWED", BoolStr(c.VWSignupsAllowed, "true", "false")},
 		{"DISABLED_APPS", strings.Join(c.DisabledApps, ",")},
+		{"VPN", BoolStr(c.VPN, "true", "false")},
+		{"APP_DOMAIN", c.AppDomain},
+		{"DNS_PROVIDER", c.DNSProvider},
+		{"VPN_RANGE", c.VPNRange},
 	} {
 		fmt.Fprintf(&b, "%s=%s\n", kv[0], kv[1])
 	}
