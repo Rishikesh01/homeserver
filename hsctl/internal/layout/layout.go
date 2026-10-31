@@ -36,6 +36,10 @@ const (
 	VPNComposeFiles = "docker-compose.yml:" + VPNOverlay
 )
 
+// ComposeOverride is the local override compose merges in by itself — but only while COMPOSE_FILE
+// is unset, so VPN mode names it too when there is one.
+const ComposeOverride = "docker-compose.override.yml"
+
 // VPNHosts are the names VPN mode serves under the app domain, as caddy/vpn.caddy routes them:
 // the dashboard, then each app's tile key (services.json).
 var VPNHosts = []string{"dash", "vault", "cloud", "pihole", "pdf", "tools", "image"}

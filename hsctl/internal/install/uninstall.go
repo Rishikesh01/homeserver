@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/envfile"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/images"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/layout"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
 )
@@ -123,6 +124,15 @@ func (s *Service) Uninstall(data, all, yes bool) error {
 			fmt.Fprintf(s.Out, "-- %s\n", filepath.Base(filepath.Dir(f)))
 			if err := s.Docker.Run(filepath.Dir(f), downArgs...); err != nil {
 				fmt.Fprintf(s.Out, "   warning: %v (continuing)\n", err)
+			}
+		}
+		// A switched-off overlay (VPN mode's Caddy, say) isn't part of the compose runs above, so
+		// its image — kept on disk so switching the mode back on works offline — would outlive us.
+		if pins, err := images.New(s.Repo, nil).Pins(); err == nil {
+			for _, p := range pins {
+				if filepath.Base(p.File) != "docker-compose.yml" && runQuiet("docker", "rmi", p.Image) == nil {
+					fmt.Fprintf(s.Out, "   removed image %s\n", p.Image)
+				}
 			}
 		}
 		fmt.Fprintln(s.Out, "-- sweeping orphaned app containers (renamed/removed dirs)")
