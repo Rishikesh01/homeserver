@@ -1,5 +1,5 @@
 {
-	# Used only if you ever switch to a real public domain.
+	# The ACME contact for VPN mode's public certificates (expiry notices); unused in LAN mode.
 	email {$ACME_EMAIL}
 	# Browsers don't send SNI for a bare IP, so without this the handshake fails with
 	# "no SNI". Make the server IP the default so the IP cert is served regardless.
@@ -33,10 +33,16 @@
 	handle_errors {
 		@down expression `{err.status_code} == 502`
 		handle @down {
-			header Content-Type "text/html; charset=utf-8"
-			respond `<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>Not running</title><body style="font:16px/1.5 system-ui,sans-serif;background:#0f1115;color:#e7e9ee;margin:0;padding:40px 20px;text-align:center"><h1 style="font-size:24px">This app isn't running right now</h1><p style="color:#9aa3b2;max-width:36em;margin:0 auto 22px">It may have been switched off by your admin, or it's still starting up — try again in a minute.</p><p><a href="https://{$SERVER_IP}/" style="color:#4f8cff">Back to the dashboard</a></p></body>` 503
+			import offline_page https://{$SERVER_IP}/
 		}
 	}
+}
+
+# The page itself; its one argument is the dashboard address to link back to (the server IP here,
+# the dashboard's own name in VPN mode).
+(offline_page) {
+	header Content-Type "text/html; charset=utf-8"
+	respond `<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>Not running</title><body style="font:16px/1.5 system-ui,sans-serif;background:#0f1115;color:#e7e9ee;margin:0;padding:40px 20px;text-align:center"><h1 style="font-size:24px">This app isn't running right now</h1><p style="color:#9aa3b2;max-width:36em;margin:0 auto 22px">It may have been switched off by your admin, or it's still starting up — try again in a minute.</p><p><a href="{args[0]}" style="color:#4f8cff">Back to the dashboard</a></p></body>` 503
 }
 
 # --- Each app over HTTPS at the server IP + its own port ---
@@ -107,3 +113,9 @@
 	import app_offline
 	reverse_proxy {$IMAGETOOLS_UPSTREAM}
 }
+
+# --- VPN mode ---
+# Every app on its own name, over NetBird only, with public certificates: caddy/vpn.caddy, mounted
+# into this folder by docker-compose.vpn.yml when VPN mode is on. In LAN mode nothing is mounted
+# here, the glob matches nothing, and this line does nothing.
+import /etc/caddy/sites.d/*.caddy
