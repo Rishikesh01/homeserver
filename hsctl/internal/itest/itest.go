@@ -346,3 +346,13 @@ func PTY(t testing.TB) *os.File {
 	t.Cleanup(func() { s.Close() })
 	return s
 }
+
+// BuildImage builds the Dockerfile in dir as tag, unless the daemon already has it (the harness
+// keeps images between runs).
+func BuildImage(t testing.TB, dir, tag string) {
+	t.Helper()
+	if exec.Command("docker", "image", "inspect", tag).Run() == nil {
+		return
+	}
+	Docker(t, "build", "-q", "-t", tag, dir)
+}

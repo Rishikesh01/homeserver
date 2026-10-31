@@ -45,6 +45,9 @@ hsctl apps              # list apps; `apps enable|disable NAME` switches one on/
 hsctl secrets rotate-vw-admin   # new Vaultwarden /admin token (stored Argon2-hashed)
 hsctl secrets set-ui-password   # new dashboard password (restarts the dashboard)
 sudo hsctl uninstall    # remove the stack + hsctl; KEEPS app data + backups (--data / --all delete more)
+hsctl vpn enable --app-domain home.example.com --token-file -   # VPN mode on; LAN access is unchanged
+hsctl vpn               # VPN mode's state: every VPN name's certificate, and that it stays out of public DNS
+hsctl vpn disable       # VPN mode off; the domain and token are kept for next time
 ```
 
 `hsctl updates` compares each installed image against its registry digest and reports what's
@@ -64,7 +67,21 @@ nothing was verified and the run fails. When everything is covered it also confi
 machine it ran on is in the set, so the dashboard card answers the practical question:
 will every app run on this server? `--platforms` overrides the required set.
 
-Every command above is also a card in the dashboard's Command Center (`/admin/commands`).
+**VPN mode** gives every app its own name under a domain you own — `vault.home.example.com` and so
+on — reachable over NetBird only, with a publicly trusted (Let's Encrypt) certificate, so devices
+install no CA for it. LAN access stays exactly as it is. `vpn enable` reads a Cloudflare API token
+(Zone → DNS → Edit on the domain's zone) from a file or stdin — never from the command line, where
+it would land in your shell history — and checks it has the shape Caddy's DNS module accepts. It
+then downloads VPN mode's Caddy and has it check the new configuration *before* Caddy restarts:
+Caddy refuses a config it can't fully load, so a bad VPN site would otherwise take the LAN sites
+down too. If anything fails on the way, every file goes back as it was. `hsctl vpn` connects to
+each name and verifies its certificate against the public CAs a phone trusts (never Caddy's own),
+and asks public DNS (1.1.1.1, 8.8.8.8) whether the name resolves — it shouldn't: the names live in
+NetBird's DNS only. It exits non-zero when a name needs attention. See
+[docs/configuration.md](../docs/configuration.md#vpn-mode--caddyenv).
+
+Every command above but `vpn` (terminal-only for now) is also a card in the dashboard's Command
+Center (`/admin/commands`).
 
 Commands that change things take a shared operation lock (`.hsctl.lock` in the repo, an
 `flock`), so a backup, a restore, a dashboard job and a terminal command never overlap; the
