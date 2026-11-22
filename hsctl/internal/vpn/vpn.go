@@ -123,8 +123,8 @@ func (s *Service) Enable(o EnableOptions) error {
 		token = kv[tokenKey]
 	}
 	if token == "" {
-		return errors.New("VPN mode needs a Cloudflare API token with Zone → DNS → Edit on " + c.AppDomain +
-			"'s zone, for its certificate — give it with --token-file")
+		return errors.New("VPN mode needs a Cloudflare API token with Zone → Zone → Read and " +
+			"Zone → DNS → Edit on " + c.AppDomain + "'s zone, for its certificate — give it with --token-file")
 	}
 	if err := config.ValidDNSToken(c.DNSProvider, token); err != nil {
 		return err
