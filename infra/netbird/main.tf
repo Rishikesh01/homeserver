@@ -5,11 +5,10 @@
 # Auth: NB_MANAGEMENT_URL (the control plane's admin API, reached over the VPN or locally — never
 # the public name, which doesn't serve /api) and NB_PAT, an admin token made at bootstrap.
 #
-# A fresh control plane is applied twice: first without homeserver_ip, for the groups, policies
-# and keys; then, once the homeserver has joined with its key, with its NetBird IP for the zone's
-# records. Two things are left to hsctl's bootstrap because NetBird creates them itself and they
-# would have to be imported first: deleting the default All ↔ All policy, and giving the owner
-# the family group for their devices.
+# A fresh control plane is bootstrapped by hsctl: NetBird's setup call makes the owner and a
+# one-day token, and hsctl deletes NetBird's default All ↔ All policy. The first apply here runs
+# on that token and makes hsctl's own service user and token, which hsctl keeps from then on. A
+# second apply, once the homeserver has joined with its key, adds the zone's records.
 
 terraform {
   required_version = ">= 1.10"
@@ -59,6 +58,18 @@ variable "control_plane_on_vps" {
   description = "Whether the control plane runs on a VPS, which then joins the VPN itself so the homeserver can reach its admin listener."
   type        = bool
   default     = false
+}
+
+variable "owner_user_id" {
+  description = "The owner NetBird's setup call made. Taken over here so their devices land in family."
+  type        = string
+  default     = ""
+}
+
+variable "token_days" {
+  description = "How long hsctl's own token lasts. hsctl renews it before it runs out."
+  type        = number
+  default     = 365
 }
 
 variable "setup_key_days" {
@@ -138,6 +149,37 @@ resource "netbird_setup_key" "controlplane" {
   expiry_seconds = var.setup_key_days * 86400
 }
 
+# --- Who manages it ---
+
+# hsctl's own login: a service user with an admin token, so nothing depends on a person's login
+# or on the one-day setup token.
+resource "netbird_user" "hsctl" {
+  name            = "hsctl"
+  is_service_user = true
+  role            = "admin"
+}
+
+resource "netbird_token" "hsctl" {
+  user_id         = netbird_user.hsctl.id
+  name            = "hsctl"
+  expiration_days = var.token_days
+}
+
+# The owner exists before Terraform does (NetBird's setup call makes them), so it's imported.
+import {
+  for_each = var.owner_user_id == "" ? toset([]) : toset([var.owner_user_id])
+  to       = netbird_user.owner[each.key]
+  id       = each.key
+}
+
+resource "netbird_user" "owner" {
+  for_each        = var.owner_user_id == "" ? toset([]) : toset([var.owner_user_id])
+  is_service_user = false
+  # Stated, or the provider would ask for "user" (which NetBird refuses for the owner anyway).
+  role        = "owner"
+  auto_groups = [netbird_group.family.id]
+}
+
 # --- The VPN-only names ---
 
 # Only people's devices resolve the zone. It never goes to public DNS: off the VPN, the names don't
@@ -170,6 +212,17 @@ output "controlplane_setup_key" {
   description = "The key the VPS joins with, when the control plane runs on one."
   value       = var.control_plane_on_vps ? netbird_setup_key.controlplane[0].key : ""
   sensitive   = true
+}
+
+output "hsctl_token" {
+  description = "hsctl's own admin token, which replaces the setup token."
+  value       = netbird_token.hsctl.token
+  sensitive   = true
+}
+
+output "hsctl_token_expires" {
+  description = "When hsctl's token runs out (RFC 3339)."
+  value       = netbird_token.hsctl.expiration_date
 }
 
 output "records" {

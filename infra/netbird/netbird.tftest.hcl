@@ -79,6 +79,36 @@ run "control_plane_on_a_vps" {
   }
 }
 
+run "hsctl_manages_it_with_its_own_service_user" {
+  assert {
+    condition     = netbird_user.hsctl.is_service_user && netbird_user.hsctl.role == "admin"
+    error_message = "hsctl's login must be an admin service user, not a person's."
+  }
+  assert {
+    condition     = netbird_token.hsctl.user_id == netbird_user.hsctl.id && output.hsctl_token != ""
+    error_message = "hsctl's token must belong to its service user."
+  }
+  assert {
+    condition     = length(netbird_user.owner) == 0
+    error_message = "Without an owner ID nothing is taken over."
+  }
+}
+
+run "the_owners_devices_land_in_family" {
+  variables {
+    owner_user_id = "owner-id"
+  }
+  # Mocks can't import; this stands in for the owner NetBird's setup call made.
+  override_resource {
+    target = netbird_user.owner
+    values = { id = "owner-id", email = "owner@example.com", role = "owner" }
+  }
+  assert {
+    condition     = netbird_user.owner["owner-id"].role == "owner" && toset(netbird_user.owner["owner-id"].auto_groups) == toset([netbird_group.family.id])
+    error_message = "The owner must stay owner and get family as their devices' group."
+  }
+}
+
 run "rejects_a_bad_domain" {
   command = plan
   variables {
