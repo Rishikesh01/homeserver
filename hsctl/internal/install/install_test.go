@@ -262,6 +262,10 @@ func TestUninstall(t *testing.T) {
 			if _, err := provision.New(repo, docker.New(repo.Root)).Generate(c, false); err != nil {
 				t.Fatal(err)
 			}
+			// The NetBird control plane's bundle, never set up on this box.
+			for _, rel := range []string{"controlplane/docker-compose.yml", "controlplane/Caddyfile"} {
+				itest.WriteFile(t, repo.Root, rel, itest.ReadFile(filepath.Join(itest.SourceRoot(t), rel)))
+			}
 			// The apps run busybox here: what matters is that they're the stack's compose projects.
 			for _, svc := range []string{"caddy", "vaultwarden"} {
 				itest.WriteFile(t, repo.Root, svc+"/docker-compose.override.yml",
@@ -327,6 +331,9 @@ func TestUninstall(t *testing.T) {
 				if c.got != c.want {
 					t.Errorf("%s present = %v, want %v\n%s", c.what, c.got, c.want, out.String())
 				}
+			}
+			if strings.Contains(out.String(), "warning:") || !strings.Contains(out.String(), "-- controlplane\n   never set up here") {
+				t.Errorf("a bundle never set up must be skipped quietly:\n%s", out.String())
 			}
 			if !slices.Contains(sc.Calls(), "disable --now hsctl-ui.service") {
 				t.Errorf("systemctl calls: %v", sc.Calls())
