@@ -34,3 +34,6 @@ sandbox/_build/
 
 # hsctl: cross-compiled release archives (make -C hsctl dist)
 hsctl/dist/
+
+# Terraform's state, providers and plans for infra/ (the state holds setup keys and IPs: a secret)
+infra/state/
