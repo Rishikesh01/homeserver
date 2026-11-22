@@ -50,6 +50,26 @@ func (p *Plan) Losses() []Change {
 	return out
 }
 
+// servers are the resource types that are a whole server: deleting one deletes the control plane
+// on it. One per VPS provider.
+var servers = map[string]bool{"aws_lightsail_instance": true}
+
+// Confirmation is what the operator has to type before Apply carries out a plan that loses
+// something: the name of the server it deletes or replaces, else the root's name. It's "" when
+// nothing is lost.
+func (p *Plan) Confirmation() string {
+	losses := p.Losses()
+	if len(losses) == 0 {
+		return ""
+	}
+	for _, c := range losses {
+		if n, _ := c.Before["name"].(string); servers[c.Type] && n != "" {
+			return n
+		}
+	}
+	return string(p.Root)
+}
+
 // Sentences describes every change in plain words, one line each.
 func (p *Plan) Sentences() []string {
 	out := make([]string, len(p.Changes))
