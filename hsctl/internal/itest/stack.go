@@ -2,6 +2,7 @@ package itest
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -52,6 +53,46 @@ func Checkout(t *testing.T) paths.Repo {
 	repo := paths.Repo{Root: root}
 	t.Cleanup(func() { Teardown(repo) })
 	return repo
+}
+
+// CheckoutFolders copies whole folders of the real repo (infra, controlplane, ...) into a temp
+// checkout, leaving out what an install generates there (.env, state/), owned by the stand-in
+// admin when the test runs as root. Unlike Checkout it starts nothing and tears nothing down.
+func CheckoutFolders(t *testing.T, folders ...string) paths.Repo {
+	t.Helper()
+	src := SourceRoot(t)
+	root := filepath.Join(t.TempDir(), "homeserver")
+	for _, folder := range folders {
+		from := filepath.Join(src, folder)
+		err := filepath.WalkDir(from, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			rel, _ := filepath.Rel(src, p)
+			if name := d.Name(); name == ".env" || (d.IsDir() && name == "state") {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			dst := filepath.Join(root, rel)
+			if d.IsDir() {
+				return os.MkdirAll(dst, 0755)
+			}
+			b, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			return os.WriteFile(dst, b, 0644)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if os.Geteuid() == 0 {
+		Chown(t, filepath.Dir(root), AdminUID, AdminGID)
+	}
+	return paths.Repo{Root: root}
 }
 
 // Teardown stops every compose project in repo and deletes its volumes and the shared network.
