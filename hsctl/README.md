@@ -70,8 +70,9 @@ will every app run on this server? `--platforms` overrides the required set.
 **VPN mode** gives every app its own name under a domain you own — `vault.home.example.com` and so
 on — reachable over NetBird only, with a publicly trusted (Let's Encrypt) certificate, so devices
 install no CA for it. LAN access stays exactly as it is. `vpn enable` reads a Cloudflare API token
-(Zone → DNS → Edit on the domain's zone) from a file or stdin — never from the command line, where
-it would land in your shell history — and checks it has the shape Caddy's DNS module accepts. It
+(Zone → Zone → Read and Zone → DNS → Edit on the domain's zone) from a file or stdin — never from
+the command line, where it would land in your shell history — and checks it has the shape Caddy's
+DNS module accepts. It
 then downloads VPN mode's Caddy and has it check the new configuration *before* Caddy restarts:
 Caddy refuses a config it can't fully load, so a bad VPN site would otherwise take the LAN sites
 down too. If anything fails on the way, every file goes back as it was. `hsctl vpn` connects to

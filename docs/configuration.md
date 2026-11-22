@@ -109,7 +109,7 @@ What switches it on is one line in `caddy/.env`, which compose reads for every r
 |---------------------|---------|
 | `COMPOSE_FILE` | `docker-compose.yml:docker-compose.vpn.yml` — layers the VPN overlay (image, sites, settings) on Caddy. Absent in LAN mode. Compose only merges a `docker-compose.override.yml` by itself while this is unset, so VPN mode lists your Caddy override here too when you have one (added one later? re-run `hsctl vpn enable`) |
 | `APP_DOMAIN`, `VPN_RANGE` | Copied from `setup.conf` |
-| `CF_API_TOKEN` | A Cloudflare API token with **Zone → DNS → Edit** on `APP_DOMAIN`'s zone. Used only to write the temporary `_acme-challenge` TXT record. A secret (`0600`) |
+| `CF_API_TOKEN` | A Cloudflare API token with **Zone → Zone → Read** and **Zone → DNS → Edit** on `APP_DOMAIN`'s zone. Caddy reads the zone to find its ID, then writes only the temporary `_acme-challenge` TXT record. A secret (`0600`) |
 | `CADDY_DNS_IMAGE` | Only after `hsctl updates --apply caddy`: the newer pin of the VPN image |
 
 Switching VPN mode off drops `COMPOSE_FILE` and moves Vaultwarden's `VW_DOMAIN` back to its LAN
