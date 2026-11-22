@@ -5,6 +5,7 @@ package infra_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -155,7 +156,7 @@ func TestPlanApply(t *testing.T) {
 	state := r.StateDir(infra.DNS)
 	vars := map[string]string{"name": "netbird.example.com", "ipv4": "203.0.113.7"}
 
-	if err := r.Apply(infra.DNS); err == nil || !strings.Contains(err.Error(), "preview the changes first") {
+	if err := r.Apply(infra.DNS, ""); err == nil || !strings.Contains(err.Error(), "preview the changes first") {
 		t.Fatalf("Apply without a saved plan: %v, want a refusal", err)
 	}
 
@@ -169,10 +170,13 @@ func TestPlanApply(t *testing.T) {
 	if len(p.Losses()) != 0 {
 		t.Errorf("creating loses nothing, got losses %v", p.Losses())
 	}
+	if p.Confirmation() != "" {
+		t.Errorf("creating needs no confirmation, got %q", p.Confirmation())
+	}
 	if fi, err := os.Stat(filepath.Join(state, "hsctl.tfvars.json")); err != nil || fi.Mode().Perm() != 0600 {
 		t.Errorf("the variables file: %v, %v; want 0600", fi, err)
 	}
-	if err := r.Apply(infra.DNS); err != nil {
+	if err := r.Apply(infra.DNS, ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(state, "terraform.tfstate")); err != nil {
@@ -181,7 +185,7 @@ func TestPlanApply(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(state, "plan.out")); !os.IsNotExist(err) {
 		t.Errorf("the applied plan must be deleted (it holds secrets): %v", err)
 	}
-	if err := r.Apply(infra.DNS); err == nil {
+	if err := r.Apply(infra.DNS, ""); err == nil {
 		t.Error("a plan must apply once only")
 	}
 	out, err := r.Outputs(infra.DNS)
@@ -209,14 +213,30 @@ func TestPlanApply(t *testing.T) {
 	if l := p.Losses(); len(l) != 1 || l[0].Address != "terraform_data.server" {
 		t.Errorf("losses = %v, want just the replaced server", l)
 	}
-	if err := r.Apply(infra.DNS); err != nil {
+	// Losing something needs the operator's typed confirmation; without it nothing changes and the
+	// plan stays saved for a second try.
+	for _, typed := range []string{"", "yes", "aws"} {
+		var ce *infra.ConfirmError
+		if err := r.Apply(infra.DNS, typed); !errors.As(err, &ce) || ce.Want != "dns" || len(ce.Losses) != 1 {
+			t.Fatalf("Apply(%q) of a replacing plan = %v, want a ConfirmError asking for dns", typed, err)
+		}
+	}
+	if out, err = r.Outputs(infra.DNS); err != nil || out["ipv4"] != "203.0.113.7" {
+		t.Errorf("a refused plan changed something: outputs %v, %v", out, err)
+	}
+	if err := r.Apply(infra.DNS, "dns"); err != nil {
 		t.Fatal(err)
 	}
 	if out, err = r.Outputs(infra.DNS); err != nil || out["ipv4"] != "198.51.100.4" {
 		t.Errorf("outputs after the move = %v, %v", out, err)
 	}
 
-	if p, err = r.Plan(infra.DNS, moved, true); err != nil {
+	// Tearing down after a move reuses the variables last planned with: by then the settings
+	// describe the new place.
+	if _, err := r.PlanDestroy(infra.NetBird); err == nil || !strings.Contains(err.Error(), "never applied") {
+		t.Errorf("PlanDestroy of a root never used = %v, want a refusal", err)
+	}
+	if p, err = r.PlanDestroy(infra.DNS); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := actions(p), map[string]infra.Action{"terraform_data.record": infra.Delete, "terraform_data.server": infra.Delete}; !mapsEqual(got, want) {
@@ -225,7 +245,10 @@ func TestPlanApply(t *testing.T) {
 	if len(p.Losses()) != 2 {
 		t.Errorf("tearing down loses both, got %v", p.Losses())
 	}
-	if err := r.Apply(infra.DNS); err != nil {
+	if err := r.Apply(infra.DNS, ""); err == nil {
+		t.Fatal("tearing down went ahead without a confirmation")
+	}
+	if err := r.Apply(infra.DNS, " dns\n"); err != nil {
 		t.Fatal(err)
 	}
 	if out, err = r.Outputs(infra.DNS); err != nil || len(out) != 0 {
@@ -369,12 +392,23 @@ func TestDescribe(t *testing.T) {
 		})
 	}
 
-	p := &infra.Plan{Changes: []infra.Change{cases[0].c, cases[4].c, cases[6].c}}
+	p := &infra.Plan{Root: infra.AWS, Changes: []infra.Change{cases[0].c, cases[6].c, cases[4].c}}
 	var lost []string
 	for _, c := range p.Losses() {
 		lost = append(lost, c.Type)
 	}
-	if want := []string{"aws_lightsail_instance", "aws_lightsail_static_ip"}; !slices.Equal(lost, want) {
+	if want := []string{"aws_lightsail_static_ip", "aws_lightsail_instance"}; !slices.Equal(lost, want) {
 		t.Errorf("Losses = %v, want %v", lost, want)
+	}
+	// Deleting a server is confirmed by typing its name, whatever else goes with it.
+	if got := p.Confirmation(); got != "homeserver-netbird" {
+		t.Errorf("Confirmation = %q, want the server's name", got)
+	}
+	ip := &infra.Plan{Root: infra.AWS, Changes: []infra.Change{cases[6].c}}
+	if got := ip.Confirmation(); got != "aws" {
+		t.Errorf("Confirmation without a server = %q, want the root's name", got)
+	}
+	if got := (&infra.Plan{Root: infra.DNS, Changes: []infra.Change{cases[0].c}}).Confirmation(); got != "" {
+		t.Errorf("Confirmation when nothing is lost = %q, want none", got)
 	}
 }

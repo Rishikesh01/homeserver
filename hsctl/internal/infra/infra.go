@@ -5,7 +5,12 @@
 // (infra/state/<root>/).
 //
 // Nothing is applied blind: Plan saves a plan and describes it in plain sentences, and Apply
-// carries out exactly that saved plan, so what runs is what was shown.
+// carries out exactly that saved plan, so what runs is what was shown. A plan that deletes or
+// replaces something (the old server, once the control plane has moved off it) is only carried out
+// once the operator has typed its name.
+//
+// Neither infra/.env (the tokens) nor infra/state/ is in backups. After a restore the tokens are
+// entered again; lost state is rebuilt by importing what still exists.
 package infra
 
 import (
@@ -18,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/envfile"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/fsutil"
@@ -154,6 +160,23 @@ func (r *Runner) Plan(root Root, vars any, destroy bool) (*Plan, error) {
 	if err := fsutil.WritePrivate(filepath.Join(r.StateDir(root), varsName), string(b)+"\n"); err != nil {
 		return nil, err
 	}
+	return r.plan(root, destroy)
+}
+
+// PlanDestroy saves a plan that tears down everything root made, with the variables it was last
+// planned with: after a move the settings describe the new place, not the old server. Apply needs
+// the operator's confirmation for it (see ConfirmError).
+func (r *Runner) PlanDestroy(root Root) (*Plan, error) {
+	if !fsutil.Exists(filepath.Join(r.StateDir(root), varsName)) {
+		return nil, fmt.Errorf("infra/%s was never applied on this box, so there's nothing to tear down", root)
+	}
+	if err := r.Init(root); err != nil {
+		return nil, err
+	}
+	return r.plan(root, true)
+}
+
+func (r *Runner) plan(root Root, destroy bool) (*Plan, error) {
 	args := []string{"plan", "-no-color", "-input=false", "-var-file=" + stateMount + "/" + varsName,
 		"-out=" + stateMount + "/" + planName}
 	if destroy {
@@ -163,8 +186,12 @@ func (r *Runner) Plan(root Root, vars any, destroy bool) (*Plan, error) {
 	if err := r.Terraform(root, args...); err != nil {
 		return nil, err
 	}
-	// The JSON holds sensitive values in the clear (state it compares against), so it is only
-	// ever parsed here, never written out.
+	return r.saved(root)
+}
+
+// saved reads root's saved plan. The JSON holds sensitive values in the clear (state it compares
+// against), so it is only ever parsed here, never written out.
+func (r *Runner) saved(root Root) (*Plan, error) {
 	out, err := r.capture(root, "show", "-json", stateMount+"/"+planName)
 	if err != nil {
 		return nil, err
@@ -177,14 +204,39 @@ func (r *Runner) Plan(root Root, vars any, destroy bool) (*Plan, error) {
 	return p, nil
 }
 
+// ConfirmError is Apply refusing a plan that deletes or replaces something because the operator
+// hasn't confirmed it. The plan stays saved, so Apply can be called again with Want.
+type ConfirmError struct {
+	Losses []string // what goes, in plain sentences
+	Want   string   // what the operator has to type
+}
+
+func (e *ConfirmError) Error() string {
+	return fmt.Sprintf("this can't be undone:\n  - %s\ntype %s to confirm",
+		strings.Join(e.Losses, "\n  - "), e.Want)
+}
+
 // Apply carries out root's saved plan, then deletes it: a plan file holds secrets, and is only
-// good for the state it was made against anyway.
-func (r *Runner) Apply(root Root) error {
+// good for the state it was made against anyway. When the plan deletes or replaces something,
+// confirm must be what the operator typed, and match the plan's Confirmation; otherwise Apply
+// returns a *ConfirmError and changes nothing.
+func (r *Runner) Apply(root Root, confirm string) error {
 	plan := filepath.Join(r.StateDir(root), planName)
 	if !fsutil.Exists(plan) {
 		return fmt.Errorf("no saved plan for infra/%s: preview the changes first", root)
 	}
-	err := r.Terraform(root, "apply", "-no-color", "-input=false", stateMount+"/"+planName)
+	p, err := r.saved(root)
+	if err != nil {
+		return err
+	}
+	if want := p.Confirmation(); want != "" && strings.TrimSpace(confirm) != want {
+		e := &ConfirmError{Want: want}
+		for _, c := range p.Losses() {
+			e.Losses = append(e.Losses, Describe(c))
+		}
+		return e
+	}
+	err = r.Terraform(root, "apply", "-no-color", "-input=false", stateMount+"/"+planName)
 	if rmErr := os.Remove(plan); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) && err == nil {
 		err = rmErr
 	}
