@@ -122,6 +122,12 @@ func (s *Service) Uninstall(data, all, yes bool) error {
 		}
 		for _, f := range appDirs {
 			fmt.Fprintf(s.Out, "-- %s\n", filepath.Base(filepath.Dir(f)))
+			// A bundle never set up on this box (the NetBird control plane, say) lacks the
+			// settings its compose file requires, and has nothing to remove.
+			if s.Docker.Quiet(filepath.Dir(f), "compose", "config", "--quiet") != nil {
+				fmt.Fprintln(s.Out, "   never set up here: nothing to remove")
+				continue
+			}
 			if err := s.Docker.Run(filepath.Dir(f), downArgs...); err != nil {
 				fmt.Fprintf(s.Out, "   warning: %v (continuing)\n", err)
 			}
