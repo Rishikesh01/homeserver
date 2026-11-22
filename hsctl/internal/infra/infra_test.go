@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -20,40 +19,9 @@ import (
 	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
 )
 
-// checkout copies the real infra/ (code, lock files, tests; no state or .env) into a temp repo,
-// owned by the stand-in admin when the test runs as root.
 func checkout(t *testing.T) paths.Repo {
 	t.Helper()
-	src := filepath.Join(itest.SourceRoot(t), infra.Folder)
-	root := filepath.Join(t.TempDir(), "homeserver")
-	err := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, _ := filepath.Rel(src, p)
-		if rel == "state" || rel == ".env" {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		dst := filepath.Join(root, infra.Folder, rel)
-		if d.IsDir() {
-			return os.MkdirAll(dst, 0755)
-		}
-		b, err := os.ReadFile(p)
-		if err != nil {
-			return err
-		}
-		return os.WriteFile(dst, b, 0644)
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if os.Geteuid() == 0 {
-		itest.Chown(t, filepath.Dir(root), itest.AdminUID, itest.AdminGID)
-	}
-	return paths.Repo{Root: root}
+	return itest.CheckoutFolders(t, infra.Folder)
 }
 
 func runner(t *testing.T, repo paths.Repo) (*infra.Runner, *bytes.Buffer) {

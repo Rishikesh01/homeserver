@@ -1,0 +1,86 @@
+# The NetBird control plane: management, signal, relay and STUN in one server, its admin dashboard,
+# and nb-proxy, the Caddy in front of both. The same bundle runs on the homeserver (`local` mode)
+# or on a VPS, which hsctl sets up from the homeserver. hsctl writes config.yaml and .env (0600,
+# the secrets); see the Caddyfile for what each of nb-proxy's two listeners serves.
+#
+# None of it joins homeserver-edge: the one internet-facing part of the setup can't reach the apps.
+services:
+  netbird-server:
+    image: ${NETBIRD_SERVER_IMAGE:-netbirdio/netbird-server:0.83.2}
+    container_name: netbird-server
+    restart: unless-stopped
+    command: ["--config", "/etc/netbird/config.yaml"]
+    environment:
+      # The secrets live in .env, not config.yaml. NB_STORE_ENCRYPTION_KEY encrypts the database:
+      # it is never rotated, and moves with the data when the control plane does.
+      NB_AUTH_SECRET: ${NB_AUTH_SECRET:?run hsctl controlplane install first}
+      NB_STORE_ENCRYPTION_KEY: ${NB_STORE_ENCRYPTION_KEY:?run hsctl controlplane install first}
+      NB_IDP_SESSION_COOKIE_ENCRYPTION_KEY: ${NB_IDP_SESSION_COOKIE_ENCRYPTION_KEY:?run hsctl controlplane install first}
+      # On only while hsctl makes the owner: lets NetBird's setup call return an admin token.
+      NB_SETUP_PAT_ENABLED: ${NB_SETUP_PAT_ENABLED:-false}
+    ports:
+      # STUN, so devices learn their public address. UDP can't go through the proxy.
+      - "${NB_STUN_PORT:-3478}:3478/udp"
+    volumes:
+      - netbird-data:/var/lib/netbird
+      - ./config.yaml:/etc/netbird/config.yaml:ro
+    networks:
+      - netbird
+
+  dashboard:
+    image: ${NETBIRD_DASHBOARD_IMAGE:-netbirdio/dashboard:v2.98.0}
+    container_name: netbird-dashboard
+    restart: unless-stopped
+    environment:
+      # The REST API through the same VPN-only origin as the dashboard itself.
+      NETBIRD_MGMT_API_ENDPOINT: ${NB_ADMIN_URL:?run hsctl controlplane install first}
+      NETBIRD_MGMT_GRPC_API_ENDPOINT: https://${NB_DOMAIN}
+      # Login stays on the public name's login pages (they answer any origin).
+      AUTH_AUTHORITY: https://${NB_DOMAIN}/oauth2
+      AUTH_AUDIENCE: netbird-dashboard
+      AUTH_CLIENT_ID: netbird-dashboard
+      AUTH_CLIENT_SECRET: ""
+      USE_AUTH0: "false"
+      AUTH_SUPPORTED_SCOPES: openid profile email groups
+      AUTH_REDIRECT_URI: /nb-auth
+      AUTH_SILENT_REDIRECT_URI: /nb-silent-auth
+      # nb-proxy terminates TLS; the dashboard's own certificate handling stays off.
+      NGINX_SSL_PORT: "443"
+      LETSENCRYPT_DOMAIN: none
+    networks:
+      - netbird
+
+  nb-proxy:
+    image: ${NB_PROXY_IMAGE:-caddy:2.11.7-alpine}
+    container_name: nb-proxy
+    restart: unless-stopped
+    environment:
+      NB_DOMAIN: ${NB_DOMAIN:?run hsctl controlplane install first}
+      ACME_EMAIL: ${ACME_EMAIL:-}
+      # Who may use the admin listener: the NetBird range, plus, on the homeserver, the Docker
+      # network its Caddy connects from.
+      ADMIN_FROM: ${ADMIN_FROM:-100.64.0.0/10}
+    ports:
+      # Public: 443 on a VPS; on the homeserver, the port the router forwards 443 to.
+      - "${NB_HTTPS_PORT:-443}:443"
+      # Admin: on a VPS all interfaces, but the provider firewall never opens it, so it's reached
+      # over the VPN only; on the homeserver, the Docker bridge gateway only.
+      - "${NB_ADMIN_BIND:-127.0.0.1}:8450:8450"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - nb-proxy-data:/data   # the public certificate: moves with the control plane
+      - nb-proxy-config:/config
+    networks:
+      netbird:
+        # The server checks its own public name (the relay's health check): resolving it to
+        # nb-proxy keeps that inside, without depending on the router's NAT loopback.
+        aliases:
+          - ${NB_DOMAIN}
+
+volumes:
+  netbird-data:
+  nb-proxy-data:
+  nb-proxy-config:
+
+networks:
+  netbird:

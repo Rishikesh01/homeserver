@@ -203,8 +203,8 @@ func TestCheck(t *testing.T) {
 	}
 }
 
-// TestVPNCaddyImage: VPN mode's Caddy is the stock pin's release with one module compiled in, so the
-// two pins move together — same tag.
+// TestVPNCaddyImage: VPN mode's Caddy is the stock pin's release with one module compiled in, and
+// the control plane's nb-proxy is the stock pin itself, so the pins move together.
 func TestVPNCaddyImage(t *testing.T) {
 	pins, err := images.New(paths.Repo{Root: itest.SourceRoot(t)}, nil).Pins()
 	if err != nil {
@@ -220,5 +220,9 @@ func TestVPNCaddyImage(t *testing.T) {
 	}
 	if registry.Tag(dns.Default) != registry.Tag(stock.Default) {
 		t.Errorf("VPN mode's Caddy is %s, the stock one %s — not the same release", dns.Default, stock.Default)
+	}
+	// The control plane's proxy is the stock image itself.
+	if proxy := byVar["NB_PROXY_IMAGE"]; proxy.Default != stock.Default {
+		t.Errorf("the control plane's nb-proxy is %q, the stack's Caddy %s — keep them the same pin", proxy.Default, stock.Default)
 	}
 }
