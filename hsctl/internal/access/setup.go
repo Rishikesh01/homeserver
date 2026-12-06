@@ -116,7 +116,7 @@ func (s *Service) Setup(o SetupOptions) error {
 				"NetBird Cloud has no export, so every person signs each device in again and this server gets a new " +
 				"VPN address. Run it again with --rebuild to go ahead")
 		}
-		if err := s.forgetNetwork(); err != nil {
+		if err := s.forgetNetwork(c.ControlPlane == config.OnCloud); err != nil {
 			return err
 		}
 	}
@@ -164,8 +164,10 @@ func (s *Service) Setup(o SetupOptions) error {
 }
 
 // forgetNetwork drops what belongs to the control plane being left behind: Terraform's record of
-// its groups and keys (they don't exist on the new one) and this box's identity on it.
-func (s *Service) forgetNetwork() error {
+// its groups and keys (they don't exist on the new one) and this box's identity on it. The token
+// goes too when it was hsctl's own on the control plane being left; one stored for NetBird Cloud,
+// which only the operator can make, is what the rebuild is about to use (keepToken).
+func (s *Service) forgetNetwork(keepToken bool) error {
 	state := s.Repo.Path(infra.Folder, "state", string(infra.NetBird), "terraform.tfstate")
 	if fsutil.Exists(state) {
 		if err := os.Rename(state, state+".before-"+time.Now().Format("20060102-150405")); err != nil {
@@ -176,7 +178,11 @@ func (s *Service) forgetNetwork() error {
 		_ = s.Local.Docker(layout.NetBirdClient, nil, s.Out, s.Err, "compose", "down", "-v")
 		_ = os.Remove(s.Repo.Path(layout.NetBirdClient, ".env"))
 	}
-	_, err := envfile.RemoveKeys(s.envPath(), envNetBird, envNetBirdURL)
+	drop := []string{envNetBirdURL}
+	if !keepToken {
+		drop = append(drop, envNetBird)
+	}
+	_, err := envfile.RemoveKeys(s.envPath(), drop...)
 	return err
 }
 
@@ -558,7 +564,7 @@ func (s *Service) waitPublic(c config.Settings, ip string, retry func() error) e
 		time.Sleep(min(5*time.Second, s.Settle/20+time.Millisecond))
 	}
 	if !dnsOK {
-		return fmt.Errorf("public DNS still doesn't give %s for %s after %s — check the record in your DNS provider, then run this again", ip, c.NetBirdDomain, s.Settle)
+		return fmt.Errorf("public DNS still doesn't give %s for %s after %s — check the record in your DNS provider, then finish with: hsctl controlplane setup", ip, c.NetBirdDomain, s.Settle)
 	}
 	if c.ControlPlane == config.OnHomeserver {
 		return fmt.Errorf("%s doesn't answer from the internet with a public certificate (%v).\n"+

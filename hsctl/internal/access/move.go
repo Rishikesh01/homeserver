@@ -103,7 +103,12 @@ func (s *Service) Move(o MoveOptions) error {
 		return err
 	}
 	if o.To == config.OnVPS {
-		if err := s.noStray(next.VPSProvider, c.VPSProvider); err != nil {
+		// The server the control plane runs on is in use; one the settings merely name isn't.
+		var inUse []string
+		if from == config.OnVPS {
+			inUse = append(inUse, c.VPSProvider)
+		}
+		if err := s.noStray(next.VPSProvider, inUse...); err != nil {
 			return err
 		}
 	}
@@ -208,7 +213,7 @@ func (s *Service) relocate(c, next config.Settings, copyData bool, confirm strin
 	// place still has everything: say how to get it back.
 	back := func(err error) error {
 		return fmt.Errorf("%w\n\nThe control plane is stopped. Its data on %s is untouched: start it there again with "+
-			"`hsctl controlplane up`, or run the move again to carry on", err, old.Host.Name())
+			"`hsctl controlplane up`. The move can be run again once it's up", err, old.Host.Name())
 	}
 	if copyData {
 		s.say("== copying its data to %s ==", dst.Host.Name())
@@ -250,6 +255,17 @@ func (s *Service) relocate(c, next config.Settings, copyData bool, confirm strin
 		return err
 	}
 
+	// A VPS stops being a device on the VPN when the control plane leaves it; its group can only
+	// go once it's out of it, and the next VPS takes its name. Done before anything that can stop
+	// the run, so `hsctl controlplane setup` finishing it finds the VPS already gone.
+	if from == config.OnVPS {
+		if _, err := dst.API().RemovePeer(token, "controlplane"); err != nil {
+			return err
+		}
+		// Its own client has nothing to connect to any more.
+		_ = old.Host.Docker(layout.NetBirdClient, nil, s.Out, s.Err, "compose", "down", "-v")
+	}
+
 	ip, err := s.point(next, st, confirm)
 	if err != nil {
 		return err
@@ -259,15 +275,6 @@ func (s *Service) relocate(c, next config.Settings, copyData bool, confirm strin
 	}
 
 	s.say("== NetBird's configuration follows the move ==")
-	// A VPS stops being a device on the VPN when the control plane leaves it; its group can only
-	// go once it's out of it, and the next VPS takes its name.
-	if from == config.OnVPS {
-		if _, err := dst.API().RemovePeer(token, "controlplane"); err != nil {
-			return err
-		}
-		// Its own client has nothing to connect to any more.
-		_ = old.Host.Docker(layout.NetBirdClient, nil, s.Out, s.Err, "compose", "down", "-v")
-	}
 	target := apiTarget{site: dst}
 	homeIP, _ := s.Local.VPNAddr()
 	// A VPS joins with a key that works once, and the VPS just left has used it: the next one
