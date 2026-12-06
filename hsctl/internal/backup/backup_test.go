@@ -197,7 +197,7 @@ func TestBackupAndRestore(t *testing.T) {
 			if snaps, err := s.Snapshots(); err != nil || !strings.Contains(snaps, "homeserver") {
 				return fmt.Errorf("snapshots: %v\n%s", err, snaps)
 			}
-			if stats, err := s.Stats(); err != nil || !strings.Contains(stats, "Total Size") {
+			if stats, err := s.Stats(); err != nil || !strings.Contains(stats, "on disk, ") || strings.Contains(stats, "\n") {
 				return fmt.Errorf("stats: %v\n%s", err, stats)
 			}
 			return nil

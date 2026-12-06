@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -124,10 +125,43 @@ func (s *Service) Snapshots() (string, error) {
 	return s.Restic.Output(s.Settings().Repo, "snapshots")
 }
 
-// Stats returns the repository's raw-data stats for the dashboard.
+// Stats says how much room the repository takes, in one line for the dashboard.
 func (s *Service) Stats() (string, error) {
-	out, err := s.Restic.Output(s.Settings().Repo, "stats", "--mode", "raw-data")
-	return strings.TrimSpace(out), err
+	out, err := s.Restic.Output(s.Settings().Repo, "stats", "--mode", "raw-data", "--json")
+	if err != nil {
+		return "", err
+	}
+	var st struct {
+		Size      float64 `json:"total_size"`
+		Raw       float64 `json:"total_uncompressed_size"`
+		Snapshots int     `json:"snapshots_count"`
+	}
+	// restic prints progress lines before the JSON on some versions: the answer is the last line.
+	line := out[strings.LastIndexByte(strings.TrimSpace(out), '\n')+1:]
+	if err := json.Unmarshal([]byte(line), &st); err != nil {
+		return "", fmt.Errorf("reading restic's stats: %w", err)
+	}
+	text := fmt.Sprintf("%s on disk, %d snapshot", humanSize(st.Size), st.Snapshots)
+	if st.Snapshots != 1 {
+		text += "s"
+	}
+	if st.Raw > st.Size {
+		text += fmt.Sprintf(" (%s before compression)", humanSize(st.Raw))
+	}
+	return text, nil
+}
+
+// humanSize writes a byte count the way restic does: 323.0 MiB.
+func humanSize(b float64) string {
+	units := []string{"B", "KiB", "MiB", "GiB", "TiB"}
+	i := 0
+	for b >= 1024 && i < len(units)-1 {
+		b, i = b/1024, i+1
+	}
+	if i == 0 {
+		return fmt.Sprintf("%.0f B", b)
+	}
+	return fmt.Sprintf("%.1f %s", b, units[i])
 }
 
 // Forget applies the retention policy and prunes.
