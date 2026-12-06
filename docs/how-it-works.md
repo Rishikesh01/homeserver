@@ -80,7 +80,7 @@ Remote access adds a second way in beside the first. Nothing above changes.
 ```mermaid
 flowchart LR
     dev["Phone or laptop"]
-    cp["NetBird control plane"]
+    cp["Control plane"]
     subgraph server["Home server"]
         nb["netbird-client"]
         caddy["Caddy"]
