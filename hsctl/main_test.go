@@ -24,7 +24,10 @@ func TestCLI(t *testing.T) {
 		want    string
 	}{
 		{"version", "", []string{"--version"}, false, "hsctl version"},
-		{"every command is there", "", []string{"--help"}, false, "apps        List apps"},
+		{"every command is there", "", []string{"--help"}, false, "apps         List apps"},
+		{"remote access commands", "", []string{"controlplane", "--help"}, false, "remove-old"},
+		{"infra commands", "", []string{"infra", "--help"}, false, "token"},
+		{"a move to nowhere", "", []string{"controlplane", "move", "--to", "cloud"}, true, "homeserver or vps"},
 		{"backup commands", "", []string{"backup", "--help"}, false, "replicate   Copy all snapshots"},
 		{"outside a checkout", t.TempDir(), []string{"status"}, true, "not in the homeserver repo"},
 		{"a bool flag's value after a space", "", []string{"setup", "--vw-signups", "false"}, true, "give a true/false flag its value with '='"},

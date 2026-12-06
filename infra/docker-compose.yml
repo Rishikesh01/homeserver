@@ -1,5 +1,5 @@
 # Terraform for what lives outside this box: the NetBird control plane's public DNS record (dns/),
-# the VPS it can run on (aws/) and NetBird's own network configuration (netbird/). hsctl runs it
+# the VPS it can run on (providers/<name>/) and NetBird's own network configuration (netbird/). hsctl runs it
 # with `docker compose run --rm <root> …`; nothing here is a long-running service, and the stack
 # never starts this folder.
 #
@@ -7,7 +7,7 @@
 # writes 0600) and its own state (state/<root>/, gitignored). The code is mounted read-only, and
 # `init` installs exactly the provider versions and hashes in the root's .terraform.lock.hcl.
 x-terraform: &terraform
-  image: ${TERRAFORM_IMAGE:-hashicorp/terraform:1.17.2}
+  image: ${TERRAFORM_IMAGE:-hashicorp/terraform:1.17.3}
   # The repo owner, so state files aren't left owned by root (hsctl fills these in).
   user: "${TF_UID:-0}:${TF_GID:-0}"
   # Host networking: the providers reach their APIs, and the NetBird root reaches the control
@@ -34,15 +34,26 @@ services:
       - ./state/dns:/state
       - ./state/plugins:/plugins
 
-  aws:
+  # The VPS, at whichever provider is chosen: a folder under providers/ (see providers/README.md).
+  # hsctl names the provider in .env (HS_PROVIDER) before each run. The provider's keys are in its
+  # own file, so one provider's code never sees another's keys, nor the Cloudflare or NetBird tokens.
+  vps:
     <<: *terraform
-    environment:
-      <<: *env
-      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
-      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+    env_file:
+      - path: ./state/${HS_PROVIDER:-none}/keys.env
+        required: false
     volumes:
-      - ./aws:/work:ro
-      - ./state/aws:/state
+      - ./providers/${HS_PROVIDER:-none}:/work:ro
+      - ./state/${HS_PROVIDER:-none}:/state
+      - ./state/plugins:/plugins
+
+  # Writes a provider's .terraform.lock.hcl (the plugin versions and hashes it installs from then
+  # on): run once for a provider you added that came without one. It gets no keys.
+  lock:
+    <<: *terraform
+    volumes:
+      - ./providers/${HS_PROVIDER:-none}:/work
+      - ./state/${HS_PROVIDER:-none}:/state
       - ./state/plugins:/plugins
 
   netbird:

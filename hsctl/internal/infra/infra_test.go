@@ -17,6 +17,7 @@ import (
 	"github.com/Rishikesh01/homeserver/hsctl/internal/infra"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/itest"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/provider"
 )
 
 func checkout(t *testing.T) paths.Repo {
@@ -24,7 +25,7 @@ func checkout(t *testing.T) paths.Repo {
 	return itest.CheckoutFolders(t, infra.Folder)
 }
 
-func runner(t *testing.T, repo paths.Repo) (*infra.Runner, *bytes.Buffer) {
+func runner(t *testing.T, repo paths.Repo) *infra.Runner {
 	t.Helper()
 	itest.NeedDocker(t)
 	var log bytes.Buffer
@@ -35,15 +36,25 @@ func runner(t *testing.T, repo paths.Repo) (*infra.Runner, *bytes.Buffer) {
 			t.Logf("terraform's output:\n%s", log.String())
 		}
 	})
-	return r, &log
+	return r
 }
 
 // The roots' own `terraform test` suites (mocked providers: no accounts needed) pass on the pinned
 // Terraform, with exactly the locked provider versions, and Terraform writes as the repo's owner.
 func TestModules(t *testing.T) {
 	repo := checkout(t)
-	r, _ := runner(t, repo)
-	for _, root := range infra.Roots {
+	r := runner(t, repo)
+	roots := []infra.Root{infra.DNS, infra.NetBird}
+	for _, p := range provider.List(provider.Dir(repo.Root)) {
+		if p.Problem != "" || !p.Shipped || !p.Locked {
+			t.Errorf("the provider %s that comes with the repo isn't ready to use: %+v", p.ID, p)
+		}
+		roots = append(roots, infra.Root(p.ID))
+	}
+	if len(roots) != 4 {
+		t.Fatalf("roots = %v, want dns, netbird and the two providers the repo comes with", roots)
+	}
+	for _, root := range roots {
 		t.Run(string(root), func(t *testing.T) {
 			if err := r.Init(root); err != nil {
 				t.Fatal(err)
@@ -120,7 +131,7 @@ func TestPlanApply(t *testing.T) {
 	if err := os.Chmod(filepath.Join(dns, "main.tf"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	r, _ := runner(t, repo)
+	r := runner(t, repo)
 	state := r.StateDir(infra.DNS)
 	vars := map[string]string{"name": "netbird.example.com", "ipv4": "203.0.113.7"}
 
@@ -128,7 +139,7 @@ func TestPlanApply(t *testing.T) {
 		t.Fatalf("Apply without a saved plan: %v, want a refusal", err)
 	}
 
-	p, err := r.Plan(infra.DNS, vars, false)
+	p, err := r.Plan(infra.DNS, vars)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +175,7 @@ func TestPlanApply(t *testing.T) {
 		t.Errorf("outputs = %v, want ipv4 203.0.113.7", out)
 	}
 
-	if p, err = r.Plan(infra.DNS, vars, false); err != nil {
+	if p, err = r.Plan(infra.DNS, vars); err != nil {
 		t.Fatal(err)
 	}
 	if !p.Empty() {
@@ -172,7 +183,7 @@ func TestPlanApply(t *testing.T) {
 	}
 
 	moved := map[string]string{"name": "netbird.example.com", "ipv4": "198.51.100.4", "server": "two"}
-	if p, err = r.Plan(infra.DNS, moved, false); err != nil {
+	if p, err = r.Plan(infra.DNS, moved); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := actions(p), map[string]infra.Action{"terraform_data.record": infra.Update, "terraform_data.server": infra.Replace}; !mapsEqual(got, want) {
@@ -216,8 +227,15 @@ func TestPlanApply(t *testing.T) {
 	if err := r.Apply(infra.DNS, ""); err == nil {
 		t.Fatal("tearing down went ahead without a confirmation")
 	}
+	if !r.Applied(infra.DNS) || r.Applied(infra.NetBird) {
+		t.Errorf("Applied before the teardown: dns %v (want true), netbird %v (want false)", r.Applied(infra.DNS), r.Applied(infra.NetBird))
+	}
 	if err := r.Apply(infra.DNS, " dns\n"); err != nil {
 		t.Fatal(err)
+	}
+	// Terraform keeps the state file after a teardown, with nothing in it: nothing stands any more.
+	if r.Applied(infra.DNS) {
+		t.Error("Applied is still true after everything was torn down")
 	}
 	if out, err = r.Outputs(infra.DNS); err != nil || len(out) != 0 {
 		t.Errorf("outputs after tearing down = %v, %v; want none", out, err)
@@ -240,22 +258,28 @@ func mapsEqual(a, b map[string]infra.Action) bool {
 }
 
 // Each root's container gets its own token and no other root's, so a run of the NetBird code
-// can't touch AWS and the like.
+// can't touch the VPS provider's account and the like, and a provider someone added sees neither
+// the Cloudflare token nor another provider's keys.
 func TestTokensStayWithTheirRoot(t *testing.T) {
 	itest.NeedDocker(t)
 	repo := checkout(t)
 	tokens := map[string][]string{
 		"dns":     {"CLOUDFLARE_API_TOKEN"},
-		"aws":     {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"},
+		"vps":     {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"},
 		"netbird": {"NB_MANAGEMENT_URL", "NB_PAT"},
+		"other":   {"DIGITALOCEAN_TOKEN"}, // another provider's: nobody gets it while aws runs
 	}
 	var env strings.Builder
-	for _, keys := range tokens {
-		for _, k := range keys {
+	for _, root := range []string{"dns", "netbird"} {
+		for _, k := range tokens[root] {
 			fmt.Fprintf(&env, "%s=secret-%s\n", k, k)
 		}
 	}
+	env.WriteString("HS_PROVIDER=aws\n")
 	itest.WriteFile(t, repo.Path(infra.Folder), ".env", env.String())
+	itest.WriteFile(t, repo.Path(infra.Folder, "state", "aws"), infra.KeysFile,
+		"AWS_ACCESS_KEY_ID='secret-AWS_ACCESS_KEY_ID'\nAWS_SECRET_ACCESS_KEY='secret-AWS_SECRET_ACCESS_KEY'\n")
+	itest.WriteFile(t, repo.Path(infra.Folder, "state", "digitalocean"), infra.KeysFile, "DIGITALOCEAN_TOKEN='secret-DIGITALOCEAN_TOKEN'\n")
 	out := itest.Docker(t, "compose", "--project-directory", repo.Path(infra.Folder), "config", "--format", "json")
 	var cfg struct {
 		Services map[string]struct {
@@ -269,47 +293,135 @@ func TestTokensStayWithTheirRoot(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &cfg); err != nil {
 		t.Fatal(err)
 	}
-	if len(cfg.Services) != len(infra.Roots) {
-		t.Fatalf("services = %d, want one per root (%d)", len(cfg.Services), len(infra.Roots))
+	// Where each service's code and state come from. lock is the one that may write to the code
+	// folder (the lock file of a provider that was added without one), and it gets no token.
+	folder := map[string]string{"dns": "dns", "netbird": "netbird", "vps": "aws", "lock": "aws"}
+	if len(cfg.Services) != len(folder) {
+		t.Fatalf("services = %d, want %d: dns, netbird, vps and lock", len(cfg.Services), len(folder))
 	}
-	for _, root := range infra.Roots {
-		svc, ok := cfg.Services[string(root)]
+	for name, want := range folder {
+		svc, ok := cfg.Services[name]
 		if !ok {
-			t.Errorf("no compose service for root %s", root)
+			t.Errorf("no compose service %s", name)
 			continue
 		}
 		for owner, keys := range tokens {
 			for _, k := range keys {
 				v := svc.Environment[k]
 				switch {
-				case owner == string(root) && (v == nil || *v != "secret-"+k):
-					t.Errorf("%s doesn't get its token %s", root, k)
-				case owner != string(root) && v != nil && *v != "":
-					t.Errorf("%s gets %s's token %s", root, owner, k)
+				case owner == name && (v == nil || *v != "secret-"+k):
+					t.Errorf("%s doesn't get its token %s", name, k)
+				case owner != name && v != nil && *v != "":
+					t.Errorf("%s gets %s's token %s", name, owner, k)
 				}
 			}
 		}
 		for _, v := range svc.Volumes {
-			if v.Target == "/work" && (!v.ReadOnly || filepath.Base(v.Source) != string(root)) {
-				t.Errorf("%s mounts %s at /work (read-only %v), want its own code, read-only", root, v.Source, v.ReadOnly)
+			if v.Target == "/work" && (v.ReadOnly == (name == "lock") || filepath.Base(v.Source) != want) {
+				t.Errorf("%s mounts %s at /work (read-only %v), want its own code, read-only for all but lock", name, v.Source, v.ReadOnly)
 			}
-			if v.Target == "/state" && filepath.Base(v.Source) != string(root) {
-				t.Errorf("%s mounts state %s, want its own", root, v.Source)
+			if v.Target == "/state" && filepath.Base(v.Source) != want {
+				t.Errorf("%s mounts state %s, want its own", name, v.Source)
 			}
 			if strings.HasSuffix(v.Source, "/"+infra.Folder) {
-				t.Errorf("%s mounts all of infra/ (and its .env): %s", root, v.Source)
+				t.Errorf("%s mounts all of infra/ (and its .env): %s", name, v.Source)
 			}
 		}
+	}
+}
+
+// A provider someone added, made of Terraform's built-in terraform_data so no account is needed:
+// its code is planned, applied and torn down like the ones that come with the repo, it gets its
+// keys and only its keys, and its lock file is written the first time it runs.
+func TestAddedProvider(t *testing.T) {
+	repo := checkout(t)
+	r := runner(t, repo)
+	const mainTF = `
+terraform {
+  backend "local" {}
+}
+
+variable "region" { type = string }
+variable "plan" {
+  type    = string
+  default = "small"
+}
+variable "name" { type = string }
+variable "ssh_public_key" { type = string }
+variable "ssh_from" { type = list(string) }
+
+# The key reaches the code as the environment variable its manifest names.
+variable "token" {
+  type      = string
+  sensitive = true
+}
+
+resource "terraform_data" "box" {
+  input = { name = var.name, region = var.region, plan = var.plan, authed = nonsensitive(var.token) != "" }
+}
+
+output "ipv4" { value = "203.0.113.9" }
+output "ssh_user" { value = "root" }
+output "name" { value = terraform_data.box.output.name }
+output "authed" { value = terraform_data.box.output.authed }
+`
+	const manifest = `{"name": "Mine", "keys": [{"env": "TF_VAR_token", "label": "Token"}],
+  "regions": [{"id": "north"}], "plans": [{"id": "small"}], "server": "terraform_data",
+  "resources": {"terraform_data": "box"}}`
+	p, err := provider.Install(provider.Dir(repo.Root), "mine", map[string][]byte{
+		provider.Manifest: []byte(manifest), provider.MainTF: []byte(mainTF)}, false)
+	if err != nil || p.Locked {
+		t.Fatalf("Install = %+v, %v", p, err)
+	}
+	itest.WriteFile(t, r.StateDir("mine"), infra.KeysFile, "TF_VAR_token='s3cret$HOME'\n")
+	if os.Geteuid() == 0 {
+		// As hsctl leaves it when it stores a provider's keys: the repo owner's.
+		itest.Chown(t, repo.Path(infra.Folder, "state"), itest.AdminUID, itest.AdminGID)
+	}
+	vars := map[string]any{"region": "north", "name": "homeserver-netbird", "ssh_public_key": "ssh-ed25519 AAAA", "ssh_from": []string{"198.51.100.4/32"}}
+	plan, err := r.Plan("mine", vars)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := plan.Sentences(); !slices.Equal(got, []string{"Create the box at Mine"}) {
+		t.Errorf("the plan reads %q", got)
+	}
+	if p, err := provider.Load(provider.Dir(repo.Root), "mine"); err != nil || !p.Locked {
+		t.Errorf("after its first run the provider has no lock file: %+v, %v", p, err)
+	}
+	if err := r.Apply("mine", ""); err != nil {
+		t.Fatal(err)
+	}
+	out, err := r.Outputs("mine")
+	if err != nil || out["ipv4"] != "203.0.113.9" || out["name"] != "homeserver-netbird" || out["authed"] != true {
+		t.Fatalf("outputs = %v, %v", out, err)
+	}
+	// Tearing it down deletes the server, so it has to be confirmed: by the server's name when the
+	// resource has one, else (as here) by the provider's.
+	if plan, err = r.PlanDestroy("mine"); err != nil {
+		t.Fatal(err)
+	}
+	if got := plan.Sentences(); !slices.Equal(got, []string{"Delete the box at Mine and everything on it"}) {
+		t.Errorf("the teardown reads %q", got)
+	}
+	var ce *infra.ConfirmError
+	if err := r.Apply("mine", "yes"); !errors.As(err, &ce) || ce.Want != "mine" {
+		t.Fatalf("tearing down without the name = %v", err)
+	}
+	if err := r.Apply("mine", "mine"); err != nil {
+		t.Fatal(err)
+	}
+	if r.Applied("mine") {
+		t.Error("the provider's server still counts as standing after its teardown")
 	}
 }
 
 // Describe says what a change does in words someone can confirm, and Losses flags what can't be
 // undone.
 func TestDescribe(t *testing.T) {
-	sshRule := map[string]any{"protocol": "tcp", "from_port": 22.0, "to_port": 22.0,
-		"cidrs": []any{"198.51.100.4/32"}, "cidr_list_aliases": []any{"lightsail-connect"}}
-	open := func(proto string, port float64) map[string]any {
-		return map[string]any{"protocol": proto, "from_port": port, "to_port": port, "cidrs": []any{"0.0.0.0/0"}}
+	aws, err := provider.Load(provider.Dir(itest.SourceRoot(t)), "aws")
+	if err != nil {
+		t.Fatal(err)
 	}
 	cases := []struct {
 		name string
@@ -327,20 +439,20 @@ func TestDescribe(t *testing.T) {
 			Before: map[string]any{"name": "netbird.example.com"}},
 			"Remove the public DNS record netbird.example.com"},
 		{"new server", infra.Change{Type: "aws_lightsail_instance", Action: infra.Create,
-			After: map[string]any{"name": "homeserver-netbird", "bundle_id": "small_3_0", "blueprint_id": "debian_12", "availability_zone": "eu-central-1a"}},
-			"Create the Lightsail server homeserver-netbird (plan small_3_0, debian_12) in eu-central-1a"},
+			After: map[string]any{"name": "homeserver-netbird", "bundle_id": "small_3_0"}},
+			"Create the Lightsail server homeserver-netbird at AWS Lightsail"},
 		{"replaced server", infra.Change{Type: "aws_lightsail_instance", Action: infra.Replace,
 			Before: map[string]any{"name": "homeserver-netbird"}, After: map[string]any{"name": "homeserver-netbird"}},
-			"Replace the Lightsail server homeserver-netbird: everything on it is lost"},
+			"Replace the Lightsail server homeserver-netbird at AWS Lightsail: everything on it is lost"},
 		{"deleted server", infra.Change{Type: "aws_lightsail_instance", Action: infra.Delete,
 			Before: map[string]any{"name": "homeserver-netbird"}},
-			"Delete the Lightsail server homeserver-netbird and everything on it"},
+			"Delete the Lightsail server homeserver-netbird at AWS Lightsail and everything on it"},
 		{"released IP", infra.Change{Type: "aws_lightsail_static_ip", Action: infra.Delete,
 			Before: map[string]any{"name": "homeserver-netbird-ip", "ip_address": "203.0.113.7"}},
-			"Release the static IP homeserver-netbird-ip (203.0.113.7): that address can't be had back"},
+			"Delete the static IP homeserver-netbird-ip at AWS Lightsail"},
 		{"firewall", infra.Change{Type: "aws_lightsail_instance_public_ports", Action: infra.Create,
-			After: map[string]any{"instance_name": "homeserver-netbird", "port_info": []any{open("tcp", 443), open("udp", 3478), sshRule}}},
-			"Set homeserver-netbird's firewall to open only 22/tcp from 198.51.100.4/32 and lightsail-connect, 3478/udp, 443/tcp"},
+			After: map[string]any{"instance_name": "homeserver-netbird"}},
+			"Create the firewall at AWS Lightsail"},
 		{"policy", infra.Change{Type: "netbird_policy", Action: infra.Create,
 			After: map[string]any{"name": "family to homeserver", "rule": []any{map[string]any{"protocol": "tcp", "ports": []any{"443"}}}}},
 			`Create the NetBird access policy "family to homeserver" (tcp 443)`},
@@ -354,13 +466,13 @@ func TestDescribe(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := infra.Describe(c.c); got != c.want {
+			if got := (&infra.Plan{Root: "aws", Provider: aws}).Describe(c.c); got != c.want {
 				t.Errorf("Describe = %q\nwant       %q", got, c.want)
 			}
 		})
 	}
 
-	p := &infra.Plan{Root: infra.AWS, Changes: []infra.Change{cases[0].c, cases[6].c, cases[4].c}}
+	p := &infra.Plan{Root: "aws", Provider: aws, Changes: []infra.Change{cases[0].c, cases[6].c, cases[4].c}}
 	var lost []string
 	for _, c := range p.Losses() {
 		lost = append(lost, c.Type)
@@ -372,7 +484,7 @@ func TestDescribe(t *testing.T) {
 	if got := p.Confirmation(); got != "homeserver-netbird" {
 		t.Errorf("Confirmation = %q, want the server's name", got)
 	}
-	ip := &infra.Plan{Root: infra.AWS, Changes: []infra.Change{cases[6].c}}
+	ip := &infra.Plan{Root: "aws", Provider: aws, Changes: []infra.Change{cases[6].c}}
 	if got := ip.Confirmation(); got != "aws" {
 		t.Errorf("Confirmation without a server = %q, want the root's name", got)
 	}

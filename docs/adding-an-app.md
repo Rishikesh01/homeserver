@@ -37,15 +37,21 @@ pattern of the existing blocks:
 {$SERVER_IP}:{$MYAPP_HTTPS} {
 	bind 0.0.0.0
 	tls internal
+	import app_offline
 	reverse_proxy {$MYAPP_UPSTREAM}
 }
 ```
 
 Then, in [`caddy/docker-compose.yml`](../caddy/docker-compose.yml):
 
-- publish the port — `"${MYAPP_HTTPS:-8449}:${MYAPP_HTTPS:-8449}"`,
+- publish the port — `"${MYAPP_HTTPS:-8451}:${MYAPP_HTTPS:-8451}"`,
 - add the upstream default — `MYAPP_UPSTREAM: ${MYAPP_UPSTREAM:-myapp:80}`,
-- add the port variable — `MYAPP_HTTPS: ${MYAPP_HTTPS:-8449}`.
+- add the port variable — `MYAPP_HTTPS: ${MYAPP_HTTPS:-8451}`.
+
+Pick a port nothing else uses: `8443`–`8448` are the shipped apps, and `8449` and `8450` belong
+to NetBird's control plane when [remote access](remote-access.md) runs it on this server.
+`import app_offline` shows the "this app isn't running" page while the app is switched off or
+still starting.
 
 Finally add the new `MYAPP_HTTPS` line to the `caddy/.env` defaults in
 [`hsctl/internal/provision/provision.go`](../hsctl/internal/provision/provision.go) so a fresh
@@ -56,11 +62,11 @@ Finally add the new `MYAPP_HTTPS` line to the `caddy/.env` defaults in
 Add an entry to [`services.json`](../services.json) with that `https_port`:
 
 ```json
-{ "key": "myapp", "name": "My app", "icon": "🧩", "desc": "What it does", "https_port": 8449 }
+{ "key": "myapp", "name": "My app", "icon": "🧩", "desc": "What it does", "https_port": 8451, "dir": "myapp" }
 ```
 
-Fields: `key`, `name`, `icon`, `desc`, `https_port`, and an optional `path` (Pi-hole uses
-`"path": "/admin"`). The dashboard reads this file on each load, so the tile appears without
+Fields: `key`, `name`, `icon`, `desc`, `https_port`, `dir` (the app's folder, which ties the tile
+to the app's on/off switch), and an optional `path` (Pi-hole uses `"path": "/admin"`). The dashboard reads this file on each load, so the tile appears without
 a rebuild.
 
 ## 4. Start it
@@ -71,7 +77,14 @@ hsctl up
 
 `hsctl up` brings up every service directory it knows about, then Caddy last. The start order
 lives in [`hsctl/internal/layout/layout.go`](../hsctl/internal/layout/layout.go) — add your
-service there so it starts before the proxy.
+service's folder to `Services` there so it starts before the proxy. That also makes it an app
+you can switch on and off, and puts its volumes in the backups. Add its container name to
+`ContainerFilters` and `Containers`, and its folder to `ComposeProjects`, in the same file so
+`hsctl status`, the dashboard's Overview and `hsctl uninstall` know it. Then rebuild hsctl (`make -C hsctl install`).
+
+The app is now on the home network. It gets no name under [remote access](remote-access.md) by
+itself: for that, add a `handle` block for it to [`caddy/vpn.caddy`](../caddy/vpn.caddy) and its
+name to `VPNHosts` in `layout.go`.
 
 ## Try it in the sandbox first
 

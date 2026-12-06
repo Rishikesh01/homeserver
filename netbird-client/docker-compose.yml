@@ -1,0 +1,41 @@
+# This machine's own connection to the NetBird VPN. On the homeserver it is what makes the apps
+# reachable over the VPN: Caddy's VPN sites answer on the address NetBird gives this box. On a VPS
+# that runs the control plane, the same project lets the homeserver reach its admin listener.
+#
+# It is infrastructure, like Caddy: "Stop apps" never stops it. hsctl writes .env (0600: the setup
+# key is a secret) and starts it once remote access is set up.
+services:
+  netbird-client:
+    image: ${NETBIRD_CLIENT_IMAGE:-netbirdio/netbird:0.84.1}
+    container_name: netbird-client
+    restart: unless-stopped
+    # The host's network, so the VPN interface (wt0) is the host's own and Docker's published
+    # ports answer on it.
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - SYS_ADMIN
+      - SYS_RESOURCE
+    devices:
+      - /dev/net/tun
+    environment:
+      NB_MANAGEMENT_URL: ${NB_MANAGEMENT_URL:?run hsctl controlplane setup first}
+      # Used once, to join. After that the identity in the volume is what counts.
+      NB_SETUP_KEY: ${NB_SETUP_KEY:-}
+      NB_HOSTNAME: ${NB_HOSTNAME:-homeserver}
+      # This machine's DNS stays its own: nothing on the LAN may come to depend on the VPN.
+      NB_DISABLE_DNS: "true"
+      # The client still runs its own resolver, by default on port 53 of the VPN address. Started
+      # before Pi-hole, that takes the port Pi-hole binds on every address (0.0.0.0:53), and
+      # Pi-hole then can't start. Nothing here uses it, so it sits on a loopback address of its own instead.
+      NB_DNS_RESOLVER_ADDRESS: "127.0.0.153:5053"
+      # Only what the access policies allow reaches this box; never a route for other networks.
+      NB_DISABLE_CLIENT_ROUTES: "true"
+      NB_DISABLE_SERVER_ROUTES: "true"
+      NB_LOG_FILE: console
+    volumes:
+      # The machine's identity on the VPN (its key): keep it and the box keeps its address.
+      - netbird-client:/var/lib/netbird
+
+volumes:
+  netbird-client:

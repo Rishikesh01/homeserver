@@ -36,6 +36,12 @@ Every snapshot also carries hsctl's config: each app's `.env`, `setup.conf`, `ba
 `.backup-env`, `.ui-password`, `pihole/custom.list` and `services.json` — everything a rebuild on
 new hardware needs except `.restic-password` (keep that somewhere else — see below).
 
+With [remote access](remote-access.md) set up, a snapshot also holds this server's identity on
+the VPN (the `netbird-client` volume and `.env`) and, while the control plane runs on this
+server, its database and settings (`controlplane/`). It never holds `infra/.env` (the tokens) or
+`infra/state/` (Terraform's state, VPS provider keys, the SSH key for the VPS), nor VPS providers
+you added: see [What is kept where](remote-access.md#what-is-kept-where).
+
 `backup run` needs `sudo` because it reads the Docker volume files, which are owned by root; run
 without it, it refuses instead of saving a snapshot that's missing every file it couldn't read.
 One state-changing hsctl operation runs at a time — a backup, a restore, a dashboard job or a

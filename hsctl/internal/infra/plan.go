@@ -6,6 +6,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+
+	"github.com/Rishikesh01/homeserver/hsctl/internal/provider"
 )
 
 // Action is what a plan does to one resource.
@@ -21,8 +23,8 @@ const (
 
 // Change is one resource a plan would change.
 type Change struct {
-	Address string // e.g. aws_lightsail_instance.control_plane
-	Type    string // e.g. aws_lightsail_instance
+	Address string // e.g. cloudflare_dns_record.control_plane
+	Type    string // e.g. cloudflare_dns_record
 	Action  Action
 	// Before is the resource now; After is what it becomes, without the values that are only
 	// known once it's applied (a new server's IP).
@@ -33,6 +35,9 @@ type Change struct {
 type Plan struct {
 	Root    Root
 	Changes []Change
+	// Provider is the VPS provider whose root this is (the zero value for dns and netbird): it
+	// names the root's resources and says which of them is the server.
+	Provider provider.Provider
 }
 
 // Empty reports whether the plan changes nothing.
@@ -50,10 +55,6 @@ func (p *Plan) Losses() []Change {
 	return out
 }
 
-// servers are the resource types that are a whole server: deleting one deletes the control plane
-// on it. One per VPS provider.
-var servers = map[string]bool{"aws_lightsail_instance": true}
-
 // Confirmation is what the operator has to type before Apply carries out a plan that loses
 // something: the name of the server it deletes or replaces, else the root's name. It's "" when
 // nothing is lost.
@@ -63,7 +64,7 @@ func (p *Plan) Confirmation() string {
 		return ""
 	}
 	for _, c := range losses {
-		if n, _ := c.Before["name"].(string); servers[c.Type] && n != "" {
+		if n, _ := c.Before["name"].(string); c.Type == p.Provider.Server && n != "" {
 			return n
 		}
 	}
@@ -74,7 +75,7 @@ func (p *Plan) Confirmation() string {
 func (p *Plan) Sentences() []string {
 	out := make([]string, len(p.Changes))
 	for i, c := range p.Changes {
-		out[i] = Describe(c)
+		out[i] = p.Describe(c)
 	}
 	return out
 }
@@ -121,7 +122,46 @@ func parsePlan(b []byte) (*Plan, error) {
 	return p, nil
 }
 
-// Describe puts one change in plain words, for the preview someone confirms before Apply.
+// Describe puts one of the plan's changes in plain words, for the preview someone confirms before
+// Apply. A VPS provider's resources are named the way its manifest names them.
+func (p *Plan) Describe(c Change) string {
+	noun := p.Provider.Noun(c.Type)
+	if noun == "" {
+		return Describe(c)
+	}
+	now := c.After
+	if c.Action == Delete {
+		now = c.Before
+	}
+	what := "the " + noun
+	if n, _ := now["name"].(string); n != "" {
+		what += " " + n
+	} else if n, _ := c.Before["name"].(string); n != "" {
+		what += " " + n
+	}
+	if p.Provider.Name != "" {
+		what += " at " + p.Provider.Name
+	}
+	server := c.Type == p.Provider.Server
+	switch c.Action {
+	case Create:
+		return "Create " + what
+	case Delete:
+		if server {
+			return "Delete " + what + " and everything on it"
+		}
+		return "Delete " + what
+	case Replace:
+		if server {
+			return "Replace " + what + ": everything on it is lost"
+		}
+		return "Replace " + what + " with a new one"
+	}
+	return "Change " + what
+}
+
+// Describe puts one change to the DNS record or to NetBird's configuration in plain words; any
+// other resource is named by its address.
 func Describe(c Change) string {
 	now := c.After
 	if c.Action == Delete {
@@ -148,40 +188,6 @@ func Describe(c Change) string {
 		default:
 			return fmt.Sprintf("Point %s at %s instead of %s", name, get(now, "content"), get(c.Before, "content"))
 		}
-	case "aws_lightsail_instance":
-		switch c.Action {
-		case Create:
-			return fmt.Sprintf("Create the Lightsail server %s (plan %s, %s) in %s", name,
-				get(now, "bundle_id"), get(now, "blueprint_id"), get(now, "availability_zone"))
-		case Delete:
-			return fmt.Sprintf("Delete the Lightsail server %s and everything on it", name)
-		case Replace:
-			return fmt.Sprintf("Replace the Lightsail server %s: everything on it is lost", name)
-		default:
-			return fmt.Sprintf("Change the Lightsail server %s", name)
-		}
-	case "aws_lightsail_static_ip":
-		switch c.Action {
-		case Create:
-			return fmt.Sprintf("Reserve a static IP (%s)", name)
-		default:
-			return fmt.Sprintf("Release the static IP %s (%s): that address can't be had back", name, get(c.Before, "ip_address"))
-		}
-	case "aws_lightsail_static_ip_attachment":
-		if c.Action == Delete {
-			return fmt.Sprintf("Detach the static IP from %s", get(now, "instance_name"))
-		}
-		return fmt.Sprintf("Attach the static IP to %s", get(now, "instance_name"))
-	case "aws_lightsail_key_pair":
-		if c.Action == Delete {
-			return fmt.Sprintf("Remove the SSH key %s from Lightsail", name)
-		}
-		return fmt.Sprintf("Give Lightsail hsctl's SSH key (%s)", name)
-	case "aws_lightsail_instance_public_ports":
-		if c.Action == Delete {
-			return fmt.Sprintf("Remove %s's firewall rules", get(now, "instance_name"))
-		}
-		return fmt.Sprintf("Set %s's firewall to open only %s", get(now, "instance_name"), ports(now["port_info"]))
 	case "netbird_group":
 		return fmt.Sprintf("%s the NetBird group %s", verb(c.Action), name)
 	case "netbird_policy":
@@ -213,38 +219,6 @@ func verb(a Action) string {
 		return "Replace"
 	}
 	return "Change"
-}
-
-// ports lists a Lightsail firewall's rules: "443/tcp, 3478/udp, 22/tcp from 198.51.100.4/32 and
-// lightsail-connect".
-func ports(v any) string {
-	rules, _ := v.([]any)
-	var out []string
-	for _, r := range rules {
-		m, _ := r.(map[string]any)
-		from, to := fmt.Sprint(m["from_port"]), fmt.Sprint(m["to_port"])
-		s := from
-		if from != to {
-			s += "-" + to
-		}
-		s += "/" + fmt.Sprint(m["protocol"])
-		var who []string
-		for _, k := range []string{"cidrs", "cidr_list_aliases"} {
-			l, _ := m[k].([]any)
-			for _, x := range l {
-				who = append(who, fmt.Sprint(x))
-			}
-		}
-		if len(who) > 0 && !slices.Equal(who, []string{"0.0.0.0/0"}) {
-			s += " from " + strings.Join(who, " and ")
-		}
-		out = append(out, s)
-	}
-	sort.Strings(out)
-	if len(out) == 0 {
-		return "nothing"
-	}
-	return strings.Join(out, ", ")
 }
 
 // rules sums up a NetBird policy's rules: " (tcp 443)".

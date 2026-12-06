@@ -35,7 +35,7 @@
 	handle_errors {
 		@down {
 			expression `{err.status_code} == 502`
-			not host dash.{$APP_DOMAIN}
+			not host dash.{$APP_DOMAIN} netbird-admin.{$APP_DOMAIN}
 		}
 		handle @down {
 			import offline_page https://dash.{$APP_DOMAIN}/
@@ -85,6 +85,14 @@
 	@image host image.{$APP_DOMAIN}
 	handle @image {
 		reverse_proxy {$IMAGETOOLS_UPSTREAM}
+	}
+
+	# The NetBird admin dashboard and its REST API, when this install runs its own control plane:
+	# its admin listener, on this box or over the VPN on the VPS. hsctl sets the address; without
+	# a control plane of our own there is nothing behind this name.
+	@netbird host netbird-admin.{$APP_DOMAIN}
+	handle @netbird {
+		reverse_proxy {$NETBIRD_ADMIN_UPSTREAM:127.0.0.1:9}
 	}
 
 	# A name under APP_DOMAIN that isn't an app.

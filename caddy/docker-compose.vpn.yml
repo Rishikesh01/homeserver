@@ -8,7 +8,7 @@ services:
     # no DNS provider modules. This is the same Caddy release as the stock pin with the Cloudflare
     # module compiled in — caddybuilds' automated build (github.com/CaddyBuilds/caddy-cloudflare),
     # pinned by tag like every other image here.
-    image: ${CADDY_DNS_IMAGE:-ghcr.io/caddybuilds/caddy-cloudflare:2.11.7-alpine}
+    image: ${CADDY_DNS_IMAGE:-ghcr.io/caddybuilds/caddy-cloudflare:2.11.9-alpine}
     environment:
       # The apps live at <app>.APP_DOMAIN, e.g. vault.home.example.com.
       APP_DOMAIN: ${APP_DOMAIN}
@@ -17,5 +17,8 @@ services:
       CF_API_TOKEN: ${CF_API_TOKEN}
       # The addresses NetBird gives peers. Requests from anywhere else are dropped.
       VPN_RANGE: ${VPN_RANGE:-100.64.0.0/10}
+      # A self-hosted NetBird control plane's admin listener (hsctl sets it): on this box, or the
+      # VPS's NetBird address. Unset, netbird-admin.APP_DOMAIN answers 502.
+      NETBIRD_ADMIN_UPSTREAM: ${NETBIRD_ADMIN_UPSTREAM:-127.0.0.1:9}
     volumes:
       - ./vpn.caddy:/etc/caddy/sites.d/vpn.caddy:ro

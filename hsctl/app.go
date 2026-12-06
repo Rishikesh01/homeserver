@@ -3,11 +3,13 @@ package main
 import (
 	"time"
 
+	"github.com/Rishikesh01/homeserver/hsctl/internal/access"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/backup"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/config"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/devices"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/docker"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/images"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/infra"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/install"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/oplock"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
@@ -45,6 +47,8 @@ type app struct {
 	updates *updates.Checker
 	images  *images.Checker
 	vpn     *vpn.Service
+	infra   *infra.Runner
+	access  *access.Service
 }
 
 func newApp(repo paths.Repo) *app {
@@ -68,6 +72,9 @@ func newApp(repo paths.Repo) *app {
 	a.updates = updates.New(repo, a.docker, reg, a.stack.ContainerNames, a.term)
 	a.images = images.New(repo, reg)
 	a.vpn = vpn.New(repo, a.store, a.prov, a.docker)
+	a.infra = infra.New(repo, a.docker)
+	a.access = access.New(repo, a.store, a.infra, a.docker, a.vpn)
+	a.access.Backup = a.backup
 	return a
 }
 

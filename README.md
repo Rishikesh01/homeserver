@@ -105,7 +105,7 @@ toolchain — and `sudo hsctl uninstall` removes everything **except your data a
 | <img src="docs/screenshots/install.png" alt="hsctl install output"> | <img src="docs/screenshots/setup-settings.png" alt="Setup wizard settings"> |
 | **Your logins** — save the generated app credentials before starting | **Ready** — live startup progress, then install the certificate on each device |
 | <img src="docs/screenshots/setup-logins.png" alt="Generated app logins"> | <img src="docs/screenshots/setup-complete.png" alt="Setup complete and certificate step"> |
-| **Admin** — CPU/RAM/disk, SMART health, backup freshness, container control | **Command Center** — every `hsctl` command as an explained card |
+| **Overview** (the admin area's first page) — CPU/RAM/disk, SMART health, backup freshness, container control | **Command Center** — every `hsctl` command as an explained card |
 | <img src="docs/screenshots/admin.png" alt="Admin dashboard"> | <img src="docs/screenshots/commands.png" alt="Command Center"> |
 | **Apps** — switch any app on or off; its data is kept, so switching back on is instant | **Updates** — newer app versions at a glance, routine ones applied in one click |
 | <img src="docs/screenshots/apps-enable-disable.png" alt="Apps page"> | <img src="docs/screenshots/updates.png" alt="Updates page"> |
@@ -113,6 +113,8 @@ toolchain — and `sudo hsctl uninstall` removes everything **except your data a
 | <img src="docs/screenshots/backups.png" alt="Backups page"> | <img src="docs/screenshots/drives.png" alt="Drives page"> |
 | **Terminal** — a real shell on the server, admin-gated | **Setup guide** — the onboarding page you hand to a new user |
 | <img src="docs/screenshots/terminal.png" alt="Terminal"> | <img src="docs/screenshots/setup-guide.png" alt="Setup guide"> |
+| **Remote access** — live status, the apps' names, moving the control plane | **Remote access settings** — where the control plane runs, keys, VPS providers |
+| <img src="docs/screenshots/remote-access.png" alt="Remote access page"> | <img src="docs/screenshots/remote-access-settings.png" alt="Remote access settings and VPS providers"> |
 
 </details>
 
@@ -226,6 +228,7 @@ More on the security posture: **[docs/security.md](docs/security.md)**.
 sudo hsctl install                Dashboard as a systemd service (+ first-install bootstrap → setup wizard)
 hsctl setup                       Configure and generate each service's .env (interactive)
 hsctl up | down | status          Start / stop / inspect the stack
+hsctl restart                     Stop the apps and start the stack again (Caddy keeps running)
 hsctl updates                     Check whether newer app images are available (read-only)
 hsctl images                      Check every app image runs on amd64 and arm64 — this machine included
 hsctl get-ca                      Write caddy-root-ca.crt to install on devices
@@ -237,13 +240,18 @@ hsctl backup config | init | run  Configure / create / write to the encrypted re
 hsctl backup list | forget        List snapshots / apply retention and prune
 hsctl backup verify               Self-test backup+restore on throwaway volumes
 hsctl backup replicate            Copy every snapshot to the off-site replica
+hsctl backup check                Check the real backup repository is intact
 hsctl backup restore [snapshot]   Extract a snapshot (--into-volumes = one-command DR)
+hsctl controlplane setup | move   Remote access over NetBird: set it up / move its control plane
+hsctl infra token | providers | plan   Remote access: store tokens, list VPS providers, preview changes
+hsctl vpn [enable|disable|join]   Remote access: check, serve or stop serving the apps' VPN names
 sudo hsctl uninstall              Remove everything EXCEPT your data (--data / --all delete more)
 ```
 
-Every one of these is also a card in the dashboard's Command Center, with an explanation and a
-Run button (uninstall stays terminal-only, deliberately). Full reference:
-**[hsctl/README.md](hsctl/README.md)**.
+Almost all of these are in the dashboard too: most as a card in the Command Center, with an
+explanation and a Run button, and the rest on their own page (Apps, Updates, Backups, Remote
+access). `uninstall`, `secrets set-ui-password` and `infra destroy` stay terminal-only,
+deliberately. Full reference: **[hsctl/README.md](hsctl/README.md)**.
 
 ---
 
@@ -266,7 +274,9 @@ And if you're done, leaving is as safe as staying: **`sudo hsctl uninstall`** re
 apps, their images, the services, the test sandbox, the generated secrets and `hsctl`
 itself — but keeps your **app data volumes and backups**. Deleting those too is explicit
 (`--data` for the volumes, `--all` for the backups as well) and always sits behind a typed
-double confirmation.
+double confirmation. If you set up [remote access](docs/remote-access.md), uninstall does **not**
+remove what that made outside this machine — a VPS (which keeps costing money) and a public DNS
+record. Tear those down first with `hsctl infra destroy`; uninstall lists the exact commands.
 
 ---
 
@@ -302,6 +312,8 @@ Details: **[docs/backup-restore.md](docs/backup-restore.md)**.
 | [docs/security.md](docs/security.md) | Threat model, hardening, where secrets live, rotating passwords |
 | [docs/backup-restore.md](docs/backup-restore.md) | Backups, the verify drill, off-site replica, disaster recovery |
 | [docs/configuration.md](docs/configuration.md) | Every configurable value, in one place |
+| [docs/remote-access.md](docs/remote-access.md) | Reaching the apps from anywhere over NetBird (opt-in) |
+| [infra/providers/README.md](infra/providers/README.md) | Adding a VPS provider of your own for remote access |
 | [docs/adding-an-app.md](docs/adding-an-app.md) | Add your own service to the stack and dashboard |
 | [ONBOARDING.md](ONBOARDING.md) | The page you hand to a new person or device |
 | [hsctl/README.md](hsctl/README.md) | `hsctl` command reference and the web admin pages |
@@ -327,7 +339,8 @@ See **[CONTRIBUTING.md](CONTRIBUTING.md)** for the details, and
 
 > [!WARNING]
 > This is designed for a **LAN only** — don't port-forward it. The threat model and
-> hardening checklist are in **[docs/security.md](docs/security.md)**.
+> hardening checklist are in **[docs/security.md](docs/security.md)**. To reach the apps from
+> outside, use the built-in VPN setup instead: **[docs/remote-access.md](docs/remote-access.md)**.
 
 ---
 

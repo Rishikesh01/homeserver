@@ -183,68 +183,73 @@ func parseSetupForm(base config.Settings, r *http.Request) (config.Settings, err
 	return c, nil
 }
 
-const setupTmpl = `<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>Set up your home server</title>
-<style>{{css}}
-.steps{display:flex;gap:8px;margin:0 0 22px;font-size:14px;color:var(--muted)}
-.steps b{color:var(--fg)}.steps span:not(:last-child):after{content:"›";margin-left:8px}
-label{display:block;margin:14px 0 4px;font-weight:600}.hint{color:var(--muted);font-size:13.5px;margin:2px 0 0}
-.secret{display:grid;grid-template-columns:1fr auto;gap:10px;align-items:center;background:#0b0d11;border:1px solid #2a2f3a;border-radius:8px;padding:10px 12px;margin:8px 0}
-.secret .l{color:var(--muted);font-size:13px}.secret code{font-size:15px;background:none;padding:0;word-break:break-all}
+const setupTmpl = `{{head "Set up your home server"}}
+<style>
+.secret{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:center;padding:11px 0;border-bottom:1px solid var(--line)}
+.secret:last-child{border-bottom:0}.secret .l{color:var(--muted);font-size:0.867rem}
+.secret code{font-size:1rem;background:none;border:0;padding:0;word-break:break-all}
 #done{display:none}
-</style></head><body><div class="wrap">
-<h1>🏠 Set up your home server</h1>
-<div class="steps">
-<span{{if eq .Step 1}}><b>1 Settings</b>{{else}}>1 Settings{{end}}</span>
-<span{{if eq .Step 2}}><b>2 Your logins</b>{{else}}>2 Your logins{{end}}</span>
-<span>3 Start</span><span>4 Certificate</span></div>
+</style>{{top "" "bare" "mid"}}
+<h1>Set up your home server</h1>
+<p class="sub">Four short steps. Everything can be changed later.</p>
+<ol class="stepper">
+<li class="{{if eq .Step 1}}on{{else}}done{{end}}"><i>{{if eq .Step 1}}1{{else}}✓{{end}}</i>Settings</li>
+<li{{if eq .Step 2}} class="on"{{end}}><i>2</i>Your logins</li>
+<li><i>3</i>Start</li><li><i>4</i>Certificate</li></ol>
 
 {{if eq .Step 1}}
-<p class="sub">These were detected automatically — check them and press <b>Continue</b>. Everything can be changed later.</p>
 {{if .Err}}<div class="banner">{{.Err}}</div>{{end}}
-<form method="post" action="/setup" class="card">
-  <label for="server_ip">Server address (LAN IP)</label>
+<form method="post" action="/setup">
+<section class="panel">
+  <h2>Settings</h2>
+  <p class="muted">These were detected automatically — check them and continue.</p>
+  <div class="field"><label for="server_ip">Server address (LAN IP)</label>
   <input class="in" id="server_ip" name="server_ip" value="{{.Cfg.ServerIP}}" required>
-  <p class="hint">The address everyone will use, e.g. <code>https://{{.Cfg.ServerIP}}</code>. Give the server a fixed IP (a “DHCP reservation”) in your router so it never changes.</p>
-
-  <label for="tz">Timezone</label>
+  <p class="hint">The address everyone will use, e.g. <code>https://{{.Cfg.ServerIP}}</code>. Give the server a fixed IP (a “DHCP reservation”) in your router so it never changes.</p></div>
+  <div class="cols">
+  <div class="field"><label for="tz">Timezone</label>
   <input class="in" id="tz" name="tz" value="{{.Cfg.TZ}}" required>
-  <p class="hint">Used for Pi-hole's statistics and backup times, e.g. <code>Europe/Brussels</code>.</p>
-
-  <label for="pihole_dns_bind">Pi-hole DNS listen address</label>
+  <p class="hint">For Pi-hole's statistics and backup times, e.g. <code>Europe/Brussels</code>.</p></div>
+  <div class="field"><label for="pihole_dns_bind">Pi-hole DNS listen address</label>
   <input class="in" id="pihole_dns_bind" name="pihole_dns_bind" value="{{.Cfg.PiholeDNSBind}}">
-  <p class="hint">Leave as is. <code>0.0.0.0</code> = all interfaces; the server IP is suggested when something on this machine already uses port 53.</p>
-
-  <label>Apps to run</label>
-  {{range .Apps}}<label style="font-weight:400;margin:4px 0"><input type="checkbox" name="apps" value="{{.Dir}}" {{if .Enabled}}checked{{end}}> {{.Icon}} <b>{{.Name}}</b> <span class="hint" style="display:inline">— {{.Desc}}</span></label>
-  {{end}}<p class="hint">Untick anything you don't want. You can switch apps on or off later from Admin → Apps; nothing is deleted.</p>
-
-  <label><input type="checkbox" name="vw_signups" {{if .Cfg.VWSignupsAllowed}}checked{{end}}> Let anyone on the network create a Vaultwarden (password manager) account</label>
-  <p class="hint">Handy while your family signs up. You can switch it off later for invitation-only.</p>
-
-  <p style="margin-top:20px"><button class="btn" type="submit">Continue →</button></p>
+  <p class="hint">Leave as is. <code>0.0.0.0</code> = all interfaces; the server IP is suggested when something on this machine already uses port 53.</p></div>
+  </div>
+</section>
+<section class="panel">
+  <h2>Apps to run</h2>
+  <p class="muted">Untick anything you don't want. You can switch apps on or off later from Admin → Apps; nothing is deleted.</p>
+  {{range .Apps}}<label class="pick"><input type="checkbox" name="apps" value="{{.Dir}}" {{if .Enabled}}checked{{end}}><span>{{.Icon}} <b>{{.Name}}</b><small>{{.Desc}}</small></span></label>
+  {{end}}
+  <label class="pick" style="margin-top:14px"><input type="checkbox" name="vw_signups" {{if .Cfg.VWSignupsAllowed}}checked{{end}}><span><b>Let anyone on the network create a password-manager account</b><small>Handy while your family signs up to Vaultwarden. You can switch it off later for invitation-only.</small></span></label>
+</section>
+<div class="row"><button class="btn" type="submit">Continue →</button></div>
 </form>
 <p class="foot">Dashboard port: {{.Cfg.UIPort}} (set by <code>hsctl install</code>). · <a href="/help">Setup guide</a> · <a href="/logout">Log out</a></p>
 
 {{else}}
-<p class="sub">Settings saved and every app configured. These are the <b>admin logins it just created</b>.</p>
+<section class="panel">
+<h2>Your logins</h2>
+<p class="muted">Settings saved and every app configured. These are the admin logins it just created.</p>
 <div class="note"><b>Save these now</b> — into a notes app for the moment, then into Vaultwarden once it's running. The Vaultwarden admin token is only ever shown here; the others can be shown again from the Command Center (“Show logins”).</div>
 {{range .Secrets}}<div class="secret"><div><div class="l">{{.Label}}</div><code>{{.Value}}</code></div>
-<button class="btn gray" type="button" data-copy="{{.Value}}">Copy</button></div>{{end}}
+<button class="btn gray sm" type="button" data-copy="{{.Value}}">Copy</button></div>{{end}}
 {{if not .Secrets}}<p>(No new logins — the configs already existed, so nothing was regenerated.)</p>{{end}}
+</section>
 
-<h3 style="margin-top:26px">3 · Start everything</h3>
-<p class="hint">Downloads the apps the first time (a few minutes on a slow connection) and starts them. Watch the progress below.</p>
-<p><label style="display:inline;font-weight:400"><input type="checkbox" id="saved"> I've saved the logins above</label></p>
-<p><button class="btn green" id="start" disabled>Start everything</button></p>
+<section class="panel">
+<h2>Start everything</h2>
+<p class="muted">Downloads the apps the first time (a few minutes on a slow connection) and starts them. Progress shows below.</p>
+<label class="pick"><input type="checkbox" id="saved"><span>I've saved the logins above</span></label>
+<div class="row" style="margin:12px 0"><button class="btn green" id="start" disabled>Start everything</button></div>
 <div id="out" class="out" role="log" aria-live="polite">Waiting…</div>
+</section>
 
-<div id="done">
-<h3 style="margin-top:26px">4 · Install the certificate on each device</h3>
-<p>Your server makes its own HTTPS certificate. Each phone or laptop trusts it <b>once</b> — then the warnings disappear and the Bitwarden / Nextcloud apps connect.</p>
-<p><a class="btn" href="/root.crt">Download the certificate (homeserver-ca.crt)</a> <a class="btn gray" href="/help">How to install it (per device)</a></p>
+<section class="panel" id="done">
+<h2>Install the certificate on each device</h2>
+<p class="muted">Your server makes its own HTTPS certificate. Each phone or laptop trusts it <b>once</b> — then the warnings disappear and the Bitwarden / Nextcloud apps connect.</p>
+<div class="row"><a class="btn" href="/root.crt">Download the certificate (homeserver-ca.crt)</a> <a class="btn gray" href="/help">How to install it (per device)</a></div>
 <p>Then you're done: <a href="/"><b>open the dashboard →</b></a> (Nextcloud takes a minute or two on its first start).</p>
-</div>
+</section>
 
 <script>
 document.querySelectorAll('button[data-copy]').forEach(function(b){
@@ -279,4 +284,4 @@ start.addEventListener('click',async function(){
 });
 </script>
 {{end}}
-</div></body></html>`
+` + topEnd

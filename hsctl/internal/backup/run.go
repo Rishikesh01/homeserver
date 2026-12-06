@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -29,6 +30,9 @@ func (s *Service) Volumes() ([]string, error) {
 	}
 	ours := map[string]bool{}
 	for _, svc := range layout.Services {
+		ours[svc] = true
+	}
+	for _, svc := range layout.Infra {
 		ours[svc] = true
 	}
 	var vols []string
@@ -221,7 +225,7 @@ func (s *Service) Run() error {
 			targets = append(targets, p)
 		}
 	}
-	for _, rel := range SnapshotConfigFiles {
+	for _, rel := range append(slices.Clone(SnapshotConfigFiles), layout.InfraFiles...) {
 		if p := s.Repo.Path(rel); fsutil.Exists(p) {
 			targets = append(targets, p)
 		}
