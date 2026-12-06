@@ -7,7 +7,8 @@
 A self-hosted stack for a home network: a password manager, cloud storage, a network
 ad-blocker and a few web tools, all behind HTTPS. One Go binary — **`hsctl`** — sets it up,
 runs it, backs it up, and serves a web dashboard, so the people you share it with never have
-to touch a terminal.
+to touch a terminal. When you want the apps away from home too, it sets up a private VPN
+([NetBird](https://netbird.io)) for them, without opening anything to the internet.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![CI](https://github.com/Rishikesh01/homeserver/actions/workflows/ci.yml/badge.svg)](https://github.com/Rishikesh01/homeserver/actions/workflows/ci.yml)
@@ -18,6 +19,7 @@ to touch a terminal.
 **[Quick start](#-quick-start)** ·
 **[What you get](#-what-you-get)** ·
 **[How it works](#-how-it-works)** ·
+**[From anywhere](#-from-anywhere-optional)** ·
 **[Backups](#-backups)** ·
 **[Documentation](#-documentation)**
 
@@ -74,6 +76,26 @@ toolchain — and `sudo hsctl uninstall` removes everything **except your data a
 
 </td>
 </tr>
+<tr>
+<td width="50%" valign="top">
+
+### 🌍 From anywhere, without exposing anything
+
+Optional remote access puts every app at its own name (`cloud.home.example.com`) with a
+**publicly trusted certificate**, reachable only over a NetBird VPN. No port-forwarded apps,
+no tunnel service in the middle, and access at home stays exactly as it was.
+
+</td>
+<td width="50%" valign="top">
+
+### 🧳 Not tied to one place
+
+The VPN's control plane runs on the server, on a small VPS, or at NetBird Cloud — and **moves
+between them with its data**, so no device signs in again. VPS providers are plug-ins: AWS
+Lightsail and DigitalOcean ship, and you can add your own.
+
+</td>
+</tr>
 </table>
 
 ---
@@ -94,16 +116,20 @@ toolchain — and `sudo hsctl uninstall` removes everything **except your data a
 `HOST` = your server's LAN IP. The dashboard is built from
 [`services.json`](services.json), so adding or removing an app updates it automatically.
 
+With [remote access](#-from-anywhere-optional) set up, each app also answers at its own name on
+the VPN: `dash.`, `vault.`, `cloud.`, `pihole.`, `pdf.`, `tools.` and `image.` under the domain
+you choose, for example `https://cloud.home.example.com`.
+
 <details>
-<summary><b>📸 More screenshots</b> — install, setup wizard, logins, admin, apps, updates, commands, backups, drives, terminal</summary>
+<summary><b>📸 More screenshots</b> — install, setup wizard, logins, admin, apps, updates, commands, backups, drives, terminal, remote access</summary>
 
 <br>
 
 | | |
 |---|---|
-| **Install** — `hsctl install` starts the HTTPS dashboard and prints the first-login details | **Settings** — review the automatically detected server configuration |
+| **Install** — `hsctl install` starts the HTTPS dashboard and prints the first-login details | **Settings** — check the detected address and timezone, and pick the apps to run |
 | <img src="docs/screenshots/install.png" alt="hsctl install output"> | <img src="docs/screenshots/setup-settings.png" alt="Setup wizard settings"> |
-| **Your logins** — save the generated app credentials before starting | **Ready** — live startup progress, then install the certificate on each device |
+| **Your logins** — save the generated app logins, then start everything | **Start and certificate** — live startup progress, then the certificate for each device |
 | <img src="docs/screenshots/setup-logins.png" alt="Generated app logins"> | <img src="docs/screenshots/setup-complete.png" alt="Setup complete and certificate step"> |
 | **Overview** (the admin area's first page) — CPU/RAM/disk, SMART health, backup freshness, container control | **Command Center** — every `hsctl` command as an explained card |
 | <img src="docs/screenshots/admin.png" alt="Admin dashboard"> | <img src="docs/screenshots/commands.png" alt="Command Center"> |
@@ -131,6 +157,9 @@ toolchain — and `sudo hsctl uninstall` removes everything **except your data a
 - 📡 a **fixed LAN IP** for the server (a DHCP reservation in your router)
 - ➕ optional: `restic` for backups, `docker-buildx-plugin` for `hsctl updates`,
   `smartmontools` for disk health
+- 🌍 optional, for remote access: a domain whose DNS is at Cloudflare (hsctl needs an API token
+  for that zone), and one of: a public IPv4 address at home, a cloud account for a small VPS,
+  or a NetBird Cloud account
 
 > [!NOTE]
 > arm64 binaries ship with every release and every app image publishes arm64, but the
@@ -222,6 +251,46 @@ More on the security posture: **[docs/security.md](docs/security.md)**.
 
 ---
 
+## 🌍 From anywhere (optional)
+
+Remote access is off until you set it up, on the dashboard's **Remote access** page or with
+`hsctl controlplane setup`. It adds a second way in beside the LAN one; it replaces nothing.
+
+```
+   phone / laptop                      ┌──────────── your LAN ────────────┐
+   with the NetBird app                │                                  │
+        │   WireGuard tunnel           │  netbird-client ─► Caddy ─► apps │
+        └──────────────────────────────┼──►  (100.x.y.z)   *.home.example.com
+                                       │                   public certificate
+        ▲ sign-in, keys, DNS           └──────────────────────────────────┘
+        │
+   NetBird control plane: on this server, on a VPS, or NetBird Cloud
+```
+
+- **Each app gets a name, and the names exist only on the VPN.** They are never in public
+  DNS, and Caddy drops anything that doesn't arrive from a NetBird address.
+- **Certificates are public ones** (Let's Encrypt, proven through your DNS provider's API), so
+  phones and laptops install nothing but the NetBird app. One wildcard certificate covers every
+  app, so the certificate logs never list which apps you run.
+- **You choose where the control plane runs** — the piece devices sign in to. On this server
+  it needs a public IPv4 address and two forwarded ports; on a VPS it works on any line,
+  including behind CGNAT; NetBird Cloud means nothing to host. App traffic never passes through
+  it: it goes device to server, encrypted end to end.
+- **It can move later.** `hsctl controlplane move` takes the control plane, with its accounts
+  and devices, between this server and a VPS, or from one provider to another. The old place is
+  kept, stopped, until you delete it by name, so a move can be undone.
+- **VPS providers are plug-ins**: a folder with Terraform and a manifest. hsctl creates the
+  server, its firewall and its fixed address, and asks the provider for its current regions
+  and sizes.
+- **Access at home doesn't change.** `https://HOST` and the app ports keep working with the
+  VPN off, and Pi-hole stays optional.
+
+What it costs, what each choice needs, and the step-by-step:
+**[docs/remote-access.md](docs/remote-access.md)**. Adding a provider:
+**[infra/providers/README.md](infra/providers/README.md)**.
+
+---
+
 ## 🧰 `hsctl`
 
 ```
@@ -242,8 +311,10 @@ hsctl backup verify               Self-test backup+restore on throwaway volumes
 hsctl backup replicate            Copy every snapshot to the off-site replica
 hsctl backup check                Check the real backup repository is intact
 hsctl backup restore [snapshot]   Extract a snapshot (--into-volumes = one-command DR)
-hsctl controlplane setup | move   Remote access over NetBird: set it up / move its control plane
-hsctl infra token | providers | plan   Remote access: store tokens, list VPS providers, preview changes
+hsctl controlplane setup | status Remote access over NetBird: set it up / see how it's doing
+hsctl controlplane move | rollback | remove-old   Move its control plane, undo that, delete the old place
+hsctl infra token | providers     Remote access: store tokens and keys, list VPS providers
+hsctl infra plan | destroy        Preview what would change outside this machine / delete it
 hsctl vpn [enable|disable|join]   Remote access: check, serve or stop serving the apps' VPN names
 sudo hsctl uninstall              Remove everything EXCEPT your data (--data / --all delete more)
 ```
@@ -349,6 +420,6 @@ See **[CONTRIBUTING.md](CONTRIBUTING.md)** for the details, and
 [MIT](LICENSE) © Rishikesh
 
 The applications this stack runs (Vaultwarden, Nextcloud, Pi-hole, Stirling-PDF, IT-Tools,
-Caddy) are separate projects under their own licenses.
+Caddy, NetBird) are separate projects under their own licenses.
 
 </div>
