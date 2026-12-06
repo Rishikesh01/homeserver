@@ -221,15 +221,32 @@ func (s *Service) Run() error {
 	if err := fsutil.MkdirAllOwned(staging, 0700); err != nil {
 		return err
 	}
+	// An app that was moved to another server has no containers here to dump or stop: its
+	// database steps are skipped (a container that merely happens to have that name is never
+	// touched), and the copy it left here, if it's still kept, is backed up as it lies.
+	away := s.Away()
+	for _, app := range layout.Apps() {
+		if place := away[app]; place != "" {
+			fmt.Fprintf(s.Out, "%s runs on %s: this snapshot doesn't have its data there — only the copy it left "+
+				"on this server, while that's kept\n", app, place)
+		}
+	}
 	var problems []string // things that went wrong but still left a usable snapshot
-	if err := s.dumpNextcloudDB(staging); err != nil {
+	if away[layout.NextcloudFolder] != "" {
+		_ = os.Remove(filepath.Join(staging, NextcloudDumpFile)) // a dump from before the move would pass for a fresh one
+	} else if err := s.dumpNextcloudDB(staging); err != nil {
 		fmt.Fprintln(s.Err, err)
 		problems = append(problems, err.Error())
 	}
 	// Stage ONLY Vaultwarden's SQLite DB (the one thing unsafe to copy live). Its attachments, keys
 	// and config are static files backed up live with the volume below — so the stop stays ~1s no
 	// matter how big attachments grow. vwExclude is the live DB path to skip (it'd be torn).
-	vwExclude := s.stageVaultwardenDB(staging)
+	vwExclude := ""
+	if away[layout.Vaultwarden] != "" {
+		_ = os.RemoveAll(filepath.Join(staging, layout.Vaultwarden)) // as above: the volume left here has its own database
+	} else {
+		vwExclude = s.stageVaultwardenDB(staging)
+	}
 
 	vols, err := s.Volumes()
 	if err != nil {

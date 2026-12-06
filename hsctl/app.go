@@ -17,6 +17,8 @@ import (
 	"github.com/Rishikesh01/homeserver/hsctl/internal/prompt"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/provision"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/registry"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/relocate"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/remote"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/restic"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/secrets"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/setup"
@@ -49,6 +51,7 @@ type app struct {
 	vpn     *vpn.Service
 	infra   *infra.Runner
 	access  *access.Service
+	move    *relocate.Service
 }
 
 func newApp(repo paths.Repo) *app {
@@ -75,6 +78,16 @@ func newApp(repo paths.Repo) *app {
 	a.infra = infra.New(repo, a.docker)
 	a.access = access.New(repo, a.store, a.infra, a.docker, a.vpn)
 	a.access.Backup = a.backup
+	a.move = relocate.New(repo, a.store, a.backup, remote.Local{Root: repo.Root, CLI: a.docker}, access.Keys(repo))
+	a.move.VPS = func() (relocate.Server, bool) {
+		ip, user, ok := a.access.VPS()
+		return relocate.Server{Host: ip, User: user}, ok
+	}
+	// A VPS isn't deleted from under an app that was moved onto it.
+	a.access.ServerBusy = a.move.Busy
+	// The stack and the backup leave an app alone that runs on another server.
+	away := func() map[string]string { return relocate.Away(repo) }
+	a.stack.Away, a.backup.Away = away, away
 	return a
 }
 

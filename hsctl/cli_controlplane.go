@@ -197,6 +197,14 @@ func (a *app) infraCmd() *cobra.Command {
 					return fmt.Errorf("unknown root %q — dns, netbird, or a VPS provider (hsctl infra providers)", args[0])
 				}
 			}
+			if root.IsProvider() {
+				// The server goes with everything on it, an app that was moved there included.
+				if ip := a.access.LoadState().Servers[args[0]].IP; ip != "" {
+					if err := a.move.Busy(ip); err != nil {
+						return err
+					}
+				}
+			}
 			p, err := a.infra.PlanDestroy(root)
 			if err != nil {
 				return err

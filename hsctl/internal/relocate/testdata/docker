@@ -1,0 +1,136 @@
+#!/bin/sh
+# A stand-in for the docker CLI in the relocate tests: one machine's Docker, kept as files under
+# $FAKE_DOCKER_STATE. It knows the commands hsctl runs and does what the real ones do to
+# containers, volumes, networks and published ports, reading the compose files the tests deploy
+# (the real stack's own). Every call lands in $FAKE_DOCKER_LOG as "<machine>/<project>: <args>";
+# a call whose line starts with a line of $FAKE_DOCKER_FAIL fails the way a refusing daemon does.
+S="$FAKE_DOCKER_STATE"
+V="$S/var/lib/docker/volumes"
+mkdir -p "$V" "$S/containers" "$S/networks" "$S/made" "$S/ports"
+proj=-
+[ -f docker-compose.yml ] && proj=$(basename "$PWD")
+line="$FAKE_DOCKER_NAME/$proj: $*"
+echo "$line" >> "$FAKE_DOCKER_LOG"
+if [ -s "$FAKE_DOCKER_FAIL" ]; then
+	while IFS= read -r pat; do
+		case "$line" in "$pat"*) echo "the daemon refused" >&2; exit 1 ;; esac
+	done < "$FAKE_DOCKER_FAIL"
+fi
+
+# "service container" for every service of the compose file here.
+services() {
+	awk '/^services:/ {on=1; next} /^[a-z]/ {on=0}
+		on && /^  [A-Za-z0-9_-]+:/ {svc=$1; sub(":", "", svc)}
+		on && /container_name:/ {print svc, $2}' docker-compose.yml
+}
+# The named volumes its services mount (a bind mount starts with ./).
+volumes() { sed -n 's/^ *- \([a-z0-9-]*\):\/.*/\1/p' docker-compose.yml | sort -u; }
+
+compose() {
+	sub=$1; shift
+	case "$sub" in
+	version) [ -e "$S/no-compose" ] && exit 1; echo 2.40.0 ;;
+	up)
+		only=
+		for a in "$@"; do case "$a" in -*) ;; *) only=$a ;; esac; done
+		[ -e "$S/networks/homeserver-edge" ] || { echo "network homeserver-edge declared as external, but could not be found" >&2; exit 1; }
+		if [ -f docker-compose.override.yml ]; then
+			for svc in $(awk '/^  [A-Za-z0-9_-]+:/ {s=$1; sub(":", "", s); print s}' docker-compose.override.yml); do
+				services | grep -q "^$svc " || { echo "service \"$svc\" has neither an image nor a build context specified" >&2; exit 1; }
+			done
+			if [ -z "$only" ]; then
+				sed -n 's/^ *- "\(.*\)"$/\1/p' docker-compose.override.yml | while IFS=: read -r ip host cont; do
+					if [ "$ip" = 127.0.0.1 ] && [ -n "$cont" ]; then echo "$proj" > "$S/ports/$host"; else echo "$proj $ip:$host:$cont" >> "$S/public"; fi
+				done
+			fi
+		fi
+		for v in $(volumes); do
+			[ -d "$V/${proj}_$v/_data" ] || { mkdir -p "$V/${proj}_$v/_data"; touch "$S/made/${proj}_$v"; }
+		done
+		services | while read -r svc name; do
+			[ -z "$only" ] || [ "$only" = "$svc" ] || continue
+			echo running > "$S/containers/$name"
+		done ;;
+	down)
+		services | while read -r svc name; do rm -f "$S/containers/$name"; done
+		for p in "$S"/ports/*; do [ -f "$p" ] && [ "$(cat "$p")" = "$proj" ] && rm -f "$p"; done
+		case " $* " in *" -v "*)
+			# Only the volumes compose made itself: one created by name beforehand isn't its own.
+			for v in $(volumes); do
+				[ -e "$S/made/${proj}_$v" ] && rm -rf "$V/${proj}_$v" "$S/made/${proj}_$v"
+			done ;;
+		esac
+		true ;;
+	stop)
+		services | while read -r svc name; do
+			[ -z "$1" ] || [ "$1" = "$svc" ] || continue
+			[ -f "$S/containers/$name" ] && echo exited > "$S/containers/$name"
+		done
+		true ;;
+	ps) services | while read -r svc name; do [ "$(cat "$S/containers/$name" 2>/dev/null)" = running ] && echo "$name"; done; true ;;
+	*) echo "fake docker: compose $sub" >&2; exit 2 ;;
+	esac
+}
+
+cmd=$1; shift
+case "$cmd" in
+info)
+	[ -e "$S/denied" ] && { echo "permission denied while trying to connect to the Docker daemon socket" >&2; exit 1; }
+	[ "$1" = -f ] && echo "$S/var/lib/docker"
+	exit 0 ;;
+compose) compose "$@" ;;
+volume)
+	sub=$1; shift
+	case "$sub" in
+	create) mkdir -p "$V/$1/_data"; echo "$1" ;;
+	ls) ls "$V" ;;
+	rm) for v in "$@"; do [ -d "$V/$v" ] || { echo "no such volume: $v" >&2; exit 1; }; rm -rf "$V/$v" "$S/made/$v"; done ;;
+	inspect)
+		[ "$1" = -f ] && shift 2
+		[ -d "$V/$1" ] || exit 1
+		echo "$V/$1/_data" ;;
+	esac ;;
+network)
+	case "$1" in
+	inspect) [ -e "$S/networks/$2" ] || exit 1 ;;
+	create) touch "$S/networks/$2" ;;
+	esac ;;
+ps)
+	case " $* " in *table*) echo "NAMES STATUS" ;; esac
+	ls "$S/containers" ;;
+inspect)
+	[ "$1" = -f ] && shift 2
+	[ -f "$S/containers/$1" ] || exit 1
+	cat "$S/containers/$1" ;;
+stop) [ -f "$S/containers/$1" ] && echo exited > "$S/containers/$1" ;;
+start) [ -f "$S/containers/$1" ] && echo running > "$S/containers/$1" ;;
+image) ;;
+exec)
+	while :; do case "$1" in -i) shift ;; -u) shift 2 ;; *) break ;; esac; done
+	name=$1; shift
+	[ "$(cat "$S/containers/$name" 2>/dev/null)" = running ] || { echo "container $name is not running" >&2; exit 1; }
+	case "$1 $*" in
+	pg_dump*) cat "$S/pgdump" ;;
+	psql*" -tAc "*) echo 1 ;;
+	psql*" -c "*) for a in "$@"; do last=$a; done; echo "$last" >> "$S/sql" ;;
+	psql*) cat > "$S/imported" ;;
+	esac ;;
+run)
+	# docker run --rm -i --network none -v <volume>:/data --entrypoint sh <image> -c <script> sh <args>
+	vol= image=
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		-v) vol=${2%%:*}; shift 2 ;;
+		--network|--entrypoint) shift 2 ;;
+		-c) shift; break ;;
+		-*) shift ;;
+		*) image=$1; shift ;;
+		esac
+	done
+	script=$1; shift 2
+	[ -d "$V/$vol/_data" ] || { echo "no such volume: $vol" >&2; exit 1; }
+	echo "$image" >> "$S/images"
+	# The same script the real container gets, with the volume where it would be mounted.
+	sh -c "$(printf %s "$script" | sed "s#/data#$V/$vol/_data#g")" sh "$@" ;;
+*) echo "fake docker: $cmd $*" >&2; exit 2 ;;
+esac
