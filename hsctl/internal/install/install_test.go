@@ -240,13 +240,15 @@ func TestUninstall(t *testing.T) {
 		input                *string
 		wantErr              string
 		wantVolumes, wantBak bool
+		// outside: remote access made a VPS and a public record, which no uninstall removes.
+		outside bool
 	}{
-		{"needs a confirmation", false, false, false, nil, "re-run with --yes", true, true},
-		{"data needs a terminal", true, false, true, nil, "needs an interactive terminal", true, true},
-		{"data needs DESTROY twice", true, false, false, str("DESTROY\nno\n"), "aborted", true, true},
-		{"keeps data and backups", false, false, true, nil, "", true, true},
-		{"deletes the data", true, false, false, str("DESTROY\nDESTROY\n"), "", false, true},
-		{"deletes data and backups", false, true, false, str("DESTROY\nDESTROY\n"), "", false, false},
+		{"needs a confirmation", false, false, false, nil, "re-run with --yes", true, true, true},
+		{"data needs a terminal", true, false, true, nil, "needs an interactive terminal", true, true, false},
+		{"data needs DESTROY twice", true, false, false, str("DESTROY\nno\n"), "aborted", true, true, false},
+		{"keeps data and backups", false, false, true, nil, "", true, true, true},
+		{"deletes the data", true, false, false, str("DESTROY\nDESTROY\n"), "", false, true, false},
+		{"deletes data and backups", false, true, false, str("DESTROY\nDESTROY\n"), "", false, false, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -269,7 +271,7 @@ func TestUninstall(t *testing.T) {
 			// The apps run busybox here: what matters is that they're the stack's compose projects.
 			for _, svc := range []string{"caddy", "vaultwarden"} {
 				itest.WriteFile(t, repo.Root, svc+"/docker-compose.override.yml",
-					"services:\n  "+svc+":\n    image: "+itest.Busybox+"\n    command: [\"sleep\", \"3600\"]\n    healthcheck: {disable: true}\n")
+					"services:\n  "+svc+":\n    image: "+itest.Busybox+"\n    command: [\"sleep\", \"3600\"]\n    "+itest.StopNow+"\n    healthcheck: {disable: true}\n")
 			}
 			// VPN mode's Caddy, switched off: no compose run includes its overlay any more, yet its image
 			// is still on disk.
@@ -296,8 +298,34 @@ func TestUninstall(t *testing.T) {
 			itest.WriteFile(t, repo.Root, "backups/restic/config", "x")
 			itest.WriteFile(t, install.UnitDir, "hsctl-ui.service", "[Unit]\n")
 
+			// Terraform's states: a server at AWS and the public record stand; DigitalOcean's server was
+			// torn down (Terraform keeps the emptied file). NetBird's configuration always has a state,
+			// and goes with the control plane itself. Without remote access only the torn-down one is there.
+			const made, tornDown = `{"version":4,"resources":[{"mode":"managed","type":"x","name":"y","instances":[{}]}]}`, `{"version":4,"resources":[]}`
+			itest.WriteFile(t, repo.Root, "infra/state/digitalocean/terraform.tfstate", tornDown)
+			if tc.outside {
+				for _, root := range []string{"aws", "dns", "netbird"} {
+					itest.WriteFile(t, repo.Root, "infra/state/"+root+"/terraform.tfstate", made)
+				}
+				itest.WriteFile(t, repo.Root, "infra/.env", "CLOUDFLARE_API_TOKEN=x\n")
+			}
+
 			s, out := newInstall(repo, tc.input)
 			err = s.Uninstall(tc.data, tc.all, tc.yes)
+			// Said before anything is asked or removed, with the commands that tear it down, while
+			// hsctl and its tokens are still there to run them.
+			warned := strings.Contains(out.String(), "NOT removed: what remote access set up outside this machine")
+			if warned != tc.outside {
+				t.Errorf("warned about what's left outside this machine: %v, want %v\n%s", warned, tc.outside, out.String())
+			}
+			if tc.outside && (!strings.Contains(out.String(), "hsctl infra destroy aws ; hsctl infra destroy dns\n") ||
+				strings.Contains(out.String(), "destroy netbird") || strings.Contains(out.String(), "destroy digitalocean")) {
+				t.Errorf("the teardown commands should name the roots that still hold something (aws, dns) and no other:\n%s", out.String())
+			}
+			// Terraform's state is the only record of what stands outside: no tier deletes it.
+			if tc.outside && !fileExists(repo.Path("infra/state/aws/terraform.tfstate")) {
+				t.Error("the uninstall deleted Terraform's state: the VPS could then only be found and deleted by hand")
+			}
 			if (err == nil) != (tc.wantErr == "") || (err != nil && !strings.Contains(err.Error(), tc.wantErr)) {
 				t.Fatalf("Uninstall = %v, want %q\n%s", err, tc.wantErr, out.String())
 			}

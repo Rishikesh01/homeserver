@@ -258,6 +258,125 @@ func TestValidate(t *testing.T) {
 	}
 }
 
+// TestValidateControlPlane: the control plane's settings are checked once one is chosen, whether
+// VPN mode is on yet or not, and each place is asked only for what it needs.
+func TestValidateControlPlane(t *testing.T) {
+	good := config.Settings{ServerIP: "10.0.0.5", TZ: "Etc/UTC", UIPort: 8088, PiholeDNSBind: "0.0.0.0", AppDomain: "home.example.com",
+		NetBirdDomain: "netbird.example.com", DNSZone: "example.com", NetBirdURL: config.NetBirdCloudURL,
+		VPSProvider: "aws", VPSRegion: "eu-central-1"}
+	cases := []struct {
+		name string
+		on   string
+		edit func(*config.Settings)
+		want []string // none = valid
+	}{
+		{"none chosen: nothing is checked", "", func(c *config.Settings) { c.NetBirdDomain, c.DNSZone, c.NetBirdURL, c.VPSRegion = "x", "y", "z", "a b" }, nil},
+		{"an unknown place", "moon", nil, []string{`unknown CONTROL_PLANE "moon" — one of: homeserver, vps, cloud`}},
+		{"a place in capitals", "VPS", nil, []string{`unknown CONTROL_PLANE "VPS"`}},
+
+		{"cloud", "cloud", nil, nil},
+		{"cloud needs no name, zone or region", "cloud", func(c *config.Settings) { c.NetBirdDomain, c.DNSZone, c.VPSRegion, c.VPSProvider = "", "", "", "" }, nil},
+		{"cloud, a management address of one's own", "cloud", func(c *config.Settings) { c.NetBirdURL = "https://nb.example.net:8443" }, nil},
+		{"cloud over plain http", "cloud", func(c *config.Settings) { c.NetBirdURL = "http://api.netbird.io" },
+			[]string{`NETBIRD_URL "http://api.netbird.io" isn't an https:// address (NetBird Cloud is https://api.netbird.io)`}},
+		{"cloud without an address", "cloud", func(c *config.Settings) { c.NetBirdURL = "" }, []string{`NETBIRD_URL "" isn't an https:// address`}},
+		{"cloud with a bare host", "cloud", func(c *config.Settings) { c.NetBirdURL = "api.netbird.io" }, []string{"isn't an https:// address"}},
+		{"cloud with a scheme and no host", "cloud", func(c *config.Settings) { c.NetBirdURL = "https://" }, []string{"isn't an https:// address"}},
+
+		{"homeserver", "homeserver", nil, nil},
+		{"homeserver needs no provider or region", "homeserver", func(c *config.Settings) { c.VPSProvider, c.VPSRegion, c.VPSPlan = "", "", "not a plan" }, nil},
+		{"homeserver needs no management address", "homeserver", func(c *config.Settings) { c.NetBirdURL = "" }, nil},
+		{"no public name", "homeserver", func(c *config.Settings) { c.NetBirdDomain = "" }, []string{`the control plane's public name: "" isn't a domain name`}},
+		{"a public name with a scheme", "vps", func(c *config.Settings) { c.NetBirdDomain = "https://netbird.example.com" },
+			[]string{"the control plane's public name:"}},
+		{"the public name is the app domain", "homeserver", func(c *config.Settings) { c.NetBirdDomain, c.DNSZone = "home.example.com", "example.com" },
+			[]string{"the control plane's public name home.example.com must be outside the app domain home.example.com (e.g. netbird.example.com)"}},
+		{"the public name is inside the app domain", "vps", func(c *config.Settings) { c.NetBirdDomain = "netbird.home.example.com" },
+			[]string{"must be outside the app domain home.example.com"}},
+		{"a public name that only ends like the app domain", "homeserver", func(c *config.Settings) { c.NetBirdDomain = "nethome.example.com" }, nil},
+		{"no app domain yet", "homeserver", func(c *config.Settings) { c.AppDomain = "" }, nil},
+		{"the public name is the zone itself", "homeserver", func(c *config.Settings) { c.NetBirdDomain = "example.com" }, nil},
+		{"a public name deep in the zone", "homeserver", func(c *config.Settings) { c.NetBirdDomain = "nb.vpn.example.com" }, nil},
+		{"the public name is in another zone", "homeserver", func(c *config.Settings) { c.DNSZone = "example.org" },
+			[]string{"the control plane's public name netbird.example.com isn't in the DNS zone example.org"}},
+		{"a zone the name only ends like", "homeserver", func(c *config.Settings) { c.NetBirdDomain, c.DNSZone = "netbird.myexample.com", "example.com" },
+			[]string{"isn't in the DNS zone example.com"}},
+		{"no zone", "homeserver", func(c *config.Settings) { c.DNSZone = "" }, []string{`DNS_ZONE "" isn't a domain name`}},
+		{"a zone of one label", "vps", func(c *config.Settings) { c.NetBirdDomain, c.DNSZone = "netbird.com", "com" }, []string{`DNS_ZONE "com" isn't a domain name`}},
+
+		{"vps", "vps", nil, nil},
+		{"vps with a plan", "vps", func(c *config.Settings) { c.VPSPlan = "small_3_0" }, nil},
+		{"vps without a region", "vps", func(c *config.Settings) { c.VPSRegion = "" }, []string{`VPS_REGION "" isn't a region`, "hsctl infra providers"}},
+		{"vps with a region of two words", "vps", func(c *config.Settings) { c.VPSRegion = "eu central" }, []string{`VPS_REGION "eu central" isn't a region`}},
+		{"vps with a region that reads as a flag", "vps", func(c *config.Settings) { c.VPSRegion = "-auto-approve" }, []string{"isn't a region"}},
+		{"vps with a plan of two words", "vps", func(c *config.Settings) { c.VPSPlan = "small 3" }, []string{`VPS_PLAN "small 3" isn't a plan (empty means the provider's default)`}},
+		{"vps without a provider", "vps", func(c *config.Settings) { c.VPSProvider = "" }, []string{"VPS_PROVIDER: a provider's name is"}},
+		{"vps with a provider that is a path", "vps", func(c *config.Settings) { c.VPSProvider = "../dns" }, []string{"VPS_PROVIDER: a provider's name is"}},
+		{"vps with a provider named like hsctl's own state", "vps", func(c *config.Settings) { c.VPSProvider = "netbird" }, []string{`VPS_PROVIDER: "netbird" is taken`}},
+		{"vps with a provider of one's own", "vps", func(c *config.Settings) { c.VPSProvider, c.VPSRegion = "hetzner", "fsn1" }, nil},
+		{"everything wrong on a VPS", "vps", func(c *config.Settings) {
+			c.NetBirdDomain, c.DNSZone, c.VPSProvider, c.VPSRegion, c.VPSPlan = "nope", "", "X", "", "a b"
+		}, []string{"the control plane's public name:", "DNS_ZONE", "VPS_PROVIDER", "VPS_REGION", "VPS_PLAN"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Checked the same with VPN mode off (a setup that isn't finished) and on.
+			for _, vpn := range []bool{false, true} {
+				c := good
+				c.ControlPlane, c.VPN, c.DNSProvider, c.VPNRange = tc.on, vpn, "cloudflare", config.DefaultVPNRange
+				if tc.edit != nil {
+					tc.edit(&c)
+				}
+				if vpn && c.AppDomain == "" {
+					continue // VPN mode itself needs the app domain
+				}
+				err := config.Validate(c)
+				if (err == nil) != (tc.want == nil) {
+					t.Fatalf("VPN %v: Validate = %v, want errors %v", vpn, err, tc.want)
+				}
+				for _, w := range tc.want {
+					if !strings.Contains(err.Error(), w) || !strings.Contains(err.Error(), "nothing was written") {
+						t.Errorf("VPN %v: the error lacks %q: %v", vpn, w, err)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestControlPlaneNames: what devices connect to, and the names served over the VPN, for each
+// place the control plane can be.
+func TestControlPlaneNames(t *testing.T) {
+	for _, tc := range []struct {
+		on         string
+		selfHosted bool
+		url        string
+		admin      bool // the admin dashboard has a VPN name
+	}{
+		{"", false, "https://api.netbird.io", false},
+		{"cloud", false, "https://api.netbird.io", false},
+		{"homeserver", true, "https://netbird.example.com", true},
+		{"vps", true, "https://netbird.example.com", true},
+	} {
+		c := config.Settings{ControlPlane: tc.on, NetBirdDomain: "netbird.example.com", NetBirdURL: config.NetBirdCloudURL, AppDomain: "home.example.com"}
+		hosts := c.VPNHosts()
+		if c.SelfHosted() != tc.selfHosted || c.ManagementURL() != tc.url || slices.Contains(hosts, "netbird-admin") != tc.admin ||
+			len(hosts) != 7+map[bool]int{true: 1}[tc.admin] || hosts[0] != "dash" {
+			t.Errorf("%q: self-hosted %v, devices connect to %s, VPN names %v; want %v, %s, admin dashboard %v",
+				tc.on, c.SelfHosted(), c.ManagementURL(), hosts, tc.selfHosted, tc.url, tc.admin)
+		}
+		if c.AdminHost() != "netbird-admin.home.example.com" {
+			t.Errorf("AdminHost = %s", c.AdminHost())
+		}
+	}
+	// Asking for the names never changes the list every install shares.
+	c := config.Settings{ControlPlane: "vps"}
+	_ = append(c.VPNHosts(), "x")
+	if got := (config.Settings{}).VPNHosts(); slices.Contains(got, "netbird-admin") || slices.Contains(got, "x") {
+		t.Errorf("the shared list of VPN names was changed: %v", got)
+	}
+}
+
 // TestParsers are the small parsers setup.conf and the .env files go through.
 func TestParsers(t *testing.T) {
 	cases := []struct {

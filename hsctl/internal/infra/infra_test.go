@@ -492,3 +492,140 @@ func TestDescribe(t *testing.T) {
 		t.Errorf("Confirmation when nothing is lost = %q, want none", got)
 	}
 }
+
+// TestStanding: a provider's server counts as standing only while its state file lists resources.
+// Terraform keeps the file, empty, after a teardown; a file that can't be read says nothing stands.
+func TestStanding(t *testing.T) {
+	dir := t.TempDir()
+	for _, c := range []struct {
+		name    string
+		content string // "-" for no file
+		want    bool
+	}{
+		{"no file", "-", false},
+		{"an empty file", "", false},
+		{"not JSON", "<<<<<<< a merge gone wrong", false},
+		{"cut short", `{"version":4,"resources":[{"type":"aws_lightsail_instance"`, false},
+		{"JSON of another shape", `["resources"]`, false},
+		{"resources that aren't a list", `{"version":4,"resources":{"aws_lightsail_instance":{}}}`, false},
+		{"no resources field", `{"version":4,"serial":7,"outputs":{}}`, false},
+		{"resources null", `{"version":4,"resources":null}`, false},
+		{"after a teardown", `{"version":4,"serial":9,"outputs":{},"resources":[]}`, false},
+		{"one resource", `{"version":4,"resources":[{"mode":"managed","type":"aws_lightsail_instance","name":"control_plane","instances":[{}]}]}`, true},
+		{"only what a teardown left half-done", `{"version":4,"resources":[{"type":"aws_lightsail_static_ip","name":"ip"}]}`, true},
+		// Outputs alone are no server: they outlive nothing.
+		{"outputs but no resources", `{"version":4,"outputs":{"ipv4":{"value":"203.0.113.7"}},"resources":[]}`, false},
+	} {
+		path := filepath.Join(dir, strings.ReplaceAll(c.name, " ", "-"), "terraform.tfstate")
+		if c.content != "-" {
+			itest.WriteFile(t, filepath.Dir(path), "terraform.tfstate", c.content)
+		}
+		if got := infra.Standing(path); got != c.want {
+			t.Errorf("%s: Standing = %v, want %v", c.name, got, c.want)
+		}
+	}
+	// Applied is Standing for a root's own state file.
+	repo := itest.Repo(t)
+	r := infra.New(repo, nil)
+	if r.Applied("aws") {
+		t.Error("Applied(aws) in a checkout where nothing was ever planned")
+	}
+	itest.WriteFile(t, repo.Root, "infra/state/aws/terraform.tfstate", `{"resources":[{"type":"aws_lightsail_instance"}]}`)
+	itest.WriteFile(t, repo.Root, "infra/state/dns/terraform.tfstate", `{"resources":[]}`)
+	if !r.Applied("aws") || r.Applied(infra.DNS) || r.Applied("digitalocean") {
+		t.Errorf("Applied: aws %v (want true), dns %v and digitalocean %v (want false)", r.Applied("aws"), r.Applied(infra.DNS), r.Applied("digitalocean"))
+	}
+	if got, want := r.StateDir("aws"), repo.Path("infra", "state", "aws"); got != want {
+		t.Errorf("StateDir(aws) = %s, want %s", got, want)
+	}
+}
+
+// TestRoots: every root but dns and netbird is a VPS provider's, and lives under infra/providers.
+func TestRoots(t *testing.T) {
+	for _, c := range []struct {
+		root     infra.Root
+		provider bool
+		path     string
+	}{
+		{infra.DNS, false, "infra/dns"},
+		{infra.NetBird, false, "infra/netbird"},
+		{"aws", true, "infra/providers/aws"},
+		{"my-cloud", true, "infra/providers/my-cloud"},
+	} {
+		if c.root.IsProvider() != c.provider || c.root.Path() != c.path {
+			t.Errorf("%s: IsProvider %v, Path %q; want %v, %q", c.root, c.root.IsProvider(), c.root.Path(), c.provider, c.path)
+		}
+	}
+}
+
+// TestDescribeNetBird: the changes to NetBird's own configuration, and to a provider hsctl knows
+// nothing about, in words: what TestDescribe's cases leave out.
+func TestDescribeNetBird(t *testing.T) {
+	mine := provider.Provider{ID: "mine", Server: "mine_server"} // no name, no words for its resources
+	for _, c := range []struct {
+		name string
+		p    infra.Plan
+		c    infra.Change
+		want string
+	}{
+		{"new group", infra.Plan{}, infra.Change{Type: "netbird_group", Action: infra.Create, After: map[string]any{"name": "family"}},
+			"Create the NetBird group family"},
+		{"deleted group, named from what it was", infra.Plan{}, infra.Change{Type: "netbird_group", Action: infra.Delete, Before: map[string]any{"name": "controlplane"}},
+			"Delete the NetBird group controlplane"},
+		{"replaced setup key", infra.Plan{}, infra.Change{Type: "netbird_setup_key", Action: infra.Replace,
+			Before: map[string]any{"name": "homeserver"}, After: map[string]any{"name": "homeserver"}}, "Replace the NetBird setup key homeserver"},
+		{"changed policy without rules", infra.Plan{}, infra.Change{Type: "netbird_policy", Action: infra.Update, After: map[string]any{"name": "all"}},
+			`Change the NetBird access policy "all"`},
+		{"policy with two rules", infra.Plan{}, infra.Change{Type: "netbird_policy", Action: infra.Create, After: map[string]any{"name": "admin",
+			"rule": []any{map[string]any{"protocol": "tcp", "ports": []any{"443", "8450"}}, map[string]any{"protocol": "icmp"}}}},
+			`Create the NetBird access policy "admin" (tcp 443,8450; icmp)`},
+		{"deleted zone", infra.Plan{}, infra.Change{Type: "netbird_dns_zone", Action: infra.Delete, Before: map[string]any{"domain": "home.example.com"}},
+			"Delete the VPN-only DNS zone home.example.com"},
+		{"repointed VPN record", infra.Plan{}, infra.Change{Type: "netbird_dns_record", Action: infra.Update,
+			Before: map[string]any{"name": "vault.home.example.com", "content": "100.92.0.10"}, After: map[string]any{"name": "vault.home.example.com", "content": "100.92.0.11"}},
+			"Point vault.home.example.com at 100.92.0.11 on the VPN instead of 100.92.0.10"},
+		{"removed VPN record", infra.Plan{}, infra.Change{Type: "netbird_dns_record", Action: infra.Delete, Before: map[string]any{"name": "pdf.home.example.com"}},
+			"Remove pdf.home.example.com from the VPN's DNS"},
+		{"a record whose name isn't known yet", infra.Plan{}, infra.Change{Type: "cloudflare_dns_record", Action: infra.Create, After: map[string]any{"ttl": float64(60)}},
+			"Create the public DNS record ? → ?"},
+		{"replaced record", infra.Plan{}, infra.Change{Type: "cloudflare_dns_record", Action: infra.Replace,
+			Before: map[string]any{"name": "netbird.example.com", "content": "198.51.100.4"}, After: map[string]any{"name": "netbird.example.com", "content": "203.0.113.7"}},
+			"Point netbird.example.com at 203.0.113.7 instead of 198.51.100.4"},
+		{"a nameless provider's server", infra.Plan{Provider: mine}, infra.Change{Type: "mine_server", Action: infra.Delete, Before: map[string]any{"name": "homeserver-netbird"}},
+			"Delete the server homeserver-netbird and everything on it"},
+		{"a server changed in place keeps its name", infra.Plan{Provider: mine}, infra.Change{Type: "mine_server", Action: infra.Update,
+			Before: map[string]any{"name": "homeserver-netbird"}, After: map[string]any{"plan": "big"}}, "Change the server homeserver-netbird"},
+		{"what such a provider has no word for", infra.Plan{Provider: mine}, infra.Change{Address: "mine_firewall.fw", Type: "mine_firewall", Action: infra.Replace},
+			"Replace mine_firewall.fw"},
+		// A provider that was removed since: its plan is still read, by address.
+		{"a provider that's gone", infra.Plan{Root: "gone"}, infra.Change{Address: "gone_server.s", Type: "gone_server", Action: infra.Delete,
+			Before: map[string]any{"name": "homeserver-netbird"}}, "Delete gone_server.s"},
+	} {
+		if got := c.p.Describe(c.c); got != c.want {
+			t.Errorf("%s: Describe = %q\nwant %q", c.name, got, c.want)
+		}
+	}
+
+	// What the operator types: the server's name when one goes, else the root's; and the refusal
+	// lists what goes above it.
+	gone := infra.Plan{Root: "gone", Changes: []infra.Change{{Address: "gone_server.s", Type: "gone_server", Action: infra.Delete, Before: map[string]any{"name": "homeserver-netbird"}}}}
+	if got := gone.Confirmation(); got != "gone" {
+		t.Errorf("Confirmation for a provider whose manifest is gone = %q, want the root's name", got)
+	}
+	unnamed := infra.Plan{Root: "mine", Provider: mine, Changes: []infra.Change{{Type: "mine_server", Action: infra.Replace, Before: map[string]any{}}}}
+	if got := unnamed.Confirmation(); got != "mine" {
+		t.Errorf("Confirmation for a server without a name = %q, want the root's name", got)
+	}
+	quiet := infra.Plan{Root: infra.NetBird, Changes: []infra.Change{{Type: "netbird_group", Action: infra.Update}, {Type: "netbird_group", Action: infra.Create}}}
+	if quiet.Empty() || len(quiet.Losses()) != 0 || quiet.Confirmation() != "" || len(quiet.Sentences()) != 2 {
+		t.Errorf("a plan that only creates and changes: empty %v, losses %v, confirmation %q, sentences %v",
+			quiet.Empty(), quiet.Losses(), quiet.Confirmation(), quiet.Sentences())
+	}
+	if !(&infra.Plan{}).Empty() {
+		t.Error("a plan without changes isn't Empty")
+	}
+	ce := &infra.ConfirmError{Losses: []string{"Delete the server x and everything on it", "Delete the static IP y"}, Want: "x"}
+	if want := "this can't be undone:\n  - Delete the server x and everything on it\n  - Delete the static IP y\ntype x to confirm"; ce.Error() != want {
+		t.Errorf("ConfirmError =\n%s\nwant\n%s", ce.Error(), want)
+	}
+}

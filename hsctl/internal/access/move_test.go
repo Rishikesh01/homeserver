@@ -132,10 +132,7 @@ func TestMoveRefusals(t *testing.T) {
 		{name: "a forgotten server at the provider the settings name", on: "homeserver",
 			prep: func(_ *access.Service, w *world) { w.applied["aws"] = map[string]any{} },
 			o:    access.MoveOptions{To: "vps", Provider: "digitalocean", Region: "fra1"},
-			want: []string{"still stands at aws, and nothing uses it", "hsctl infra destroy aws"},
-			bug: "Move keeps the settings' VPS_PROVIDER out of the stray check even when the control plane runs on this server " +
-				"(move.go: noStray(next.VPSProvider, c.VPSProvider)): a server left at it by an earlier failed move is not noticed, " +
-				"and a second one is made at another provider"},
+			want: []string{"still stands at aws, and nothing uses it", "hsctl infra destroy aws"}},
 		{name: "a forgotten server at a third provider", on: "vps", prov: "aws",
 			st:   access.State{Servers: map[string]access.Server{"aws": awsServer}},
 			prep: func(s *access.Service, w *world) { addMine(t, s, ""); w.applied["mine"] = map[string]any{} },
@@ -751,38 +748,32 @@ func TestMoveRecoveryHints(t *testing.T) {
 		w.dataAt["home"] = data
 		return s, w
 	}
-	t.Run("run the move again to carry on", func(t *testing.T) {
-		t.Skip("BUG: a move that fails after stopping the old place says \"or run the move again to carry on\" (move.go, relocate's back), " +
-			"but the second run refuses: \"the control plane isn't answering where it runs now\". Only `hsctl controlplane up` first works " +
-			"(TestMoveStopsBeforeTheSwitch covers that path)")
+	t.Run("start it, then move again", func(t *testing.T) {
 		s, w := atHome(t)
 		w.failOn, w.dnsIP = "vps/controlplane: compose up", vpsIP
-		if err := s.Move(move); err == nil || !strings.Contains(err.Error(), "run the move again to carry on") {
+		if err := s.Move(move); err == nil || !strings.Contains(err.Error(), "`hsctl controlplane up`. The move can be run again once it's up") {
 			t.Fatalf("Move = %v", err)
 		}
 		w.failOn = ""
+		if err := s.Start(); err != nil {
+			t.Fatal(err)
+		}
 		if err := s.Move(move); err != nil {
-			t.Errorf("the same move again, as the error said = %v", err)
+			t.Errorf("the move again after starting it, as the error said = %v", err)
 		}
 	})
-	t.Run("run this again", func(t *testing.T) {
-		t.Skip("BUG: a move that stops waiting for the public name says \"then run this again\" (setup.go, waitPublic), but by then the " +
-			"settings name the new place, so the same move refuses with \"already runs on a VPS at aws\". Only `hsctl controlplane setup` " +
-			"finishes it (TestMoveStopsAfterTheSwitch covers that path)")
+	t.Run("finish with setup", func(t *testing.T) {
 		s, w := atHome(t)
 		// DNS still gives the old address.
-		if err := s.Move(move); err == nil || !strings.Contains(err.Error(), "run this again") {
+		if err := s.Move(move); err == nil || !strings.Contains(err.Error(), "finish with: hsctl controlplane setup") {
 			t.Fatalf("Move = %v", err)
 		}
 		w.dnsIP = vpsIP
-		if err := s.Move(move); err != nil {
-			t.Errorf("the same move again, as the error said = %v", err)
+		if err := s.Setup(access.SetupOptions{}); err != nil {
+			t.Errorf("setup, as the error said = %v", err)
 		}
 	})
 	t.Run("the VPS left behind stops being a device", func(t *testing.T) {
-		t.Skip("BUG: when a move from a VPS to this server stops waiting for the public name and `hsctl controlplane setup` finishes it, " +
-			"the VPS is never removed from the VPN's devices and its client is never stopped: relocate does both only after waitPublic " +
-			"(move.go). infra/netbird is then applied without the VPS's group while the device is still in it")
 		s, w, _ := setup(t)
 		w.dnsIP = vpsIP
 		if err := s.Setup(selfHosted("vps")); err != nil {

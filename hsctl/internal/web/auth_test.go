@@ -159,6 +159,9 @@ func TestThrottle(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			// Every wrong password costs the server's pause, and each case has a dashboard and a
+			// checkout of its own (the lockouts are the dashboard's): they run side by side.
+			t.Parallel()
 			got := tc.steps(newDash(t, itest.Repo(t), nil))
 			if fmt.Sprint(got) != fmt.Sprint(tc.want) {
 				t.Errorf("codes %v, want %v", got, tc.want)

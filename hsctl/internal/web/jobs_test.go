@@ -131,7 +131,7 @@ func TestUpdates(t *testing.T) {
 			t.Fatal(err)
 		}
 		itest.WriteFile(t, repo.Root, app+"/docker-compose.override.yml",
-			"services:\n  "+app+":\n    command: [\"sleep\", \"3600\"]\n    healthcheck: {disable: true}\n")
+			"services:\n  "+app+":\n    command: [\"sleep\", \"3600\"]\n    "+itest.StopNow+"\n    healthcheck: {disable: true}\n")
 	}
 	dk := docker.New(repo.Root)
 	if err := dk.EnsureNetwork("homeserver-edge"); err != nil {

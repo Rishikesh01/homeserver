@@ -340,3 +340,36 @@ func TestUnreadableConfig(t *testing.T) {
 		}
 	}
 }
+
+// TestInfra: the NetBird projects start and stop with the stack only where remote access put them
+// on this box: the control plane's bundle when it runs here, this box's client once it has joined.
+func TestInfra(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		controlPlane string
+		files        []string // the settings files on disk
+		want         []string
+	}{
+		{"remote access not set up", "", nil, nil},
+		{"not set up, files left from an earlier try", "", []string{"controlplane/.env", "netbird-client/.env"}, nil},
+		{"here, the control plane first", "homeserver", []string{"controlplane/.env", "netbird-client/.env"}, []string{"controlplane", "netbird-client"}},
+		{"here, this box not joined yet", "homeserver", []string{"controlplane/.env"}, []string{"controlplane"}},
+		{"here, the bundle not rendered yet", "homeserver", []string{"netbird-client/.env"}, []string{"netbird-client"}},
+		{"here, chosen but nothing made yet", "homeserver", nil, nil},
+		// On a VPS this box still holds the bundle's secrets (for backups and a move back): the
+		// bundle itself doesn't run here.
+		{"on a VPS", "vps", []string{"controlplane/.env", "netbird-client/.env"}, []string{"netbird-client"}},
+		{"on a VPS, not joined yet", "vps", []string{"controlplane/.env"}, nil},
+		{"NetBird Cloud", "cloud", []string{"netbird-client/.env"}, []string{"netbird-client"}},
+		{"NetBird Cloud, not joined yet", "cloud", nil, nil},
+	} {
+		repo := itest.Repo(t)
+		for _, f := range tc.files {
+			itest.WriteFile(t, repo.Root, f, "X=1\n")
+		}
+		s := stack.New(repo, nil, nil, nil)
+		if got := s.Infra(config.Settings{ControlPlane: tc.controlPlane}); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: Infra = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

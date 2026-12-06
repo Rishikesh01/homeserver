@@ -152,6 +152,12 @@ func Pull(t testing.TB, image string) {
 // Busybox is the small image the fixtures run when a test needs a container but not an app.
 const Busybox = "busybox:1.37.0"
 
+// StopNow is the compose setting that goes with a fixture's `command: ["sleep", ...]`. As a
+// container's first process, sleep ignores the TERM signal a stop sends, so every stop, recreation
+// and teardown of such a container would wait out Docker's ten seconds of grace before killing it.
+// Killed outright, it stops at once.
+const StopNow = "stop_signal: SIGKILL"
+
 // childEnv marks a test process re-run by Unprivileged.
 const childEnv = "HSCTL_ITEST_UNPRIVILEGED"
 

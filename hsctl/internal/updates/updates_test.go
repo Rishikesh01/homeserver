@@ -181,10 +181,10 @@ func TestCheckAndApply(t *testing.T) {
 		"vaultwarden": {"VAULTWARDEN_IMAGE", vw}, "it-tools": {"ITTOOLS_IMAGE", tools}, "imagetools": {"IMAGETOOLS_IMAGE", img},
 	} {
 		itest.WriteFile(t, repo.Root, folder+"/docker-compose.yml", fmt.Sprintf(
-			"services:\n  app:\n    image: ${%s:-%s}\n    container_name: %s\n    command: [\"sleep\", \"3600\"]\n", pin[0], pin[1], folder))
+			"services:\n  app:\n    image: ${%s:-%s}\n    container_name: %s\n    command: [\"sleep\", \"3600\"]\n    %s\n", pin[0], pin[1], folder, itest.StopNow))
 	}
 	itest.WriteFile(t, repo.Root, "stirling/docker-compose.yml",
-		"services:\n  app:\n    image: ${STIRLING_IMAGE:-hs/not-pulled:1.0.0}\n    container_name: stirling-pdf\n    command: [\"sleep\", \"3600\"]\n")
+		"services:\n  app:\n    image: ${STIRLING_IMAGE:-hs/not-pulled:1.0.0}\n    container_name: stirling-pdf\n    command: [\"sleep\", \"3600\"]\n    "+itest.StopNow+"\n")
 	itest.WriteFile(t, repo.Root, "stirling/docker-compose.vpn.yml", "services:\n  app:\n    image: ${STIRLING_VPN_IMAGE:-"+pdf+"}\n")
 	itest.WriteFile(t, repo.Root, "stirling/.env", "COMPOSE_FILE=docker-compose.yml:docker-compose.vpn.yml\n")
 	var out bytes.Buffer

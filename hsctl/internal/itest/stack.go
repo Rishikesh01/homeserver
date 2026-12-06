@@ -118,6 +118,7 @@ func LightNextcloud(t testing.TB, repo paths.Repo) {
   app:
     image: `+Busybox+`
     command: ["sleep", "86400"]
+    `+StopNow+`
 `)
 }
 
