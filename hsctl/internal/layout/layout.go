@@ -121,3 +121,42 @@ func FolderFor(container string) string {
 	}
 	return container
 }
+
+// Web is how an app's web interface is reached: its name under the app domain in VPN mode, the
+// compose service (and its port) Caddy forwards to, and the HTTPS port Caddy serves it on at the
+// LAN address — the key that holds it in caddy/.env, and the default when the key is unset.
+type Web struct {
+	Host    string // its VPN name's first label: vault.<app domain>
+	Service string // the compose service that answers
+	Port    int    // the port it answers on, inside its container
+	PortKey string // caddy/.env's key for the app's HTTPS port on the LAN
+	LANPort int    // that port's default
+}
+
+// AppWeb is each app's web interface, by compose folder (the same names, upstreams and ports as
+// caddy/vpn.caddy and caddy/docker-compose.yml give Caddy).
+var AppWeb = map[string]Web{
+	"vaultwarden": {"vault", "vaultwarden", 80, "VAULT_HTTPS", 8443},
+	"nextcloud":   {"cloud", "app", 80, "CLOUD_HTTPS", 8444},
+	"pihole":      {"pihole", "pihole", 80, "PIHOLE_HTTPS", 8445},
+	"stirling":    {"pdf", "stirling-pdf", 8080, "STIRLING_HTTPS", 8446},
+	"it-tools":    {"tools", "it-tools", 80, "ITTOOLS_HTTPS", 8447},
+	"imagetools":  {"image", "imagetools", 80, "IMAGETOOLS_HTTPS", 8448},
+}
+
+// HomeOnly are the apps that only make sense on the home network, with the reason: they can't be
+// moved to another server.
+var HomeOnly = map[string]string{
+	"pihole": "it answers the home network's DNS, so it has to stay on the home network",
+}
+
+// AppContainers are the fixed container names of one app's compose project.
+func AppContainers(app string) []string {
+	var out []string
+	for _, c := range Containers {
+		if FolderFor(c) == app {
+			out = append(out, c)
+		}
+	}
+	return out
+}

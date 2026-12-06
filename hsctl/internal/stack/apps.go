@@ -24,11 +24,15 @@ type App struct {
 	Dir, Name, Icon, Desc string
 	Enabled               bool
 	Running               bool // any container of the compose project is up (best-effort)
+	// Away is the server the app was moved to, "" while it runs here. Running is then about the
+	// stopped copy it left on this box.
+	Away string
 }
 
 // Apps lists the switchable apps in start order; withState also asks Docker which are running.
 func (s *Service) Apps(withState bool) []App {
 	c := s.Settings.Loaded()
+	away := s.Away()
 	tiles := map[string]catalog.Tile{}
 	for _, t := range catalog.Load(s.Repo.Path(paths.Services)) {
 		if t.Dir != "" {
@@ -37,7 +41,7 @@ func (s *Service) Apps(withState bool) []App {
 	}
 	var out []App
 	for _, d := range layout.Apps() {
-		a := App{Dir: d, Name: d, Icon: "📦", Enabled: !c.IsDisabled(d)}
+		a := App{Dir: d, Name: d, Icon: "📦", Enabled: !c.IsDisabled(d), Away: away[d]}
 		if t, ok := tiles[d]; ok {
 			a.Name, a.Icon, a.Desc = t.Name, t.Icon, t.Desc
 		}
@@ -57,6 +61,12 @@ func (s *Service) Apps(withState bool) []App {
 func (s *Service) SetEnabled(dir string, enabled bool, w io.Writer) error {
 	if !layout.IsApp(dir) {
 		return fmt.Errorf("unknown app %q — one of: %s", dir, strings.Join(layout.Apps(), ", "))
+	}
+	// The switch is about the copy on this box. For an app that runs on another server, on would
+	// start a second copy here on the data it left behind, and off would leave it running there.
+	if place := s.Away()[dir]; place != "" {
+		return fmt.Errorf("%s runs on %s, so there's nothing to switch here — bring it home first: "+
+			"sudo hsctl apps move %s --to homeserver --latest", dir, place, dir)
 	}
 	c := s.Settings.Loaded()
 	c.SetDisabled(dir, !enabled)

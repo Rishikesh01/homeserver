@@ -67,16 +67,20 @@ func setupArgs(_ *cobra.Command, args []string) error {
 
 // appsCmd is `hsctl apps [enable|disable NAME]`.
 func (a *app) appsCmd() *cobra.Command {
-	cmd := &cobra.Command{Use: "apps", Short: "List apps and switch them on/off (data is kept)",
+	cmd := &cobra.Command{Use: "apps", Aliases: []string{"app"}, Short: "List apps, switch them on/off (data is kept), and move one to another server",
 		Args: cobra.NoArgs, RunE: a.inRepo(func(*cobra.Command, []string) error {
 			tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 			fmt.Fprintln(tw, "APP\tSTATE\tRUNNING\tNAME")
 			for _, app := range a.stack.Apps(true) {
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", app.Dir, config.BoolStr(app.Enabled, "enabled", "disabled"),
-					config.BoolStr(app.Running, "yes", "no"), app.Name)
+				running := config.BoolStr(app.Running, "yes", "no")
+				if app.Away != "" {
+					running = "on " + app.Away
+				}
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", app.Dir, config.BoolStr(app.Enabled, "enabled", "disabled"), running, app.Name)
 			}
 			return tw.Flush()
 		})}
+	a.addMoveCmds(cmd)
 	for _, v := range []struct {
 		use, short string
 		on         bool

@@ -95,6 +95,9 @@ type Service struct {
 	CheckCert func(addr, host string) error
 	// Resolve asks public DNS for host's addresses.
 	Resolve func(host string) ([]string, error)
+	// ServerBusy says why the VPS at ip can't be deleted yet (an app was moved onto it), nil when
+	// nothing but the control plane lives there.
+	ServerBusy func(ip string) error
 	// JoinWait is how long a machine gets to come up on the VPN; Settle how long DNS and
 	// certificates get.
 	JoinWait, Settle time.Duration
@@ -108,6 +111,7 @@ func New(repo paths.Repo, store Store, tf Terraform, dk Docker, mode VPNMode) *S
 		PublicIP: publicIP, JoinWait: 2 * time.Minute, Settle: 10 * time.Minute,
 		Out: os.Stdout, Err: os.Stderr}
 	s.Local = remote.Local{Root: repo.Root, CLI: dk}
+	s.ServerBusy = func(string) error { return nil }
 	s.ConnectVPS = s.connectVPS
 	s.Ask = func(ctx context.Context, l *provider.Listing, keys map[string]string) ([]provider.Option, error) {
 		return l.Fetch(ctx, keys)
@@ -535,8 +539,23 @@ const VPSName = "homeserver-netbird"
 // sshUser is the login to use when a provider's Terraform doesn't say (Debian's cloud images).
 const sshUser = "admin"
 
-func (s *Service) keys() remote.Keys {
-	return remote.Keys{Dir: s.Repo.Path(infra.Folder, "state", "ssh")}
+func (s *Service) keys() remote.Keys { return Keys(s.Repo) }
+
+// Keys is where hsctl keeps its SSH identity and the pinned host keys of the servers it reaches:
+// the VPS it makes, and the machines apps are moved to.
+func Keys(repo paths.Repo) remote.Keys {
+	return remote.Keys{Dir: repo.Path(infra.Folder, "state", "ssh")}
+}
+
+// VPS is the server the control plane runs on, when that's a VPS hsctl made: its address and the
+// login hsctl uses there.
+func (s *Service) VPS() (ip, user string, ok bool) {
+	c := s.settings()
+	if c.ControlPlane != config.OnVPS {
+		return "", "", false
+	}
+	srv := s.LoadState().Servers[c.VPSProvider]
+	return srv.IP, srv.User, srv.IP != ""
 }
 
 func (s *Service) connectVPS(ip, user string) (remote.Host, func(), error) {

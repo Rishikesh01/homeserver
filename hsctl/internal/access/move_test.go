@@ -490,6 +490,11 @@ func TestRemoveOld(t *testing.T) {
 					t.Fatal(err)
 				}
 			}, wantName: access.VPSName, wantErr: "the keys for AWS Lightsail"},
+		{name: "an app was moved onto the old VPS", on: "homeserver",
+			st: access.State{Servers: map[string]access.Server{"aws": awsServer}, Previous: "vps", PreviousProvider: "aws"},
+			prep: func(s *access.Service) {
+				s.ServerBusy = func(ip string) error { return errors.New("the server at " + ip + " still holds an app") }
+			}, wantName: access.VPSName, wantErr: "the server at " + awsServer.IP + " still holds an app"},
 		// What the state calls old is where the settings say it runs: never deleted.
 		{name: "the copy on this server is the one in use", on: "homeserver",
 			st:       access.State{Previous: "homeserver"},

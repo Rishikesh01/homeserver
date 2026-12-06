@@ -367,6 +367,12 @@ func (s *Service) RemoveOld(confirm string) error {
 	if st.Previous == c.ControlPlane && (st.Previous == config.OnHomeserver || st.PreviousProvider == c.VPSProvider) {
 		return errors.New("the control plane runs there right now — that isn't an old copy")
 	}
+	// Deleting the VPS deletes everything on it, an app that was moved there included.
+	if st.Previous == config.OnVPS {
+		if err := s.ServerBusy(st.Old().IP); err != nil {
+			return err
+		}
+	}
 	lines, word, err := s.planRemoveOld()
 	if err != nil {
 		return err

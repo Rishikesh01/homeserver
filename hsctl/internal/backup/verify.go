@@ -50,7 +50,7 @@ func (s *Service) verifyRestoreIntoVolume(keep bool) error {
 	if err := os.WriteFile(filepath.Join(src, "restored.txt"), []byte(token), 0644); err != nil {
 		return err
 	}
-	if err := s.restoreVolume(vol, src); err != nil {
+	if err := s.Here().PutVolume(vol, src); err != nil {
 		return fmt.Errorf("restoreOneVolume: %w", err)
 	}
 	got, err := os.ReadFile(filepath.Join(mp, "restored.txt"))

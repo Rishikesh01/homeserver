@@ -85,6 +85,20 @@ func (k Keys) hostKey(addr string) ssh.HostKeyCallback {
 	}
 }
 
+// Pinned returns the fingerprint (SHA256:…) of the host key pinned for host, "" when none is: what
+// the operator compares with the machine's own, since the first connection takes the key on trust.
+func (k Keys) Pinned(host string) string {
+	b, err := os.ReadFile(k.hostKeyPath(host))
+	if err != nil {
+		return ""
+	}
+	key, _, _, _, err := ssh.ParseAuthorizedKey(b)
+	if err != nil {
+		return ""
+	}
+	return ssh.FingerprintSHA256(key)
+}
+
 // Forget drops the pinned host key for host: the server there is gone, and a new one may get the
 // same address.
 func (k Keys) Forget(host string) { _ = os.Remove(k.hostKeyPath(host)) }

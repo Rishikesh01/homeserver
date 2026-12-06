@@ -1,0 +1,665 @@
+//go:build integration
+
+package relocate_test
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/Rishikesh01/homeserver/hsctl/internal/infra"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/itest"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/layout"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/relocate"
+)
+
+// wantErr checks an error against the text it must carry ("" = no error).
+func wantErr(t *testing.T, err error, want string) {
+	t.Helper()
+	if want == "" {
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		return
+	}
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("error = %v, want one containing %q", err, want)
+	}
+}
+
+func move(app, to string) relocate.MoveOptions { return relocate.MoveOptions{App: app, To: to} }
+
+// mustMove moves an app and fails the test when that doesn't work.
+func (w *world) mustMove(o relocate.MoveOptions) {
+	w.t.Helper()
+	if err := w.svc.Move(o); err != nil {
+		w.t.Fatalf("move %+v: %v\n%s", o, err, w.out.String())
+	}
+}
+
+// TestServerRegistry: machines are registered by name with the login hsctl uses, names that mean
+// something else are refused, and a machine isn't forgotten while something of an app is on it.
+func TestServerRegistry(t *testing.T) {
+	w := newWorld(t)
+	s := w.svc
+	steps := []struct {
+		name    string
+		run     func() error
+		wantErr string
+		check   func() error
+	}{
+		{"a name that isn't one", func() error { return s.AddServer("My_Box", "ops@"+otherHost, 22) }, "lower-case letters", nil},
+		{"homeserver is this box", func() error { return s.AddServer("homeserver", "ops@"+otherHost, 22) }, "names this server", nil},
+		{"vps is the control plane's", func() error { return s.AddServer("vps", "ops@"+otherHost, 22) }, "the control plane's VPS", nil},
+		{"no login", func() error { return s.AddServer("box2", otherHost, 22) }, "user@host", nil},
+		{"a host that would be a shell word", func() error { return s.AddServer("box2", "ops@a;reboot", 22) }, "isn't a host name", nil},
+		{"a port out of range", func() error { return s.AddServer("box2", "ops@"+otherHost, 70000) }, "--port", nil},
+		{"a name twice", func() error { return s.AddServer("nas", "ops@"+otherHost, 22) }, "already a server called nas", nil},
+		{"added, with the key to install", func() error { return s.AddServer("box2", "ops@"+otherHost, 2222) }, "", func() error {
+			pub, _ := s.Keys.Public()
+			if out := w.out.String(); !strings.Contains(out, pub) || !strings.Contains(out, "It lets hsctl in") {
+				return fmt.Errorf("output:\n%s", out)
+			}
+			if srv := w.state().Servers["box2"]; srv != (relocate.Server{Host: otherHost, User: "ops", Port: 2222}) {
+				return fmt.Errorf("saved %+v", srv)
+			}
+			if fi, err := os.Stat(relocate.StatePath(w.repo)); err != nil || fi.Mode().Perm() != 0600 {
+				return fmt.Errorf("the state file isn't the owner's alone: %v %v", fi, err)
+			}
+			return nil
+		}},
+		{"added while it's still off", func() error {
+			w.machine("late.example.net").off = true
+			return s.AddServer("late", "ops@late.example.net", 22)
+		}, "", func() error {
+			if !strings.Contains(w.out.String(), "doesn't let hsctl in yet") || !strings.Contains(w.out.String(), "hsctl server check late") {
+				return fmt.Errorf("output:\n%s", w.out.String())
+			}
+			return nil
+		}},
+		{"listed by name", nil, "", func() error {
+			var names []string
+			for _, srv := range s.Servers() {
+				names = append(names, srv.Name)
+			}
+			if got := strings.Join(names, ","); got != "box2,late,nas" {
+				return fmt.Errorf("servers: %s", got)
+			}
+			return nil
+		}},
+		{"check: no such server", func() error { _, err := s.CheckServer("nosuch"); return err }, "hsctl server add nosuch", nil},
+		{"check: this box isn't one", func() error { _, err := s.CheckServer("homeserver"); return err }, "this server", nil},
+		{"check: it's off", func() error { _, err := s.CheckServer("late"); return err }, "hsctl's key in ~/.ssh/authorized_keys", nil},
+		{"check: no VPS", func() error { _, err := s.CheckServer("vps"); return err }, "only while the control plane", nil},
+		{"check: fit", nil, "", func() error {
+			itest.WriteFile(t, w.machines[serverHost].state, "free-kb", "2048")
+			r, err := s.CheckServer("nas")
+			if err != nil || len(r.Problems()) > 0 {
+				return fmt.Errorf("%+v %v", r, err)
+			}
+			if r.OS != "Linux" || r.Compose == "" || !r.Tar || r.FreeDisk != 2048*1024 || r.FreeMem <= 0 {
+				return fmt.Errorf("report %+v", r)
+			}
+			return os.Remove(filepath.Join(w.machines[serverHost].state, "free-kb"))
+		}},
+		{"check: its user may not use Docker", nil, "", func() error {
+			itest.WriteFile(t, w.machines[otherHost].state, "denied", "")
+			r, err := s.CheckServer("box2")
+			if err != nil || len(r.Problems()) != 1 || !strings.Contains(r.Problems()[0], "permission denied") {
+				return fmt.Errorf("%+v %v", r, err)
+			}
+			return os.Remove(filepath.Join(w.machines[otherHost].state, "denied"))
+		}},
+		{"remove: unknown", func() error { return s.RemoveServer("nosuch") }, "no server called nosuch", nil},
+		{"remove: vps was never registered", func() error { return s.RemoveServer("vps") }, "isn't a server you registered", nil},
+		{"remove: an app runs there", func() error {
+			w.mustMove(move("stirling", "nas"))
+			return s.RemoveServer("nas")
+		}, "stirling runs there", nil},
+		{"remove: an old copy is kept there", func() error {
+			w.mustMove(relocate.MoveOptions{App: "stirling", To: "homeserver", Latest: true})
+			return s.RemoveServer("nas")
+		}, "the old copy of stirling is kept there", nil},
+		{"removed once nothing is on it", func() error {
+			if err := s.RemoveOld("stirling", "stirling"); err != nil {
+				return err
+			}
+			return s.RemoveServer("nas")
+		}, "", func() error {
+			if _, ok := w.state().Servers["nas"]; ok {
+				return errors.New("still registered")
+			}
+			return nil
+		}},
+	}
+	for _, st := range steps {
+		w.out.Reset()
+		var err error
+		if st.run != nil {
+			err = st.run()
+		}
+		if (st.wantErr == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), st.wantErr)) {
+			t.Fatalf("%s: error = %v, want %q", st.name, err, st.wantErr)
+		}
+		if st.check != nil {
+			if err := st.check(); err != nil {
+				t.Fatalf("%s: %v", st.name, err)
+			}
+		}
+	}
+}
+
+// TestReportProblems: what a server says about itself is turned into what's wrong with it.
+func TestReportProblems(t *testing.T) {
+	fit := relocate.Report{OS: "Linux", Tar: true, Compose: "2.40.0"}
+	cases := []struct {
+		name   string
+		change func(*relocate.Report)
+		want   []string
+	}{
+		{"fit", func(*relocate.Report) {}, nil},
+		{"not Linux", func(r *relocate.Report) { r.OS = "Darwin" }, []string{"it runs Darwin"}},
+		{"no answer at all", func(r *relocate.Report) { *r = relocate.Report{DockerErr: "docker: not found"} },
+			[]string{"an unknown system", "docker: not found", "tar is missing"}},
+		{"Docker refuses the user", func(r *relocate.Report) { r.DockerErr, r.Compose = "permission denied", "" }, []string{"docker group"}},
+		{"no compose plugin", func(r *relocate.Report) { r.Compose = "" }, []string{"compose plugin is missing"}},
+		{"no tar", func(r *relocate.Report) { r.Tar = false }, []string{"tar is missing"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := fit
+			tc.change(&r)
+			got := r.Problems()
+			if len(got) != len(tc.want) {
+				t.Fatalf("problems = %q, want %d", got, len(tc.want))
+			}
+			for i, want := range tc.want {
+				if !strings.Contains(got[i], want) {
+					t.Errorf("problem %d = %q, want it to contain %q", i, got[i], want)
+				}
+			}
+		})
+	}
+}
+
+// TestMoveRefusals: a move that can't go ahead says why and what to do, before anything is
+// touched — no backup, no docker call that changes something, no change of the record.
+func TestMoveRefusals(t *testing.T) {
+	cases := []struct {
+		name    string
+		prep    func(w *world)
+		opts    relocate.MoveOptions
+		wantErr string
+	}{
+		{"an app there isn't", nil, move("nosuch", "nas"), `unknown app "nosuch"`},
+		{"pihole stays at home", nil, move("pihole", "nas"), "has to stay on the home network"},
+		{"nowhere to go", nil, move("vaultwarden", ""), "say where to"},
+		{"switched off", func(w *world) {
+			c := w.store.Loaded()
+			c.SetDisabled("vaultwarden", true)
+			if err := w.store.Save(c); err != nil {
+				w.t.Fatal(err)
+			}
+		}, move("vaultwarden", "nas"), "hsctl apps enable vaultwarden"},
+		{"already there", nil, move("vaultwarden", "homeserver"), "already runs on this server"},
+		{"remote access isn't set up", func(w *world) {
+			c := w.store.Loaded()
+			c.VPN = false
+			if err := w.store.Save(c); err != nil {
+				w.t.Fatal(err)
+			}
+			itest.WriteFile(w.t, w.repo.Root, "caddy/.env", "SERVER_IP=10.0.0.5\n")
+		}, move("vaultwarden", "nas"), "hsctl controlplane setup"},
+		{"a server nobody registered", nil, move("vaultwarden", "elsewhere"), "hsctl server add elsewhere"},
+		{"vps without a control plane on one", nil, move("vaultwarden", "vps"), "only while the control plane"},
+		{"the server is off", func(w *world) { w.machines[serverHost].off = true }, move("vaultwarden", "nas"), "can't log in to nas"},
+		{"the server can't run an app", func(w *world) { itest.WriteFile(w.t, w.machines[serverHost].state, "denied", "") },
+			move("vaultwarden", "nas"), "nas can't run an app yet"},
+		{"no snapshot yet to choose from", nil, relocate.MoveOptions{App: "vaultwarden", To: "nas", Snapshot: "deadbeef"}, "there are no snapshots yet"},
+		{"a snapshot there isn't", func(w *world) {
+			if err := w.backup.Run(); err != nil {
+				w.t.Fatal(err)
+			}
+		}, relocate.MoveOptions{App: "vaultwarden", To: "nas", Snapshot: "deadbeef"}, "hsctl backup list"},
+		{"a snapshot name that isn't an id", func(w *world) {
+			if err := w.backup.Run(); err != nil {
+				w.t.Fatal(err)
+			}
+		}, relocate.MoveOptions{App: "vaultwarden", To: "nas", Snapshot: "--target=/"}, "isn't a snapshot id"},
+		{"both ways of choosing a snapshot", nil, relocate.MoveOptions{App: "vaultwarden", To: "nas", Snapshot: "a1a1", Latest: true}, "give one of them"},
+		{"source-gone for an app that's here", nil, relocate.MoveOptions{App: "vaultwarden", To: "nas", SourceGone: true}, "this one runs here"},
+		{"someone else's container of that name", func(w *world) {
+			itest.WriteFile(w.t, w.machines[serverHost].state, "containers/vaultwarden", "running\n")
+		}, move("vaultwarden", "nas"), "a container that hsctl didn't put there: vaultwarden"},
+		{"someone else's volume of that name", func(w *world) {
+			itest.WriteFile(w.t, volume(w.machines[serverHost].state, "vaultwarden_vw-data"), "theirs.txt", "theirs")
+		}, move("vaultwarden", "nas"), "a volume that hsctl didn't put there: vaultwarden_vw-data"},
+		{"someone else's folder of that name", func(w *world) {
+			itest.WriteFile(w.t, w.machines[serverHost].root, filepath.Join(relocate.Base, "vaultwarden", "docker-compose.yml"), "services: {}\n")
+		}, move("vaultwarden", "nas"), "a folder that hsctl didn't put there: ~/homeserver-apps/vaultwarden"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorld(t)
+			if tc.prep != nil {
+				tc.prep(w)
+			}
+			before, backups := itest.ReadFile(relocate.StatePath(w.repo)), w.restic.backups
+			w.clearLog()
+			wantErr(t, w.svc.Move(tc.opts), tc.wantErr)
+			if w.restic.backups != backups {
+				t.Error("a backup was taken")
+			}
+			for _, l := range w.log() {
+				for _, verb := range []string{"compose up", "compose down", "volume create", "volume rm", " run ", "restic"} {
+					if strings.Contains(l, verb) {
+						t.Errorf("something was changed: %s", l)
+					}
+				}
+			}
+			if got := itest.ReadFile(relocate.StatePath(w.repo)); got != before {
+				t.Errorf("the record changed:\n%s", got)
+			}
+			if !running(w.home, "vaultwarden") || len(w.machines[serverHost].has("stirling")) > 0 {
+				t.Error("the app isn't where it was")
+			}
+		})
+	}
+}
+
+// TestMoveRefusalsAfterTheBackup: what can only be known once the snapshot exists — that it holds
+// the app's data, and that the data fits — still stops the move before the server is written to.
+func TestMoveRefusalsAfterTheBackup(t *testing.T) {
+	cases := []struct {
+		name    string
+		prep    func(w *world) relocate.MoveOptions
+		wantErr string
+	}{
+		{"no room on the server", func(w *world) relocate.MoveOptions {
+			itest.WriteFile(w.t, w.machines[serverHost].state, "free-kb", "1024")
+			return move("vaultwarden", "nas")
+		}, "doesn't have the room"},
+		{"a snapshot from before the app had its data", func(w *world) relocate.MoveOptions {
+			// A snapshot taken while Vaultwarden's volume didn't exist yet.
+			vol := filepath.Dir(volume(w.home, layout.VaultwardenVolume))
+			if err := os.Rename(vol, vol+".aside"); err != nil {
+				w.t.Fatal(err)
+			}
+			if err := w.backup.Run(); err != nil {
+				w.t.Fatal(err)
+			}
+			if err := os.Rename(vol+".aside", vol); err != nil {
+				w.t.Fatal(err)
+			}
+			return relocate.MoveOptions{App: "vaultwarden", To: "nas", Snapshot: w.restic.snaps[0].ID}
+		}, "doesn't hold vaultwarden's volume vaultwarden_vw-data"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorld(t)
+			err := w.svc.Move(tc.prep(w))
+			wantErr(t, err, tc.wantErr)
+			wantErr(t, err, "vaultwarden still runs on this server, as before; nothing was changed on nas")
+			if found := w.machines[serverHost].has("vaultwarden"); len(found) > 0 {
+				t.Errorf("left on the server: %v", found)
+			}
+			if !running(w.home, "vaultwarden") || len(w.state().Apps) > 0 {
+				t.Error("the app isn't where it was")
+			}
+			if _, err := os.Stat(w.repo.Path("backups", "move")); err == nil {
+				t.Error("the extracted copy of the app's data was left behind")
+			}
+		})
+	}
+}
+
+// TestMoveThereAndBack follows Vaultwarden to a server and home again: its data arrives as the
+// backup taken at the start holds it (the database from its staged copy), the app answers on the
+// server's loopback only, it's stopped where it was only once it does, the copy left behind is
+// kept until its name is typed, and coming back restores a snapshot the operator chose.
+func TestMoveThereAndBack(t *testing.T) {
+	w := newWorld(t)
+	s := w.svc
+	nas := w.machines[serverHost]
+	onNas := func(elem ...string) string {
+		return itest.ReadFile(volume(nas.state, layout.VaultwardenVolume, elem...))
+	}
+	atHome := func(elem ...string) string { return itest.ReadFile(volume(w.home, layout.VaultwardenVolume, elem...)) }
+	steps := []struct {
+		name    string
+		run     func() error
+		wantErr string
+		wantOut []string
+		check   func() error
+	}{
+		{"to the server", func() error { return s.Move(move("vaultwarden", "nas")) }, "",
+			[]string{"a backup first", "staged the SQLite fileset", "restored vaultwarden_vw-data on " + serverHost,
+				"restored vaultwarden SQLite fileset", "ssh -L 8443:127.0.0.1:8443 ops@" + serverHost, "http://localhost:8443",
+				"vault." + appDomain + ") doesn't lead there yet", "hsctl apps remove-old vaultwarden"},
+			func() error {
+				if got := onNas("db.sqlite3") + "|" + onNas("attachments", "a.txt"); got != "vault db v1|attachment v1" {
+					return fmt.Errorf("data on the server: %s", got)
+				}
+				if !running(nas.state, "vaultwarden") || running(w.home, "vaultwarden") {
+					return errors.New("it should run on the server and nowhere else")
+				}
+				if atHome("db.sqlite3") != "vault db v1" {
+					return errors.New("the copy at home lost its data")
+				}
+				if itest.ReadFile(filepath.Join(nas.state, "ports", "8443")) == "" || itest.ReadFile(filepath.Join(nas.state, "public")) != "" {
+					return errors.New("its port should be published on the server's loopback, and nowhere else")
+				}
+				env := filepath.Join(nas.root, relocate.Base, "vaultwarden", ".env")
+				if fi, err := os.Stat(env); err != nil || fi.Mode().Perm() != 0600 || itest.ReadFile(env) != itest.ReadFile(w.repo.Path("vaultwarden", ".env")) {
+					return fmt.Errorf("its .env on the server: %v %v", fi, err)
+				}
+				a := w.state().Apps["vaultwarden"]
+				if a.On != "nas" || a.Previous != "homeserver" || a.Snapshot != w.restic.snaps[0].ID || a.MovedAt == "" {
+					return fmt.Errorf("recorded %+v", a)
+				}
+				// The order that keeps the app up: backup, data, start, answer — then stop at home.
+				order := []string{"restic backup", "restic restore", serverHost + "/vaultwarden: compose up", "home/vaultwarden: compose down"}
+				last := -1
+				for _, step := range order {
+					i := w.index(step)
+					if i <= last {
+						return fmt.Errorf("%q out of order in:\n%s", step, strings.Join(w.log(), "\n"))
+					}
+					last = i
+				}
+				if images := strings.Fields(itest.ReadFile(filepath.Join(nas.state, "images"))); len(images) == 0 ||
+					slices.ContainsFunc(images, func(i string) bool { return i != itest.Image(t, "caddy", "caddy") }) {
+					return fmt.Errorf("the data was unpacked with %v, not the stack's own Caddy image", images)
+				}
+				if _, err := os.Stat(w.repo.Path("backups", "move")); err == nil {
+					return errors.New("the extracted copy of the app's data was left behind")
+				}
+				return nil
+			}},
+		{"where it runs now", nil, "", nil, func() error {
+			for _, p := range s.Where() {
+				want := relocate.Placement{App: p.App, On: "homeserver"}
+				if p.App == "vaultwarden" {
+					want = relocate.Placement{App: p.App, On: "nas", Previous: "homeserver", MovedAt: p.MovedAt, Snapshot: w.restic.snaps[0].ID}
+				}
+				if p != want {
+					return fmt.Errorf("%+v, want %+v", p, want)
+				}
+			}
+			return nil
+		}},
+		{"moving it there again", func() error { return s.Move(move("vaultwarden", "nas")) }, "already runs on nas", nil, nil},
+		{"on to another server while the copy at home is kept", func() error {
+			if err := s.AddServer("box2", "ops@"+otherHost, 22); err != nil {
+				return err
+			}
+			return s.Move(relocate.MoveOptions{App: "vaultwarden", To: "box2", Latest: true})
+		}, "hsctl apps remove-old vaultwarden --confirm vaultwarden", nil, nil},
+		{"back without saying which snapshot", func() error { return s.Move(move("vaultwarden", "homeserver")) },
+			"whatever changed on nas after that snapshot is NOT in it", nil, nil},
+		{"back, as the newest snapshot has it", func() error {
+			// What happened on the server since the move isn't in any snapshot.
+			itest.WriteFile(t, volume(nas.state, layout.VaultwardenVolume), "db.sqlite3", "vault db changed on the server")
+			w.clearLog()
+			return s.Move(relocate.MoveOptions{App: "vaultwarden", To: "homeserver", Latest: true})
+		}, "", []string{"No backup is taken", "anything that changed on nas since then is NOT part of this move",
+			"the old copy kept there is replaced", "The copy on nas is stopped"}, func() error {
+			if atHome("db.sqlite3") != "vault db v1" || !running(w.home, "vaultwarden") || running(nas.state, "vaultwarden") {
+				return fmt.Errorf("at home: %q", atHome("db.sqlite3"))
+			}
+			if onNas("db.sqlite3") != "vault db changed on the server" {
+				return errors.New("the copy kept on the server lost its data")
+			}
+			if w.index("restic backup") >= 0 {
+				return errors.New("a backup was taken, of a box the app isn't on")
+			}
+			if a := w.state().Apps["vaultwarden"]; a.On != "homeserver" || a.Previous != "nas" {
+				return fmt.Errorf("recorded %+v", a)
+			}
+			if i, j := w.index("home/vaultwarden: compose up"), w.index(serverHost+"/vaultwarden: compose down"); i < 0 || j < i {
+				return fmt.Errorf("the server's copy was stopped before the app ran here:\n%s", strings.Join(w.log(), "\n"))
+			}
+			return nil
+		}},
+		{"the old copy isn't deleted unasked", func() error { return s.RemoveOld("vaultwarden", "") }, "type vaultwarden to confirm", nil, func() error {
+			var ce *infra.ConfirmError
+			if err := s.RemoveOld("vaultwarden", "nas"); !errors.As(err, &ce) || ce.Want != "vaultwarden" || !strings.Contains(ce.Losses[0], "on nas") {
+				return fmt.Errorf("not a request for the app's name: %v", err)
+			}
+			if onNas("db.sqlite3") == "" {
+				return errors.New("it was deleted all the same")
+			}
+			return nil
+		}},
+		{"the old copy on the server is deleted by name", func() error { return s.RemoveOld("vaultwarden", "vaultwarden") }, "", []string{"Deleted"}, func() error {
+			if found := nas.has("vaultwarden"); len(found) > 0 {
+				return fmt.Errorf("left on the server: %v", found)
+			}
+			if len(w.state().Apps) != 0 || !running(w.home, "vaultwarden") {
+				return fmt.Errorf("recorded %+v", w.state().Apps)
+			}
+			return nil
+		}},
+		{"nothing left to delete", func() error { return s.RemoveOld("vaultwarden", "vaultwarden") }, "no old copy of vaultwarden", nil, nil},
+		{"there again, and the copy at home deleted", func() error {
+			w.setData("v2")
+			if err := s.Move(move("vaultwarden", "nas")); err != nil {
+				return err
+			}
+			return s.RemoveOld("vaultwarden", "vaultwarden")
+		}, "", nil, func() error {
+			if atHome("db.sqlite3") != "" || onNas("db.sqlite3") != "vault db v2" || !running(nas.state, "vaultwarden") {
+				return errors.New("the copy at home should be gone, and the app untouched on the server")
+			}
+			if _, err := os.Stat(w.repo.Path("vaultwarden", "docker-compose.yml")); err != nil {
+				return errors.New("the repo's own folder was deleted")
+			}
+			if a := w.state().Apps["vaultwarden"]; a.On != "nas" || a.Previous != "" {
+				return fmt.Errorf("recorded %+v", a)
+			}
+			return nil
+		}},
+		{"home again, onto nothing", func() error {
+			return s.Move(relocate.MoveOptions{App: "vaultwarden", To: "homeserver", Snapshot: w.restic.snaps[len(w.restic.snaps)-1].ID[:8]})
+		}, "", nil, func() error {
+			if atHome("db.sqlite3") != "vault db v2" || !running(w.home, "vaultwarden") {
+				return fmt.Errorf("at home: %q", atHome("db.sqlite3"))
+			}
+			return nil
+		}},
+	}
+	for _, st := range steps {
+		w.out.Reset()
+		var err error
+		if st.run != nil {
+			err = st.run()
+		}
+		if (st.wantErr == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), st.wantErr)) {
+			t.Fatalf("%s: error = %v, want %q\n%s", st.name, err, st.wantErr, w.out.String())
+		}
+		for _, want := range st.wantOut {
+			if !strings.Contains(w.out.String(), want) {
+				t.Fatalf("%s: output lacks %q:\n%s", st.name, want, w.out.String())
+			}
+		}
+		if st.check != nil {
+			if err := st.check(); err != nil {
+				t.Fatalf("%s: %v\n%s", st.name, err, w.out.String())
+			}
+		}
+	}
+}
+
+// TestMoveEachApp: every app that may move arrives whole — Nextcloud with its database rebuilt
+// from the dump and without its cache, the image tool with the pages its container reads, an app
+// without data with nothing but its folder — each on the port it has at home, on the loopback.
+func TestMoveEachApp(t *testing.T) {
+	cases := []struct {
+		app   string
+		port  string
+		check func(w *world, m *machine) error
+	}{
+		{"nextcloud", "8444", func(w *world, m *machine) error {
+			if got := itest.ReadFile(volume(m.state, "nextcloud_nc-data", "admin", "files", "note.txt")); got != "note v1" {
+				return fmt.Errorf("files: %q", got)
+			}
+			if got := itest.ReadFile(filepath.Join(m.state, "imported")); got != "CREATE TABLE notes_v1();"+pgFooter {
+				return fmt.Errorf("the database wasn't rebuilt from the dump: %q", got)
+			}
+			if sql := itest.ReadFile(filepath.Join(m.state, "sql")); !strings.Contains(sql, "DROP DATABASE") || !strings.Contains(sql, "CREATE DATABASE") {
+				return fmt.Errorf("sql on the server: %q", sql)
+			}
+			if got := itest.ReadFile(volume(m.state, "nextcloud_redis-data", "dump.rdb")); got != "" {
+				return errors.New("the cache was copied")
+			}
+			over := itest.ReadFile(filepath.Join(m.root, relocate.Base, "nextcloud", layout.ComposeOverride))
+			if !strings.Contains(over, `OVERWRITEPROTOCOL: ""`) || !strings.Contains(over, "  app:\n") {
+				return fmt.Errorf("override:\n%s", over)
+			}
+			for _, c := range []string{"nextcloud-app", "nextcloud-db", "nextcloud-redis"} {
+				if !running(m.state, c) || running(w.home, c) {
+					return fmt.Errorf("%s isn't running on the server only", c)
+				}
+			}
+			return nil
+		}},
+		{"stirling", "8446", func(w *world, m *machine) error {
+			if got := itest.ReadFile(volume(m.state, "stirling_stirling-config", "settings.yml")); got != "settings v1" {
+				return fmt.Errorf("settings: %q", got)
+			}
+			return nil
+		}},
+		{"it-tools", "8447", func(w *world, m *machine) error {
+			if vols, _ := filepath.Glob(volume(m.state, "it-tools_*")); len(vols) > 0 {
+				return fmt.Errorf("volumes for an app that has none: %v", vols)
+			}
+			return nil
+		}},
+		{"imagetools", "8448", func(w *world, m *machine) error {
+			page := filepath.Join(m.root, relocate.Base, "imagetools", "html", "index.html")
+			fi, err := os.Stat(page)
+			if err != nil || fi.Mode().Perm()&0004 == 0 {
+				return fmt.Errorf("the page nginx serves isn't readable by its user: %v %v", fi, err)
+			}
+			if itest.ReadFile(page) != itest.ReadFile(w.repo.Path("imagetools", "html", "index.html")) {
+				return errors.New("the page isn't the repo's")
+			}
+			return nil
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.app, func(t *testing.T) {
+			w := newWorld(t)
+			m := w.machines[serverHost]
+			w.mustMove(move(tc.app, "nas"))
+			if err := tc.check(w, m); err != nil {
+				t.Fatalf("%v\n%s", err, w.out.String())
+			}
+			if itest.ReadFile(filepath.Join(m.state, "ports", tc.port)) == "" || itest.ReadFile(filepath.Join(m.state, "public")) != "" {
+				t.Errorf("port %s should be published on the server's loopback, and nothing anywhere else", tc.port)
+			}
+			if itest.ReadFile(filepath.Join(m.root, relocate.Base, tc.app, ".env.example")) != "" {
+				t.Error("a template was copied to the server")
+			}
+		})
+	}
+}
+
+// TestSnapshotChoice: the operator may restore an older snapshot than the one the move takes, by
+// its id or the start of it; the one used is recorded.
+func TestSnapshotChoice(t *testing.T) {
+	w := newWorld(t)
+	if err := w.backup.Run(); err != nil { // holds v1
+		t.Fatal(err)
+	}
+	w.setData("v2")
+	old := w.restic.snaps[0].ID
+	cases := []struct {
+		app, snapshot, wantFile, wantData, wantSnap string
+	}{
+		{"vaultwarden", old[:8], layout.VaultwardenVolume + "/db.sqlite3", "vault db v1", old},
+		{"stirling", "", "stirling_stirling-config/settings.yml", "settings v2", ""}, // the one just taken
+	}
+	for _, tc := range cases {
+		w.mustMove(relocate.MoveOptions{App: tc.app, To: "nas", Snapshot: tc.snapshot})
+		vol, file, _ := strings.Cut(tc.wantFile, "/")
+		if got := itest.ReadFile(volume(w.machines[serverHost].state, vol, file)); got != tc.wantData {
+			t.Errorf("%s: data on the server %q, want %q", tc.app, got, tc.wantData)
+		}
+		want := tc.wantSnap
+		if want == "" {
+			want = w.restic.snaps[len(w.restic.snaps)-1].ID
+		}
+		if got := w.state().Apps[tc.app].Snapshot; got != want {
+			t.Errorf("%s: recorded snapshot %s, want %s", tc.app, got, want)
+		}
+	}
+	// Every move from here takes its own backup first, whichever snapshot it then restores.
+	if w.restic.backups != 3 {
+		t.Errorf("%d backups, want the one taken by hand and one per move", w.restic.backups)
+	}
+}
+
+// TestMoveFailures: whatever step fails on the way to a server, the app keeps running at home,
+// the server is left without a trace of it, and the error says so.
+func TestMoveFailures(t *testing.T) {
+	gone := "What was half-made on nas has been removed"
+	cases := []struct {
+		name    string
+		app     string
+		prep    func(w *world)
+		wantErr string
+		wantSay string
+	}{
+		{"the backup", "vaultwarden", func(w *world) { w.restic.failBackup = errors.New("disk full") },
+			"the backup before the move failed", "nothing was changed on nas"},
+		{"extracting the app", "vaultwarden", func(w *world) { w.restic.failRestore = errors.New("pack file damaged") },
+			"pack file damaged", "nothing was changed on nas"},
+		{"copying its folder", "vaultwarden", func(w *world) { w.machines[serverHost].writeErr = errors.New("no space left on device") },
+			"no space left on device", gone},
+		{"making the network", "vaultwarden", func(w *world) { w.failOn(serverHost + "/-: network create") }, "the daemon refused", gone},
+		{"creating a volume", "vaultwarden", func(w *world) { w.failOn(serverHost + "/-: volume create") }, "create volume", gone},
+		{"unpacking the data", "vaultwarden", func(w *world) { w.failOn(serverHost + "/-: run") }, "copy restored data", gone},
+		{"laying the database over it", "vaultwarden", func(w *world) {
+			// The volume's own unpack starts with find; the staged database's with tar.
+			w.failOn(serverHost + "/-: run --rm -i --network none -v vaultwarden_vw-data:/data --entrypoint sh " + itest.Image(w.t, "caddy", "caddy") + " -c tar")
+		}, "cannot overlay the Vaultwarden DB", gone},
+		{"starting it", "vaultwarden", func(w *world) { w.failOn(serverHost + "/vaultwarden: compose up") }, "the daemon refused", gone},
+		{"it never answers", "vaultwarden", func(w *world) { w.status = http.StatusServiceUnavailable },
+			"didn't answer within", gone},
+		{"pointing its name there", "vaultwarden", func(w *world) { w.svc.Publish, w.pubErr = publisher{w}, errors.New("no DNS") },
+			"no DNS", gone},
+		{"stopping it at home", "vaultwarden", func(w *world) { w.failOn("home/vaultwarden: compose down") }, "the daemon refused", gone},
+		{"nextcloud, with its database already there", "nextcloud", func(w *world) { w.failOn(serverHost + "/nextcloud: compose up -d --quiet-pull") },
+			"the daemon refused", gone},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorld(t)
+			tc.prep(w)
+			err := w.svc.Move(move(tc.app, "nas"))
+			wantErr(t, err, tc.wantErr)
+			wantErr(t, err, tc.app+" still runs on this server, as before")
+			wantErr(t, err, tc.wantSay)
+			for _, c := range layout.AppContainers(tc.app) {
+				if !running(w.home, c) {
+					t.Errorf("%s isn't running at home any more", c)
+				}
+			}
+			if found := w.machines[serverHost].has(tc.app); len(found) > 0 {
+				t.Errorf("left on the server: %v", found)
+			}
+			if len(w.state().Apps) != 0 {
+				t.Errorf("recorded as moved: %+v", w.state().Apps)
+			}
+			if _, err := os.Stat(w.repo.Path("backups", "move")); err == nil {
+				t.Error("the extracted copy of the app's data was left behind")
+			}
+		})
+	}
+}

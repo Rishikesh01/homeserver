@@ -70,6 +70,9 @@ type Service struct {
 	// repository to back up to.
 	TimerState  func() Timer
 	EnableTimer func()
+	// Away lists the apps that run on another server (app -> that server's name), which a backup
+	// neither dumps nor stops here.
+	Away func() map[string]string
 
 	Out, Err io.Writer
 }
@@ -78,7 +81,8 @@ type Service struct {
 func New(repo paths.Repo, dk Docker, rs Restic, st Stack, ask Asker) *Service {
 	return &Service{Repo: repo, Docker: dk, Restic: rs, Stack: st, Ask: ask,
 		HTTP: &http.Client{Timeout: 15 * time.Second}, TimerState: func() Timer { return Timer{} }, EnableTimer: func() {},
-		Out: os.Stdout, Err: os.Stderr}
+		Away: func() map[string]string { return nil },
+		Out:  os.Stdout, Err: os.Stderr}
 }
 
 // CredentialsEnv reads the cloud credentials in .backup-env as KEY=VALUE pairs for restic (for an
