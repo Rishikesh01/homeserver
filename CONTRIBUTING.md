@@ -77,6 +77,10 @@ commands. The work is in `hsctl/internal/`, one package per service, each a stru
 | `backup` | backups, restores, the off-site replica and the self-test |
 | `devices`, `sysinfo` | the Drives page; system health |
 | `install`, `secrets` | the systemd units and uninstall; the logins |
+| `vpn` | VPN mode: serving the apps' names from Caddy, and checking their certificates and public DNS |
+| `access`, `controlplane`, `remote` | remote access as a whole (setup, moving the control plane); the control plane's bundle; the machines it runs on (this server, a VPS over SSH) |
+| `infra`, `provider` | running the Terraform code in `infra/`; reading the VPS providers under `infra/providers/` |
+| `relocate` | moving an app to another server and back: the registered servers, where each app runs, the move and its undo |
 | `web` | the dashboard |
 | `itest` | test helpers |
 
@@ -101,8 +105,11 @@ Nothing the sandbox does can reach your real Docker, containers, or volumes. See
 - **Pin image versions** in compose files; don't use `:latest`.
 - **Never commit secrets.** `.env`, `setup.conf`, `.restic-password`, `.backup-env` and
   friends are git-ignored — only the `*.example` templates are tracked.
-- **Docs live with the change.** If you add a flag or a config key, update
-  [docs/configuration.md](docs/configuration.md) in the same PR.
+- **Docs live with the change.** If you add a config key, update
+  [docs/configuration.md](docs/configuration.md) in the same PR; for a command or a flag,
+  [docs/commands.md](docs/commands.md), which must match `hsctl --help`.
+- **One home for each fact.** The docs are organised by task ([docs/README.md](docs/README.md)).
+  Before adding a paragraph, check whether another page already says it, and link there instead.
 
 ### A note on `ONBOARDING.md`
 
@@ -111,7 +118,10 @@ page at `/help`. Two consequences:
 
 - it must stay at the repo root,
 - the literal token `SERVER_IP` in it is a placeholder that gets substituted with the real IP —
-  don't "fix" it to an actual address.
+  don't "fix" it to an actual address,
+- it is rendered by goldmark with GitHub-flavoured tables, not by GitHub: Mermaid diagrams and
+  `> [!NOTE]` alert blocks don't render there, and relative links to other files in the repo
+  lead nowhere. Keep it one self-contained page.
 
 ## Releases
 

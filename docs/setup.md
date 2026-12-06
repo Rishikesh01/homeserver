@@ -1,47 +1,29 @@
-# Setup
+# Install and first setup
 
-Getting from a bare Linux machine to a running homeserver, and the day-to-day commands
-afterwards. `HOST` below = your server's LAN IP.
+From a bare Linux machine to a running home server, for the person who will run it. It takes
+two commands and a few clicks in a browser. `HOST` below is your server's LAN IP address.
 
-- [Prerequisites](#prerequisites)
-- [Install](#install)
-- [Install the certificate (once per device)](#install-the-certificate-once-per-device)
-- [Switching apps on and off](#switching-apps-on-and-off)
-- [Day-to-day](#day-to-day)
-- [Keeping it updated](#keeping-it-updated)
-- [Pi-hole / network-wide ad-blocking](#pi-hole--network-wide-ad-blocking)
-- [Reaching the apps away from home](#reaching-the-apps-away-from-home)
+## What you need
 
----
+| | |
+|---|---|
+| **A 64-bit Linux machine that stays on** | A spare PC, mini-PC, NUC, or a Raspberry Pi 4/5. x86-64 and arm64 are both supported. 32-bit ARM is not (IT-Tools and Stirling-PDF publish arm64 images only), so on a Pi use the 64-bit Raspberry Pi OS. These steps assume Ubuntu or Debian. |
+| **A user with `sudo`** | |
+| **Docker Engine and Compose v2** | `curl -fsSL https://get.docker.com \| sh`, then check with `docker --version && docker compose version`. |
+| **A fixed LAN IP for the server** | Give it a DHCP reservation (a static lease) in your router, so its address never changes. |
 
-## Prerequisites
+Optional:
 
-You need, on the machine that will be the server:
+| Package | Needed for |
+|---|---|
+| `restic` | [Backups](backups.md) |
+| `docker-buildx-plugin` | Checking for app updates (`hsctl updates`) |
+| `smartmontools` | Disk health on the dashboard's Overview page |
 
-1. **A 64-bit Linux machine that stays on** (a spare PC, mini-PC, NUC, or a Raspberry Pi
-   4/5). Both **x86-64 and arm64** are supported — every image in the stack is published
-   for both, though arm64 hasn't been tested on real hardware yet (reports welcome).
-   32-bit ARM is not supported: IT-Tools and Stirling-PDF are arm64-only, so on a Pi use
-   the **64-bit** Raspberry Pi OS. These steps assume Ubuntu/Debian; adjust package
-   commands for other distros.
-2. **A user account with `sudo`.**
-3. **Docker Engine + Docker Compose v2:**
-   ```bash
-   curl -fsSL https://get.docker.com | sh
-   docker --version && docker compose version    # both should print a version
-   ```
-4. **A fixed LAN IP for the server.** In your router, give the server a **DHCP reservation**
-   (a.k.a. static lease) so its IP never changes. Note that IP — it's `HOST` everywhere below.
-
-Optional, but recommended:
-
-- **`restic`** — required for backups (`sudo apt install -y restic`). See
-  [Backup & restore](backup-restore.md).
-- **`docker-buildx-plugin`** — required by `hsctl updates`
-  (`sudo apt-get install -y docker-buildx-plugin`).
-- **`smartmontools`** — lets the admin dashboard report SMART disk health.
-
----
+> [!NOTE]
+> arm64 binaries ship with every release and every app image publishes arm64, but the stack
+> hasn't been tested on real arm64 hardware yet. If you run it on a Pi, an issue saying how it
+> went would be welcome.
 
 ## Install
 
@@ -49,237 +31,127 @@ Optional, but recommended:
 # 1. Install hsctl and the stack it manages
 curl -fsSL https://raw.githubusercontent.com/Rishikesh01/homeserver/main/install.sh | sh
 
-# 2. Start the dashboard as a service (auto-starts on every boot)
+# 2. Start the dashboard as a service (it starts again on every boot)
 cd /opt/homeserver && sudo hsctl install
 ```
 
-Step 1 downloads the `hsctl` binary built for your architecture, verifies it against the
-release's `checksums.txt`, installs it to `/usr/local/bin/hsctl`, and clones this repo at
-the matching tag into `/opt/homeserver`, owned by your user — `hsctl` reads the compose
-files, Caddy config and dashboard assets from that checkout at runtime, and the everyday
-commands write there without sudo. It starts nothing and writes no config, and it is
-**one-time**: on a machine that already has `/opt/homeserver` it refuses rather than
-touching an existing install. From then on, updates come from inside the stack —
-`hsctl updates --apply` (or the dashboard) records new image pins in each app's
-gitignored `.env`, never in the tracked compose files. Override with
-`VERSION=v1.8.0`, `HOMESERVER_DIR=/srv/homeserver` or `PREFIX=/usr`, placed **before `sh`**:
+**Step 1** downloads the `hsctl` binary for your architecture, checks it against the
+release's `checksums.txt`, installs it to `/usr/local/bin/hsctl`, and clones this repo at the
+matching tag into `/opt/homeserver`, owned by your user. `hsctl` reads the compose files,
+the Caddy configuration and the dashboard's assets from that checkout. The installer starts
+nothing and writes no configuration. It runs once: on a machine that already has
+`/opt/homeserver` it refuses.
+
+**Step 2** prints the dashboard's address and the admin password. It:
+
+- saves `setup.conf` with detected values (LAN IP, timezone, a free dashboard port);
+- creates the dashboard's admin password in `.ui-password`, owned by you;
+- starts Caddy alone, so `https://HOST/` already answers;
+- installs and starts the `hsctl-ui` systemd service, and installs the nightly backup timer
+  (switched on once you set up backups).
+
+Run it with the system-wide binary. It refuses a binary your user could overwrite, because
+the dashboard runs that binary as root.
+
+<details>
+<summary>Installer options, and building from source</summary>
+
+<br>
+
+`VERSION`, `HOMESERVER_DIR` and `PREFIX` choose the release, the checkout path and the
+install prefix. Put them **before `sh`**; before `curl` they would only reach curl:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Rishikesh01/homeserver/main/install.sh | VERSION=v1.8.0 sh
 ```
 
-(`VERSION=… curl … | sh` would set the variable for curl, not for the script.)
-
-Already running homeserver from a source build (the `git clone` + `make -C hsctl
-install` flow)? Keep it — the installer is for fresh machines only and refuses to touch
-an existing install; building a newer hsctl stays `make -C hsctl install` from your
-checkout.
-
-Prefer to build it yourself? You'll need Go (version in [`hsctl/go.mod`](../hsctl/go.mod)):
+To build it yourself you need Go (the version in [`hsctl/go.mod`](../hsctl/go.mod)):
 
 ```bash
 git clone https://github.com/Rishikesh01/homeserver.git && cd homeserver
 make -C hsctl install
 ```
 
-`hsctl install` is the last thing you type. It:
+Already running from a source build? Keep it. The installer is for fresh machines; a newer
+hsctl is `make -C hsctl install` from your checkout.
 
-- saves `setup.conf` with autodetected values (LAN IP, timezone, a free dashboard port),
-- creates the dashboard admin password (`.ui-password`, owned by you even though the
-  command runs under sudo — so you can read it later without root),
-- starts **Caddy** on its own, so `https://HOST/` already answers,
-- installs and starts the `hsctl-ui` systemd service, and installs the nightly backup timer
-  (switched on once you set up backups).
+</details>
 
-Run it with the system-wide binary (`/usr/local/bin/hsctl`, which the installer and
-`make -C hsctl install` put there): it refuses a binary your user could overwrite, since the
-dashboard runs it as root.
+## Finish in the browser
 
-Then open **`https://HOST/`** from any phone or laptop on the network. Your browser warns
-about the certificate the first time (the server made its own CA) — click through once.
-Log in as `admin` with the printed password and the dashboard opens the **setup wizard**:
+Open **`https://HOST/`** from any phone or laptop on the network. The browser warns about
+the certificate this first time, because the server made its own certificate authority. Click
+through once, and sign in as `admin` with the printed password. The setup wizard opens:
 
-1. **Settings** — the LAN IP, timezone, Pi-hole DNS bind, which apps to run
-   (untick any you don't want) and whether Vaultwarden allows open signups, all pre-filled.
-   Usually just press *Continue*.
-2. **Your logins** — it writes `setup.conf` and every service's `.env` and shows the
-   generated admin logins **once**. Save them (the Vaultwarden admin token is stored
-   hashed and can't be shown again; the rest are in *Command Center → Show logins*).
-3. **Start** — one button runs `hsctl up` and streams the progress live. The first start
-   downloads the app images, so give it a few minutes.
-4. **Certificate** — download `homeserver-ca.crt` and follow the per-device guide.
+1. **Settings.** The LAN IP, timezone, Pi-hole's DNS address, which apps to run, and whether
+   Vaultwarden allows open signups, all pre-filled. Usually you just press *Continue*.
 
-The wizard only appears while the apps are unconfigured; afterwards `https://HOST/` is the
-normal dashboard. (If you'd rather not use a browser, the equivalent is `hsctl setup` then
-`hsctl up` — see below.)
+   ![The wizard's settings step](screenshots/setup-settings.png)
 
-### The terminal route
+2. **Your logins.** The wizard writes `setup.conf` and every app's `.env`, and shows the
+   generated admin logins **once**. Save them. The Vaultwarden admin token is stored hashed
+   and can't be shown again; the rest are in *Command Center → Show logins*.
+
+   ![The generated logins](screenshots/setup-logins.png)
+
+3. **Start.** One button starts everything and shows the progress. The first start downloads
+   the app images, so give it a few minutes. Progress stays available if the browser
+   reconnects.
+4. **Certificate.** Download `homeserver-ca.crt` and install it on this device (next
+   section).
+
+   ![Setup complete, and the certificate step](screenshots/setup-complete.png)
+
+The wizard only appears while the apps are unconfigured. Afterwards `https://HOST/` is the
+dashboard.
+
+> [!WARNING]
+> The generated secrets are plain text on disk, in each app's `.env`. The stack needs them
+> there. Full-disk encryption is what protects them if the machine is stolen: see
+> [Security](security.md#hardening-checklist).
+
+## Trust the certificate on each device
+
+Each phone and laptop must trust the server's certificate authority once. Without it,
+browsers warn and the Bitwarden and Nextcloud apps refuse to connect.
+
+1. On the device, open **`http://HOST/`** (plain `http`) and download `homeserver-ca.crt`.
+2. Install it as a trusted certificate authority. The steps for Android, iPhone, Windows,
+   macOS and Linux are in **[ONBOARDING.md](../ONBOARDING.md)**, which the dashboard also
+   serves at **`https://HOST/help`**, so you can send someone that link.
+
+On the server itself, `hsctl get-ca` writes the same certificate to `caddy-root-ca.crt`.
+
+## Setting up from a terminal instead
+
+The wizard and these commands do the same thing.
 
 ```bash
-sudo usermod -aG docker $USER   # run Docker without sudo (log out + back in afterwards)
-hsctl setup                     # configure (press Enter to accept each suggested default)
+sudo usermod -aG docker $USER   # use Docker without sudo (log out and back in afterwards)
+hsctl setup                     # press Enter to accept each suggested value
 hsctl up                        # start everything
+hsctl status                    # check it is all running
 ```
 
-**What `hsctl setup` asks:** your server's LAN IP, timezone, the dashboard
-port, the Pi-hole DNS bind address, whether Vaultwarden allows open signups, and which apps
-to switch off (none by default) — all
-pre-filled with sensible autodetected values, so you can usually just press Enter through it.
-(The apps themselves aren't published on the LAN — Caddy reaches them over an internal
-network — so there are no per-app ports to set.) It writes the configuration to `setup.conf`
-and generates each service's secrets. Run it non-interactively with `--yes` plus flags like
-`--server-ip` / `--tz` (`--vw-signups=false` — true/false flags take their value after `=`).
-Run it again any time to change a setting: it applies the change to the existing `.env` files
-and lists what it changed (secrets are never touched) — then `hsctl up`.
+`hsctl setup` asks for the server's LAN IP, the timezone, the dashboard's port, Pi-hole's DNS
+address, whether Vaultwarden allows open signups, and which apps to switch off. It writes
+`setup.conf`, generates each app's secrets, and prints the logins once at the end.
+`hsctl secrets show` prints them again, except the Vaultwarden admin token.
 
-**Your generated logins** are printed once at the end of `setup` — save them then.
-(`WELCOME.txt` is a handout of the addresses only, no passwords.) You can see them again
-anytime — `hsctl secrets show` reads them straight from the `.env` files:
+For an unattended run: `hsctl setup --yes`, with `--server-ip`, `--tz`,
+`--pihole-dns-bind`, `--vw-signups=false` or `--disable-apps stirling,it-tools` as needed.
+Every setting is described in [Configuration](configuration.md#main-settings-setupconf).
 
-```bash
-hsctl secrets show     # Nextcloud / Pi-hole / dashboard passwords
-# ... save those into Vaultwarden ...
-# (The Vaultwarden /admin token is stored Argon2-hashed, so it can't be shown here —
-#  rotate it with `hsctl secrets rotate-vw-admin` if you forget it.)
-```
+## What next
 
-> **These secrets are plaintext on disk** (in each service's `.env` — the stack needs them
-> there). **Full-disk encryption is what protects them at rest** — see
-> [Security](security.md).
-
-After `hsctl up`, check everything is running with `hsctl status`.
-
-Every value written by setup is documented in the
-[configuration reference](configuration.md).
+| To | Read |
+|---|---|
+| Add a family member or another device | [ONBOARDING.md](../ONBOARDING.md) |
+| Set up backups (do this before you store anything that matters) | [Backups](backups.md) |
+| Harden the server | [Security](security.md) |
+| Use the apps away from home | [Remote access](remote-access.md) |
+| Start, stop, update | [Everyday use](everyday-use.md) |
 
 ---
 
-## Install the certificate (once per device)
-
-The server makes its own HTTPS certificate (there's no public domain). Each phone/laptop
-must **trust that certificate once**, or browsers show a warning and the Bitwarden/Nextcloud
-apps refuse to connect.
-
-1. On the device, open **http://HOST/** in a browser and download **`homeserver-ca.crt`**.
-2. Install it as a *trusted certificate authority*. Step-by-step per OS (Android, iPhone,
-   Windows, macOS, Linux), plus the whole "add a family member" flow, is in
-   **[ONBOARDING.md](../ONBOARDING.md)** — which the dashboard also serves as a rendered page
-   at **https://HOST/help**, so you can just send someone that link.
-
-Then open **https://HOST** — that's your dashboard, linking to every app.
-
-On the server itself, `hsctl get-ca` writes `caddy-root-ca.crt` for you to copy around.
-
----
-
-## Switching apps on and off
-
-Don't need the PDF tools, or want to pause Nextcloud? **Admin → Apps** has a switch per app;
-the same from a shell is `hsctl apps disable stirling` / `hsctl apps enable stirling`. Off
-means the app's containers are stopped, `hsctl up` skips it and its tile leaves the home page
-— its data volumes and `.env` are kept, so switching it back on is lossless. Anyone opening
-the app's address meanwhile gets a "this app isn't running" page linking back to the
-dashboard (served by Caddy, which — like the dashboard — can't be switched off). The choice
-is saved as
-`DISABLED_APPS` in `setup.conf`, and you can make it at first setup too (wizard checkboxes,
-or `hsctl setup --disable-apps stirling,it-tools`).
-
-## Day-to-day
-
-```bash
-hsctl up | down | status        # start / stop / show the stack (status includes stopped containers)
-hsctl restart                   # stop the apps and start everything again (Caddy keeps running)
-hsctl down --keep-proxy         # stop the apps but keep Caddy (and so the dashboard) up
-hsctl updates                   # check whether newer app images are available (read-only)
-hsctl updates --apply all       # apply the routine (non-major) updates; see "Keeping it updated"
-hsctl ui                        # run the dashboard in the foreground (hsctl install runs it as a service)
-hsctl get-ca                    # save caddy-root-ca.crt to hand to a new device
-hsctl secrets show              # print the generated logins
-hsctl apps                      # list apps; hsctl apps disable stirling switches one off (data kept)
-hsctl backup run | list         # see docs/backup-restore.md
-```
-
-Almost all of this is also available without a terminal, from the dashboard's admin area
-(sign in at `https://HOST/admin`): the **Overview** page has *Start all*, *Restart apps* and
-*Stop apps*, and the **Command Center** at `/admin/commands` has a card per command. The
-buttons run each command as a background job on
-the server: the output appears in a panel at the bottom of the page, and the command runs to the
-end even if you close the page or your phone sleeps (reopen the page to see where it got to). One state-changing
-operation runs at a time — from the dashboard, a terminal or the nightly backup — and the
-others say what's running instead of colliding with it. *Stop apps* and *Restart apps* never
-stop Caddy, so the dashboard stays reachable to start them again.
-
-`up` keeps going past an app that fails to start — Pi-hole unable to get port 53, say — so
-the rest of the stack, and Caddy, still come up; it lists what didn't start at the end. Pi-hole
-is optional: nothing on your network uses it until you point a device's DNS at it, and
-`hsctl apps disable pihole` switches it off entirely.
-
-The app containers restart automatically on reboot (`restart: unless-stopped`); `hsctl
-install` does the same for the dashboard.
-
-`hsctl` uses Cobra, so tab-completion works:
-
-```bash
-source <(hsctl completion bash)        # this session (or zsh / fish)
-hsctl completion bash | sudo tee /etc/bash_completion.d/hsctl >/dev/null   # persistent
-```
-
----
-
-## Keeping it updated
-
-```bash
-hsctl updates          # read-only: compares each installed image against its registry
-```
-
-This needs `docker buildx` (`sudo apt-get install -y docker-buildx-plugin`). It downloads
-nothing and restarts nothing — it just reports which services have a newer image available.
-
-To take the updates:
-
-```bash
-hsctl updates --apply all           # every routine update (new patch or minor versions)
-hsctl updates --apply nextcloud-app # one app, by container name — also for a major upgrade
-```
-
-Both ask before they change anything (`--yes` skips the question), download the new image and
-restart that app. The new version is recorded in the app's gitignored `.env`; the tracked
-`docker-compose.yml` files are never edited. `--apply all` skips major upgrades (a new
-Nextcloud or Postgres generation) and lists them, so those are applied one at a time.
-
-The dashboard's **Updates** page does the same: *Check for updates*, then *Update* next to an
-app, or *Apply all routine updates*.
-
-Try a major version in the [sandbox](../sandbox/README.md) first — `make sandbox`
-runs a complete copy of the stack inside its own nested Docker daemon, so nothing it does can
-reach your live containers or volumes.
-
-Keep the OS patched too (`sudo apt update && sudo apt upgrade`). Note that `restic` is
-deliberately pinned — see [Backup & restore](backup-restore.md#pin-restic).
-
----
-
-## Pi-hole / network-wide ad-blocking
-
-Pi-hole is a network-wide ad-blocker. To ad-block **every** device automatically, point your
-router's DHCP **Primary DNS** at the server's IP (leave Secondary blank) and keep the server's
-DHCP reservation.
-
-> **Tradeoff:** Pi-hole then becomes the only DNS on the LAN — if the server is down, the LAN
-> loses DNS until you clear that field (~30-second revert). Don't add a public "secondary"
-> (devices query both at random, so blocking leaks). Or set it per device, or skip it.
-
-**Port 53:** if another resolver already holds it (`systemd-resolved`'s loopback stub, or
-libvirt/LXC dnsmasq), `hsctl setup` binds Pi-hole to the LAN IP so they don't clash. Check
-with `sudo ss -tulpn | grep ':53 '`. If the server is on **WiFi**, disable "client/AP
-isolation" on the router or other devices can't reach it.
-
----
-
-## Reaching the apps away from home
-
-Everything above works on the home network only, and nothing is opened to the internet. To use
-the apps from anywhere, set up **remote access**: a VPN (NetBird) that gives every app its own
-name with a publicly trusted certificate, while the home network keeps working as it is. It is
-opt-in and needs a domain whose DNS is at Cloudflare. Start on the dashboard's **Remote access**
-page, or read [Remote access](remote-access.md).
+Next: [Everyday use](everyday-use.md) · [Docs index](README.md)

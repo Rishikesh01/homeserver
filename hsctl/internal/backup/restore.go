@@ -188,8 +188,8 @@ func PlanRestore(target string) (Plan, error) {
 		// longer runs, in a format Postgres 18 can't open. Putting it back would report success
 		// and leave Nextcloud on an empty database.
 		return p, fmt.Errorf("the snapshot's Nextcloud database is in the old %s volume (Postgres before 18), "+
-			"which this stack no longer uses — restore it by hand: see docs/backup-restore.md "+
-			"(Manual restore); nothing was changed", p.NCVolume)
+			"which this stack no longer uses — restore it by hand: see docs/restore.md "+
+			"(Restore by hand); nothing was changed", p.NCVolume)
 	}
 	if len(p.Volumes) == 0 && p.VWStaging == "" {
 		return p, fmt.Errorf("the snapshot holds no volume data under %s — nothing was changed", p.VolsRoot)

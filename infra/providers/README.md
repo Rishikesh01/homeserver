@@ -1,16 +1,38 @@
 # VPS providers
 
-Each folder here is one provider the NetBird control plane's server can be made at. hsctl and the
-dashboard's Remote access page read whatever folders exist: nothing about any one provider is in
-hsctl's code. `aws` (Lightsail) and `digitalocean` come with the repo. Any other folder is yours
-and is ignored by git, so updating the repo never touches it.
+How to use, write and add a VPS provider: the plug-in that makes the server NetBird's
+control plane runs on. For people who want the control plane at a cloud provider hsctl
+doesn't ship, and are comfortable with Terraform. Choosing a VPS in the first place is in
+[Remote access](../../docs/remote-access.md).
 
-Add one from the dashboard (**Remote access → VPS providers → Add a provider of your own**) or with
-`hsctl infra provider add <folder>`; list them with `hsctl infra providers`.
+Each folder here is one provider. hsctl and the dashboard's Remote access page read whatever
+folders exist: nothing about any one provider is in hsctl's code. `aws` (Lightsail) and
+`digitalocean` come with the repo. Any other folder is yours and is ignored by git, so
+updating the repo never touches it.
 
-A provider's Terraform runs on the homeserver, as the repo's owner, with the keys you give it and
-nothing else: it doesn't see the Cloudflare token, the NetBird token or another provider's keys.
-It is still code you run with your cloud account. Add only code you wrote or have read.
+> [!WARNING]
+> A provider's Terraform runs on the homeserver, as the repo's owner, with the keys you give
+> it and nothing else: it doesn't see the Cloudflare token, the NetBird token or another
+> provider's keys. It is still code you run with your cloud account. Add only code you wrote
+> or have read.
+
+## Using providers
+
+| To | Dashboard (**Remote access → VPS providers**) | Terminal |
+|---|---|---|
+| List them, with their keys, regions and plans | The panel itself | `hsctl infra providers` |
+| Add one of your own | **Add a provider of your own** | `hsctl infra provider add <folder>` |
+| Store a provider's keys | The provider's key fields | `hsctl infra token <provider> --file <file>` |
+| Change provider while a server exists | **Move to this provider** | `hsctl controlplane move --to vps --provider <name>` |
+
+**Regions and plans are the provider's own.** hsctl asks the provider's API what it offers,
+with the keys you stored: when they are saved, whenever the last answer is more than twelve
+hours old and the Remote access page or `hsctl infra providers` is opened, and before a
+setup or move that names a region the last answer doesn't have. So a region a provider
+opens tomorrow can be chosen tomorrow, with no update to hsctl. Until the keys are stored,
+and whenever the provider can't be reached, the list written in its `provider.json` is shown
+instead. The **VPS providers** panel says which of the two you are looking at, and when it
+was asked. `hsctl infra providers --refresh` asks again now.
 
 ## What a folder holds
 
@@ -169,3 +191,10 @@ hsctl infra provider remove hetzner            # delete it, and its stored keys
 The providers that come with the repo can't be replaced or removed. Yours can't be either while a
 server it made is still standing: move the control plane off it and delete that server first
 (`hsctl controlplane remove-old`, or `hsctl infra destroy <name>`).
+
+---
+
+See also: [Remote access](../../docs/remote-access.md) ·
+[Set up remote access](../../docs/remote-access-setup.md) ·
+[Moving the control plane](../../docs/remote-access-move.md) ·
+[Docs index](../../docs/README.md)
