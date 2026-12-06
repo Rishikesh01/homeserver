@@ -1,31 +1,32 @@
 # Getting set up on the home server
 
-A short guide for adding a person (and each of their devices) to the home server. Do the
-**certificate step** once on every device, then set up the apps you want.
+A short guide for adding a person, and each of their devices, to the home server. Do
+**step 1 once on every device**, then set up the apps you want.
 
-The server's address is **SERVER_IP**. Everything is reached at that address plus a port, over
-HTTPS — and only on the home network (for away from home, see step 5).
+The server's address is **SERVER_IP**. Every app is at that address plus a port, over HTTPS,
+and only on the home network. For away from home, see step 5.
 
 | | Open | What it's for |
 |--|--|--|
-| 🏠 Home page | [https://SERVER_IP](https://SERVER_IP) | links to everything below — start here |
-| 🔑 Passwords | [https://SERVER_IP:8443](https://SERVER_IP:8443) | Vaultwarden — works with the Bitwarden apps |
-| ☁️ Files | [https://SERVER_IP:8444](https://SERVER_IP:8444) | Nextcloud — files, photos, calendar |
+| 🏠 Home page | [https://SERVER_IP](https://SERVER_IP) | links to everything below; start here |
+| 🔑 Passwords | [https://SERVER_IP:8443](https://SERVER_IP:8443) | Vaultwarden; works with the Bitwarden apps |
+| ☁️ Files | [https://SERVER_IP:8444](https://SERVER_IP:8444) | Nextcloud: files, photos, calendar |
 | 📄 PDF tools | [https://SERVER_IP:8446](https://SERVER_IP:8446) | compress, merge, split, convert PDFs |
 | 🧰 Utilities | [https://SERVER_IP:8447](https://SERVER_IP:8447) | converters, QR codes, hashes |
-| 🖼️ Image tool | [https://SERVER_IP:8448](https://SERVER_IP:8448) | resize / compress / convert images, in your browser |
+| 🖼️ Image tool | [https://SERVER_IP:8448](https://SERVER_IP:8448) | resize, compress and convert images, in your browser |
 | 🛡️ Ad blocker | [https://SERVER_IP:8445/admin](https://SERVER_IP:8445/admin) | Pi-hole's admin page, if your server runs it |
 
 ---
 
-## 1. Install the certificate (once per device) — do this first
+## 1. Install the certificate (once per device): do this first
 
-The server runs its own certificate authority (there's no public domain). Each device must
-trust it once, or browsers show warnings and the **Bitwarden and Nextcloud apps refuse to
-connect**.
+The server issues its own HTTPS certificates. Each device must trust the server once, or
+browsers show warnings and the **Bitwarden and Nextcloud apps refuse to connect**.
 
 **Get it:** on the home Wi-Fi, open [http://SERVER_IP/](http://SERVER_IP/) (plain `http`) and tap
-**Download the certificate** — the file is `homeserver-ca.crt`. Then install it:
+**Download the certificate**. The file is `homeserver-ca.crt`.
+
+**Install it**, following the line for your device:
 
 - **Android:** Settings → Security → *Encryption & credentials* → *Install a certificate* →
   **CA certificate** → pick `homeserver-ca.crt` → accept the warning.
@@ -52,19 +53,19 @@ Done? [https://SERVER_IP](https://SERVER_IP) should open without a warning.
 
 ---
 
-## 2. Passwords — Vaultwarden (Bitwarden app)
+## 2. Passwords: Vaultwarden (Bitwarden app)
 
 1. Open [https://SERVER_IP:8443](https://SERVER_IP:8443).
-2. **Create account** → email + a strong master password. **The master password is the one thing
-   nobody can reset for you — write it down somewhere safe.** (If signing up is turned off, ask
-   whoever runs the server for an invitation.)
+2. **Create account** → email and a strong master password. **Nobody can reset the master
+   password for you. Write it down somewhere safe.** If signing up is turned off, ask whoever
+   runs the server for an invitation.
 3. Phone: install **Bitwarden** (App Store / Play Store). On the login screen tap the region /
-   gear → **Self-hosted** → Server URL `https://SERVER_IP:8443` → log in. (The certificate from
-   step 1 must be installed for the app to connect.)
+   gear → **Self-hosted** → Server URL `https://SERVER_IP:8443` → log in. The app only connects
+   once the certificate from step 1 is installed.
 
 ---
 
-## 3. Files — Nextcloud
+## 3. Files: Nextcloud
 
 1. Open [https://SERVER_IP:8444](https://SERVER_IP:8444) and log in with the account whoever runs
    the server made for you.
@@ -96,6 +97,5 @@ These names need no certificate, and they work at home too, as long as NetBird i
 
 ---
 
-*Steps 1 to 4 work on the home network only. For whoever runs the server: setup, backups, restore
-and remote access are in `docs/` in the homeserver repo (`docs/setup.md`,
-`docs/backup-restore.md`, `docs/remote-access.md`).*
+*Steps 1 to 4 work on the home network only. For whoever runs the server: setup, backups,
+restore and remote access are in `docs/` in the homeserver repo (start at `docs/README.md`).*

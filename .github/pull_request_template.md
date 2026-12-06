@@ -20,6 +20,6 @@
 ## Checklist
 
 - [ ] Docs updated if a flag, config key, or command changed
-      (`docs/configuration.md`)
+      (`docs/configuration.md`, `docs/commands.md`)
 - [ ] No secrets, `.env` contents, or real credentials in the diff
 - [ ] Image versions are pinned (no `:latest`)

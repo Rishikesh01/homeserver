@@ -1,16 +1,17 @@
 # Test sandbox
 
-A throwaway, fully isolated copy of the homeserver you spin up to **try things before
-they touch your live system** — a new service image, an `hsctl` change, a newer restic,
-or a real restore (to actually *see* your data come back).
+A throwaway, isolated copy of the whole stack, for trying things before they touch your
+live server: a new app version, an `hsctl` change, a newer restic, or a real restore. For
+whoever runs the server, and for contributors.
 
-It runs its **own nested Docker daemon** (docker-in-docker) inside one `--rm` container.
-Nothing it does — pulling images, starting containers, mounting disks, restoring volumes —
-can reach the host's Docker, your live containers, or your live volumes. When you stop it,
-it's gone.
+It runs its **own nested Docker daemon** (Docker-in-Docker) inside one `--rm` container.
+Nothing it does (pulling images, starting containers, mounting disks, restoring volumes) can
+reach the host's Docker, your live containers or your live volumes. When you stop it, it is
+gone.
 
-> This is an **operator tool, driven by `make`** — it is deliberately *not* part of the
-> `hsctl` binary the household uses.
+> [!NOTE]
+> The sandbox is driven by `make` from a checkout of this repo. It is deliberately not part
+> of the `hsctl` binary the household uses.
 
 ## Use it
 
@@ -103,17 +104,20 @@ here: Vaultwarden refuses to unlock a vault outside a secure context, so the san
 `VW_DOMAIN` at the forwarded HTTPS URL, and sets the stack up for `ACCESS_HOST` so Nextcloud
 trusts the address you browse it at.
 
-**Safety:** restic writes a lock into the repository even to restore, so the repo is mounted
-**read-write**. Point the sandbox at a **copy** of your repository (like `restic_v2` above),
-never the one your live server backs up to — and don't press "Back up now" in the sandbox unless
-you want its snapshots in that copy. The Makefile refuses to start while the disk is mounted on
+> [!WARNING]
+> restic writes a lock into the repository even to restore, so the repo is mounted
+> **read-write**. Point the sandbox at a **copy** of your repository (like `restic_v2` above),
+> never the one your live server backs up to. Don't press "Back up now" in the sandbox unless
+> you want its snapshots in that copy.
+
+The Makefile refuses to start while the disk is mounted on
 the host (two read-write mounts of one filesystem would corrupt it); the sandbox's mount goes
 away when the sandbox stops. The restored data lands only in the sandbox's nested volumes —
 and the extraction needs room: about the snapshot's size, twice over, on the host's Docker disk.
 
-> This is the *human* counterpart to `hsctl backup verify`: `verify` is the automated,
-> synthetic-data, pass/fail self-test; the sandbox restore lets you **see your real data**
-> in the actual apps.
+`hsctl backup verify` is the automated pass/fail test on synthetic data; the sandbox restore
+lets you **see your real data** in the actual apps. Both are described in
+[Backups](../docs/backups.md#prove-it-works).
 
 ## Files
 
@@ -130,3 +134,9 @@ and the extraction needs room: about the snapshot's size, twice over, on the hos
 The fake disk on the Drives page is a loopback device, which is a host-global resource.
 A graceful `make sandbox-down` (or `docker stop`) detaches it; a hard `docker kill`/`rm -f`
 can leave it behind — `make sandbox-down` sweeps any stragglers.
+
+---
+
+See also: [Everyday use: update the apps](../docs/everyday-use.md#update-the-apps) ·
+[Restore](../docs/restore.md) · [CONTRIBUTING.md](../CONTRIBUTING.md) ·
+[Docs index](../docs/README.md)
