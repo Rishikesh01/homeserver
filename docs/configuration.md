@@ -15,6 +15,12 @@ root unless noted; everything with secrets is `chmod 600` and git-ignored (only 
 | `.backup-env` | Cloud credentials for the off-site replica | edit by hand |
 | `.ui-password` | Dashboard admin password | auto / `hsctl secrets set-ui-password` |
 | `WELCOME.txt` | Printed handout of the addresses (no secrets, `0644`) | `hsctl setup` (generated) |
+| `infra/.env` | Remote access: the Cloudflare and NetBird tokens | `hsctl infra token`, or the Remote access page |
+| `infra/state/` | Remote access: Terraform's state, each VPS provider's keys (`<provider>/keys.env`), hsctl's SSH key for the VPS | `hsctl controlplane setup` (generated) |
+| `netbird-client/.env`, `controlplane/.env`, `controlplane/config.yaml` | Remote access: this server's VPN client, and a control plane that runs here | `hsctl controlplane setup` (generated) |
+
+The remote access files only exist once [remote access](remote-access.md) is set up; what each
+holds and which are in backups is in [What is kept where](remote-access.md#what-is-kept-where).
 
 Files hsctl writes stay **owned by the repo's owner** (you), even when root writes them — `sudo
 hsctl …`, the dashboard (a root service) or the nightly backup timer. So you can always read and
@@ -37,8 +43,8 @@ comments on their own lines (an inline `# …` after a value is ignored, as in a
 |-----|---------|------|
 | `SERVER_IP` | Server LAN IP (cert SAN, DNS, upstreams) | `--server-ip` |
 | `TZ_VAL` | Timezone (e.g. `Asia/Kolkata`) | `--tz` |
-| `ACME_EMAIL` | Certificate contact email: Let's Encrypt's expiry notices for VPN mode's public certificates (unused in LAN mode; edit `setup.conf` manually) | — |
-| `UI_PORT` | Dashboard (hsctl ui) port — the one app still on a host port, since it runs on the host | — |
+| `ACME_EMAIL` | Certificate contact email: Let's Encrypt's expiry notices for VPN mode's public certificates, and the owner login of a NetBird control plane of your own. Unused in LAN mode. Set with `hsctl controlplane setup --email`, or edit `setup.conf` | — |
+| `UI_PORT` | Dashboard (hsctl ui) port — the one app still on a host port, since it runs on the host. Default: the first free port from `8088`. Asked by interactive `hsctl setup` | — |
 | `PIHOLE_DNS_BIND` | Pi-hole `:53` bind IP (`0.0.0.0` or the LAN IP) | `--pihole-dns-bind` |
 | `VW_SIGNUPS_ALLOWED` | Open Vaultwarden signups (`true`/`false`) | `--vw-signups` |
 | `DISABLED_APPS` | Comma-separated apps switched off (compose dir names, e.g. `stirling,it-tools`). `hsctl up` skips them, their tiles are hidden; data volumes are kept. Toggle from Admin → Apps or `hsctl apps enable|disable` | `--disable-apps` |
@@ -46,11 +52,30 @@ comments on their own lines (an inline `# …` after a value is ignored, as in a
 | `APP_DOMAIN` | The base the VPN names live under, e.g. `home.example.com` → `vault.home.example.com`. A name used for nothing else; it never goes into public DNS | — |
 | `DNS_PROVIDER` | Where `APP_DOMAIN`'s zone is hosted, for the certificate's DNS-01 challenge. `cloudflare` (the only one so far) | — |
 | `VPN_RANGE` | Where NetBird gives peers their addresses (default `100.64.0.0/10`); the VPN names drop anything else | — |
+| `CONTROL_PLANE` | Where NetBird's control plane runs: `homeserver`, `vps` or `cloud`; empty while remote access isn't set up. See [Remote access](remote-access.md) | — |
+| `NETBIRD_DOMAIN`, `DNS_ZONE` | A control plane of your own: its public name (the one name in public DNS; it must be outside `APP_DOMAIN`) and the zone that holds it (default: the name without its first part) | — |
+| `VPS_PROVIDER`, `VPS_REGION`, `VPS_PLAN` | The VPS the control plane runs on: the provider (a folder under `infra/providers/`: `aws`, `digitalocean`, or one you added; default `aws`), one of its regions near home, and the plan (empty: the provider's default) | — |
+| `NETBIRD_URL` | The management address of a control plane you don't run (default NetBird Cloud's `https://api.netbird.io`) | — |
+
+The keys from `VPN` down belong to remote access and have no `hsctl setup` flag. They are written by
+the dashboard's Remote access page and by these commands, which is the way to change them:
+
+| Keys | Written by |
+|------|------------|
+| `VPN`, `APP_DOMAIN`, `VPN_RANGE` | `hsctl vpn enable` (`--app-domain`, `--vpn-range`) and `hsctl vpn disable`; `hsctl controlplane setup --app-domain` |
+| `CONTROL_PLANE` | `hsctl controlplane setup --on …` and `hsctl controlplane move --to …` |
+| `NETBIRD_DOMAIN`, `DNS_ZONE` | `hsctl controlplane setup --domain … --zone …` |
+| `VPS_PROVIDER`, `VPS_REGION`, `VPS_PLAN` | `--provider`, `--region`, `--plan` on `hsctl controlplane setup` and `move` |
+| `NETBIRD_URL` | `hsctl controlplane setup --url …` |
+
+They are only checked once they are in use: the VPN keys while `VPN=true`, the others once
+`CONTROL_PLANE` is set.
 
 **Changing a value:** re-run `hsctl setup` (or edit `setup.conf` and run `hsctl setup --yes`),
 then `hsctl up`. Setup writes the changed settings into the existing `.env` files and lists each
 change — secrets are never touched — so the stack picks them up on the next `hsctl up`. On the
-dashboard: edit `setup.conf`, then Command Center → *Apply settings*, then *Start all services*.
+dashboard: edit `setup.conf`, then Command Center → *Apply settings / generate missing configs*,
+then *Start all services*.
 
 **Moving to a new IP** (a new box, a new router): `hsctl setup --server-ip <new IP>` updates
 Caddy's certificate address, Vaultwarden's `VW_DOMAIN` and Nextcloud's trusted domains (in its
@@ -80,9 +105,11 @@ only. Pi-hole's DNS (`:53`) is still published — that's the point of Pi-hole.
   `VAULT_HTTPS=8443`, `CLOUD_HTTPS=8444`, `PIHOLE_HTTPS=8445`, `HOME_HTTPS=443` (the
   dashboard), and the tools `8446/8447/8448`.
 
-To change a service's HTTPS port you edit it in **three** places so they agree: `caddy/.env`,
-the matching block in `caddy/Caddyfile`, and its tile in `services.json`. Then
-`cd caddy && docker compose up -d --force-recreate`.
+To change a service's HTTPS port you edit it in **two** places so they agree: `caddy/.env`
+and its tile in `services.json` (the Caddyfile and Caddy's compose file read the port from
+`caddy/.env`). Then `cd caddy && docker compose up -d --force-recreate`; after changing
+Vaultwarden's port, also run `hsctl setup --yes` and `hsctl up` so its `VW_DOMAIN` follows. Ports
+`8449` and `8450` are taken by NetBird's control plane when it runs on this server.
 
 The **dashboard's own port** is different: it's a setting (`UI_PORT`). Change it with
 `hsctl setup` (it follows into `caddy/.env`'s `HOME_UPSTREAM`), then restart both:
@@ -94,7 +121,9 @@ nothing.
 
 VPN mode keeps every LAN site and adds one name per app under `APP_DOMAIN`, served by the same
 Caddy on port 443: `dash.` (the dashboard), `vault.`, `cloud.`, `pihole.`, `pdf.`, `tools.` and
-`image.` (see `caddy/vpn.caddy`). Those names never go into public DNS — NetBird serves them to its
+`image.`, plus `netbird-admin.` (NetBird's admin dashboard) when you run the control plane
+yourself (see `caddy/vpn.caddy`). VPN mode is one part of [remote access](remote-access.md), which
+also sets up NetBird itself; `hsctl controlplane setup` switches it on for you. Those names never go into public DNS — NetBird serves them to its
 peers — and Caddy drops any request to them that doesn't come from a NetBird address
 (`VPN_RANGE`).
 
@@ -111,6 +140,7 @@ What switches it on is one line in `caddy/.env`, which compose reads for every r
 | `APP_DOMAIN`, `VPN_RANGE` | Copied from `setup.conf` |
 | `CF_API_TOKEN` | A Cloudflare API token with **Zone → Zone → Read** and **Zone → DNS → Edit** on `APP_DOMAIN`'s zone. Caddy reads the zone to find its ID, then writes only the temporary `_acme-challenge` TXT record. A secret (`0600`) |
 | `CADDY_DNS_IMAGE` | Only after `hsctl updates --apply caddy`: the newer pin of the VPN image |
+| `NETBIRD_ADMIN_UPSTREAM` | Only with a control plane of your own: where its admin listener answers, for `netbird-admin.APP_DOMAIN` — `host.docker.internal:8450` on this server, or the VPS's VPN address and port `8450`. Written by `hsctl controlplane setup` and `move` |
 
 Switching VPN mode off drops `COMPOSE_FILE` and moves Vaultwarden's `VW_DOMAIN` back to its LAN
 address; the domain, range and token stay, so switching it on again needs nothing re-entered.
@@ -120,10 +150,11 @@ bound to — and Nextcloud also trusts `cloud.APP_DOMAIN`.
 ## Dashboard tiles — `services.json`
 
 A JSON array; each entry is a tile the dashboard renders, so adding/removing one updates the
-home page. Fields: `key`, `name`, `icon`, `desc`, `https_port`, optional `path`. Example:
+home page. Fields: `key`, `name`, `icon`, `desc`, `https_port`, `dir` (the app's folder: the
+tile is hidden while that app is switched off), optional `path`. Example:
 
 ```json
-{ "key": "vault", "name": "Passwords", "icon": "🔑", "desc": "Vaultwarden", "https_port": 8443 }
+{ "key": "vault", "name": "Passwords", "icon": "🔑", "desc": "Vaultwarden", "https_port": 8443, "dir": "vaultwarden" }
 ```
 
 ## Per-service `.env`

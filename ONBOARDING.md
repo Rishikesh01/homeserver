@@ -4,7 +4,7 @@ A short guide for adding a person (and each of their devices) to the home server
 **certificate step** once on every device, then set up the apps you want.
 
 The server's address is **SERVER_IP**. Everything is reached at that address plus a port, over
-HTTPS — and only on the home network.
+HTTPS — and only on the home network (for away from home, see step 5).
 
 | | Open | What it's for |
 |--|--|--|
@@ -81,5 +81,21 @@ server is ever off, set DNS back to automatic.
 
 ---
 
-*Everything here works on the home network only. For whoever runs the server: setup, backups and
-restore are in `docs/` in the homeserver repo (`docs/setup.md`, `docs/backup-restore.md`).*
+## 5. Away from home (optional)
+
+The addresses above only work on the home network. If whoever runs the server has set up remote
+access, you can also reach the apps from anywhere:
+
+1. Install the **NetBird** app on the device.
+2. Set its server to the address they give you (skip this if they use NetBird Cloud), and sign in
+   with the account they made for you.
+3. Open the apps at the names they give you, such as `https://vault.home.example.com`. In the
+   Bitwarden and Nextcloud apps, use those names as the server address instead of the ones above.
+
+These names need no certificate, and they work at home too, as long as NetBird is switched on.
+
+---
+
+*Steps 1 to 4 work on the home network only. For whoever runs the server: setup, backups, restore
+and remote access are in `docs/` in the homeserver repo (`docs/setup.md`,
+`docs/backup-restore.md`, `docs/remote-access.md`).*

@@ -25,6 +25,9 @@ var stackFiles = []string{
 	"pihole/docker-compose.yml", "pihole/.env.example", "pihole/custom.list.example",
 	"stirling/docker-compose.yml", "it-tools/docker-compose.yml",
 	"imagetools/docker-compose.yml", "imagetools/html/index.html",
+	// The VPS providers the repo comes with: the Remote access page lists what's there.
+	"infra/providers/aws/provider.json", "infra/providers/aws/main.tf", "infra/providers/aws/launch.sh", "infra/providers/aws/.terraform.lock.hcl",
+	"infra/providers/digitalocean/provider.json", "infra/providers/digitalocean/main.tf", "infra/providers/digitalocean/launch.sh", "infra/providers/digitalocean/.terraform.lock.hcl",
 }
 
 // Checkout copies the real stack — its compose files, Caddyfile, examples, services.json — into a

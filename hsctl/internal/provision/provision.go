@@ -308,8 +308,9 @@ func swapField(list, old, new string) string {
 	return strings.Join(f, " ")
 }
 
-// CaddyEnv is the content of caddy/.env for c. It holds no secrets — just the server IP (cert
-// SAN), the ACME contact and where the host-side dashboard listens.
+// CaddyEnv is the content of caddy/.env for c. It holds the server IP (cert SAN), the ACME
+// contact and where the host-side dashboard listens — and no secret, until VPN mode adds the DNS
+// provider's token to the file (vpn.Enable), which Caddy needs for the app names' certificates.
 func CaddyEnv(c config.Settings) string {
 	return fmt.Sprintf(
 		"SERVER_IP=%s\nACME_EMAIL=%s\n"+

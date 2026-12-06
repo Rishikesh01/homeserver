@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 	_ "time/tzdata" // validate timezone names even on a box without system zoneinfo
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/layout"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/provider"
 )
 
 // ValidIPv4 checks s is a dotted IPv4 address (the certificates and binds are IPv4-only).
@@ -116,10 +118,64 @@ func Validate(c Settings) error {
 		}
 		add(ValidCIDR(c.VPNRange))
 	}
+	errs = append(errs, controlPlaneErrors(c)...)
 	if len(errs) > 0 {
 		return fmt.Errorf("invalid settings, nothing was written:\n  %s", strings.Join(errs, "\n  "))
 	}
 	return nil
+}
+
+// controlPlaneErrors checks the control plane's settings, once one is chosen.
+func controlPlaneErrors(c Settings) []string {
+	var errs []string
+	switch c.ControlPlane {
+	case "":
+		return nil
+	case OnCloud:
+		if u, err := url.Parse(c.NetBirdURL); err != nil || u.Scheme != "https" || u.Host == "" {
+			errs = append(errs, fmt.Sprintf("NETBIRD_URL %q isn't an https:// address (NetBird Cloud is %s)", c.NetBirdURL, NetBirdCloudURL))
+		}
+		return errs
+	case OnHomeserver, OnVPS:
+	default:
+		return []string{fmt.Sprintf("unknown CONTROL_PLANE %q — one of: %s", c.ControlPlane, strings.Join(ControlPlanes, ", "))}
+	}
+	if err := ValidDomain(c.NetBirdDomain); err != nil {
+		errs = append(errs, "the control plane's public name: "+err.Error())
+	} else {
+		// NetBird serves the app domain to VPN devices itself: a control plane named inside it would
+		// vanish for them, and every device would lose its connection.
+		if c.AppDomain != "" && (c.NetBirdDomain == c.AppDomain || strings.HasSuffix(c.NetBirdDomain, "."+c.AppDomain)) {
+			errs = append(errs, fmt.Sprintf("the control plane's public name %s must be outside the app domain %s "+
+				"(e.g. netbird.%s)", c.NetBirdDomain, c.AppDomain, parentDomain(c.AppDomain)))
+		}
+		if c.DNSZone != "" && c.NetBirdDomain != c.DNSZone && !strings.HasSuffix(c.NetBirdDomain, "."+c.DNSZone) {
+			errs = append(errs, fmt.Sprintf("the control plane's public name %s isn't in the DNS zone %s", c.NetBirdDomain, c.DNSZone))
+		}
+	}
+	if c.DNSZone == "" || ValidDomain(c.DNSZone) != nil {
+		errs = append(errs, fmt.Sprintf("DNS_ZONE %q isn't a domain name (the zone that holds the public name, like example.com)", c.DNSZone))
+	}
+	if c.ControlPlane == OnVPS {
+		if err := provider.ValidID(c.VPSProvider); err != nil {
+			errs = append(errs, "VPS_PROVIDER: "+err.Error())
+		}
+		if !provider.OptionShape.MatchString(c.VPSRegion) {
+			errs = append(errs, fmt.Sprintf("VPS_REGION %q isn't a region — pick the provider's one nearest home (the dashboard's Remote access page lists them, as does: hsctl infra providers)", c.VPSRegion))
+		}
+		if c.VPSPlan != "" && !provider.OptionShape.MatchString(c.VPSPlan) {
+			errs = append(errs, fmt.Sprintf("VPS_PLAN %q isn't a plan (empty means the provider's default)", c.VPSPlan))
+		}
+	}
+	return errs
+}
+
+// parentDomain is domain without its first label: home.example.com -> example.com.
+func parentDomain(domain string) string {
+	if _, rest, ok := strings.Cut(domain, "."); ok {
+		return rest
+	}
+	return domain
 }
 
 // LocalIPv4 reports whether ip is assigned to one of this machine's interfaces.

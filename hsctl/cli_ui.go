@@ -32,6 +32,7 @@ func (a *app) runUI(cmd *cobra.Command, _ []string) error {
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	s := web.New(a.repo, pass, web.Deps{
+		Access:    a.access,
 		Settings:  a.store,
 		Provision: a.prov,
 		Stack:     a.stack,

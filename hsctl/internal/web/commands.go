@@ -110,6 +110,39 @@ var webCmds = []webCmd{
 		Desc: "Copy every snapshot to the off-site replica now (set it on the Backups page) — every backup also does this on its own. Incremental and encrypted with the same password; the first run creates the replica repo. Needs the primary repo reachable.",
 		Args: []string{"backup", "replicate"}, Danger: dangerNone, NeedsRoot: true, Slow: true},
 
+	// ---- Remote access (the Remote access page has the setup, the move and the tokens) ----
+	{Slug: "controlplane-status", Title: "Show remote access", Category: "Remote access",
+		Desc: "Where NetBird's control plane runs (this server, a VPS or NetBird Cloud), the address devices connect to, and this server's own place on the VPN. Read-only.",
+		Args: []string{"controlplane", "status"}, Danger: dangerNone},
+	{Slug: "vpn-status", Title: "Check the app names", Category: "Remote access",
+		Desc: "For every app's VPN name: is its certificate from a public CA and how long is it valid, and is the name kept out of public DNS as it should be. Read-only.",
+		Args: []string{"vpn", "status"}, Danger: dangerNone},
+	{Slug: "infra-plan", Title: "Preview changes outside this server", Category: "Remote access",
+		Desc: "Ask Terraform what the current settings would create, change or delete outside this server — the VPS and the public DNS record — in plain sentences. Applies nothing.",
+		Args: []string{"infra", "plan"}, Danger: dangerNone, Slow: true},
+	{Slug: "vpn-enable", Title: "Serve the app names", Category: "Remote access",
+		Desc: "Switch Caddy's VPN sites on with the saved domain and token: every app at its own name, with a public certificate, for VPN devices only. Access on the home network stays as it is.",
+		Args: []string{"vpn", "enable"}, Danger: dangerCaution},
+	{Slug: "vpn-disable", Title: "Stop serving the app names", Category: "Remote access",
+		Desc: "Switch Caddy's VPN sites off: the apps are on the home network only again. The domain, token and the NetBird setup are kept, so switching back on needs nothing re-entered.",
+		Args: []string{"vpn", "disable"}, Danger: dangerCaution,
+		Confirm: "Stop serving the app names? Devices away from home lose access until you switch it back on. The home network is unaffected."},
+	{Slug: "vpn-join", Title: "Rejoin this server to the VPN", Category: "Remote access",
+		Desc: "Give this server a fresh place on the VPN — a new key, a new identity — and point the app names at the address it gets. For when its client lost its identity or was removed in NetBird's dashboard.",
+		Args: []string{"vpn", "join"}, Danger: dangerCaution,
+		Confirm: "Rejoin this server to the VPN? The apps are unreachable from outside for a minute, and its VPN address may change."},
+	{Slug: "controlplane-up", Title: "Start the control plane", Category: "Remote access",
+		Desc: "Start NetBird's control plane where it runs (this server or the VPS). Only for a control plane of your own.",
+		Args: []string{"controlplane", "up"}, Danger: dangerNone},
+	{Slug: "controlplane-down", Title: "Stop the control plane", Category: "Remote access",
+		Desc: "Stop NetBird's control plane where it runs, keeping its data. Devices keep the connections they have, but nothing new can connect until it's started again.",
+		Args: []string{"controlplane", "down"}, Danger: dangerCaution,
+		Confirm: "Stop the control plane? Devices keep their current connections, but no device can newly connect until you start it again."},
+	{Slug: "controlplane-rollback", Title: "Undo the last move", Category: "Remote access",
+		Desc: "Take the control plane back to where it was before the last move, as it was then. Anything that changed on the VPN since — a device that joined, an edited policy — is lost.",
+		Args: []string{"controlplane", "rollback"}, Danger: dangerDestructive, Slow: true,
+		Confirm: "Undo the last move? The control plane goes back as it was then: devices that joined since have to join again."},
+
 	// ---- Secrets -------------------------------------------------------------
 	{Slug: "secrets-show", Title: "Show logins", Category: "Secrets",
 		Desc: "Print the generated logins (read from the .env files): Nextcloud, Pi-hole, the dashboard, etc. Admin-only; these are real passwords.",
@@ -121,7 +154,7 @@ var webCmds = []webCmd{
 }
 
 // webCmdCategories is the display order of the Command Center sections.
-var webCmdCategories = []string{"Stack", "Setup", "Backups", "Secrets"}
+var webCmdCategories = []string{"Stack", "Setup", "Backups", "Remote access", "Secrets"}
 
 // Template helpers — keep the danger logic in Go so templates can't drift from it.
 func (c webCmd) IsDestructive() bool { return c.Danger == dangerDestructive }

@@ -67,9 +67,13 @@ func TestStore(t *testing.T) {
 		{"every field survives", nil, func(c *config.Settings) {
 			*c = config.Settings{ServerIP: "10.0.0.9", TZ: "Asia/Kolkata", ACMEEmail: "me@example.com", UIPort: 9000,
 				PiholeDNSBind: "10.0.0.9", VWSignupsAllowed: false, DisabledApps: []string{"stirling", "it-tools"},
-				VPN: true, AppDomain: "home.example.com", DNSProvider: "cloudflare", VPNRange: "100.70.0.0/16"}
+				VPN: true, AppDomain: "home.example.com", DNSProvider: "cloudflare", VPNRange: "100.70.0.0/16",
+				ControlPlane: "vps", NetBirdDomain: "netbird.example.com", DNSZone: "example.com", VPSProvider: "aws",
+				VPSRegion: "eu-central-1", VPSPlan: "medium_3_0", NetBirdURL: "https://nb.example.net"}
 		}, func(c config.Settings) bool {
-			return c.ServerIP == "10.0.0.9" && c.TZ == "Asia/Kolkata" && c.ACMEEmail == "me@example.com" && c.UIPort == 9000 &&
+			return c.ControlPlane == "vps" && c.NetBirdDomain == "netbird.example.com" && c.DNSZone == "example.com" &&
+				c.VPSRegion == "eu-central-1" && c.VPSPlan == "medium_3_0" && c.NetBirdURL == "https://nb.example.net" &&
+				c.SelfHosted() && c.ManagementURL() == "https://netbird.example.com" && c.ServerIP == "10.0.0.9" && c.TZ == "Asia/Kolkata" && c.ACMEEmail == "me@example.com" && c.UIPort == 9000 &&
 				c.PiholeDNSBind == "10.0.0.9" && !c.VWSignupsAllowed && slices.Equal(c.DisabledApps, []string{"stirling", "it-tools"}) &&
 				c.VPN && c.AppDomain == "home.example.com" && c.DNSProvider == "cloudflare" && c.VPNRange == "100.70.0.0/16"
 		}},
@@ -112,12 +116,15 @@ func TestOverlays(t *testing.T) {
 	}{
 		{"from the deployed .env files", "", config.Settings{ServerIP: "10.0.0.5", TZ: "Europe/Berlin", ACMEEmail: "ops@example.com",
 			UIPort: 8099, PiholeDNSBind: "10.0.0.5", VWSignupsAllowed: false,
-			VPN: true, AppDomain: "home.example.com", DNSProvider: "cloudflare", VPNRange: "100.70.0.0/16"}},
+			VPN: true, AppDomain: "home.example.com", DNSProvider: "cloudflare", VPNRange: "100.70.0.0/16",
+			NetBirdURL: config.NetBirdCloudURL, VPSProvider: "aws"}},
 		{"setup.conf wins", "SERVER_IP=10.0.0.9\nTZ_VAL=Asia/Kolkata\nUI_PORT=9000\nVW_SIGNUPS_ALLOWED=true\nPIHOLE_DNS_BIND=\nDISABLED_APPS=pihole, stirling\n" +
-			"VPN=false\nAPP_DOMAIN=int.example.org\n",
+			"VPN=false\nAPP_DOMAIN=int.example.org\nCONTROL_PLANE=vps\nNETBIRD_DOMAIN=netbird.example.org\nVPS_REGION=eu-west-1\n",
 			config.Settings{ServerIP: "10.0.0.9", TZ: "Asia/Kolkata", ACMEEmail: "ops@example.com", UIPort: 9000,
 				PiholeDNSBind: "0.0.0.0", VWSignupsAllowed: true, DisabledApps: []string{"pihole", "stirling"},
-				VPN: false, AppDomain: "int.example.org", DNSProvider: "cloudflare", VPNRange: "100.70.0.0/16"}},
+				VPN: false, AppDomain: "int.example.org", DNSProvider: "cloudflare", VPNRange: "100.70.0.0/16",
+				ControlPlane: "vps", NetBirdDomain: "netbird.example.org", DNSZone: "example.org",
+				NetBirdURL: config.NetBirdCloudURL, VPSProvider: "aws", VPSRegion: "eu-west-1"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -37,6 +37,7 @@ hsctl status            # container status (stopped ones too)
 hsctl down              # stop (--keep-proxy leaves Caddy up; --volumes also deletes data)
 hsctl restart           # stop the apps and start the stack again (Caddy keeps running)
 hsctl updates           # check whether newer app images are available (read-only)
+hsctl updates --apply all|<container>   # apply the routine updates, or one app's (majors included)
 hsctl images            # check every pinned app image runs on amd64 AND arm64
 sudo hsctl install      # dashboard service + nightly backup timer; on a fresh box also starts Caddy + opens the setup wizard
 hsctl get-ca            # write caddy-root-ca.crt for installing on devices
@@ -46,8 +47,20 @@ hsctl secrets rotate-vw-admin   # new Vaultwarden /admin token (stored Argon2-ha
 hsctl secrets set-ui-password   # new dashboard password (restarts the dashboard)
 sudo hsctl uninstall    # remove the stack + hsctl; KEEPS app data + backups (--data / --all delete more)
 hsctl vpn enable --app-domain home.example.com --token-file -   # VPN mode on; LAN access is unchanged
-hsctl vpn               # VPN mode's state: every VPN name's certificate, and that it stays out of public DNS
+hsctl vpn               # VPN mode's state: every VPN name's certificate, and that it stays out of public DNS (same as `vpn status`)
 hsctl vpn disable       # VPN mode off; the domain and token are kept for next time
+hsctl vpn join          # give this server a new place on the VPN
+hsctl controlplane      # remote access: where NetBird's control plane runs, this server's VPN address and
+                        # whether its client is connected right now (same as `controlplane status`; alias: `hsctl remote`)
+hsctl controlplane setup --on vps|homeserver|cloud …   # set remote access up (safe to run again)
+hsctl controlplane move --to vps|homeserver            # move the control plane; devices notice nothing
+hsctl controlplane rollback | remove-old               # undo the last move | delete its old place
+hsctl controlplane up | down                           # start | stop a control plane of your own (its data is kept)
+hsctl infra token cloudflare|netbird|<provider> --file F   # store a token, or a VPS provider's keys
+hsctl infra providers   # the VPS providers (aws, digitalocean, your own) and what each needs
+hsctl infra provider add <folder> | remove <name>      # add or remove a VPS provider of your own
+hsctl infra plan        # preview what would change outside this server
+hsctl infra destroy <provider>|dns|netbird             # tear down what one part made outside this server (asks for its name)
 ```
 
 `hsctl updates` compares each installed image against its registry digest and reports what's
@@ -81,8 +94,16 @@ and asks public DNS (1.1.1.1, 8.8.8.8) whether the name resolves — it shouldn'
 NetBird's DNS only. It exits non-zero when a name needs attention. See
 [docs/configuration.md](../docs/configuration.md#vpn-mode--caddyenv).
 
-Every command above but `vpn` (terminal-only for now) is also a card in the dashboard's Command
-Center (`/admin/commands`).
+**Remote access** (`controlplane`, `infra`) sets up everything the app names need to work from
+anywhere, and lets you choose and later change where NetBird's control plane runs: on this
+server, on a VPS hsctl creates with the Terraform code in `infra/`, or at NetBird Cloud. See
+[docs/remote-access.md](../docs/remote-access.md).
+
+Almost every command above is also in the dashboard: as a card in the Command Center
+(`/admin/commands`), or on the page it belongs to — Apps (`apps enable|disable`), Updates
+(`updates --apply`), Backups (`backup config`, `backup restore --into-volumes`) and Remote access
+(`controlplane setup|move|remove-old`, `infra token`, `infra provider add|remove`). Terminal-only
+are `uninstall`, `secrets set-ui-password`, `infra destroy` and `ui` itself.
 
 Commands that change things take a shared operation lock (`.hsctl.lock` in the repo, an
 `flock`), so a backup, a restore, a dashboard job and a terminal command never overlap; the
@@ -114,7 +135,7 @@ sudo hsctl backup check               # check the real repository (restic check 
 Three config files (gitignored, in the repo root):
 
 - **`backup.conf`** — `RESTIC_REPO` (the destination), `RETENTION` (restic forget policy),
-  and optionally `REQUIRE_MOUNT`, `RESTIC_VERSION` and `REPLICA_REPO`. Written by
+  and optionally `REQUIRE_MOUNT`, `RESTIC_VERSION`, `REPLICA_REPO` and `NOTIFY_URL`. Written by
   `backup config`; see [`backup.conf.example`](../backup.conf.example). Destinations: local
   path / USB (`/mnt/restic`), another host (`sftp:user@host:/path`), or S3 (`s3:…`).
 - **`.restic-password`** — the repo encryption password. Set your own with
@@ -156,24 +177,40 @@ hsctl ui              # reach it at https://<server-ip> via Caddy. With no --add
 - **`/help`** — the setup guide: renders the repo's `ONBOARDING.md` with the server IP filled
   in, so you can send a new user one link instead of a file. No login.
 - **`/root.crt`** — the CA certificate download. No login.
-- **`/admin`** — sign in at `/login` (user `admin`, password in `.ui-password`; a form,
-  not Basic Auth, so Bitwarden/Vaultwarden can autofill it — login sets a session cookie).
-  The page shows **system health** — CPU, memory, root and backup disk space, per-disk SMART
-  status (via `smartctl`, if installed) and how long ago the last backup ran, flagged when it
-  goes stale — then the container table with Start all / Restart / Stop all and **Shut down
-  server** (a graceful power-off; the apps auto-start again on next boot). Plus four tools:
-  - **🧰 Commands** (`/admin/commands`) — every `hsctl` command as an explained card with a
-    Run button; output streams live. Each maps to a fixed argument list (the browser only
-    sends a slug), so there's no command-injection surface. Destructive ones are flagged red
-    and confirm first.
-  - **💽 Drives** (`/admin/devices`) — lists the attached disks (`lsblk`) and mounts one with
-    a click; the mount directory is pre-filled with a suggestion under `/mnt` and you can edit
-    it. Plus Eject. Mounts are one-shot — no `/etc/fstab` changes, so they clear on reboot.
-  - **💾 Backups** (`/admin/backup`) — destination, retention and off-site replica, live status
-    (restic version, `REQUIRE_MOUNT` guard, repo size), and streamed Initialize / Back up /
-    Prune / Self-test / Copy off-site, plus the destructive **Restore**.
-  - **⌨️ Terminal** (`/admin/terminal`) — a real shell on the server (xterm.js over a
-    WebSocket; admin-session gated + Origin-checked). Powerful — it's a root shell on the LAN.
+- **`/login`** — the admin sign-in (user `admin`, password in `.ui-password`; a form, not Basic
+  Auth, so Bitwarden/Vaultwarden can autofill it — login sets a session cookie). Every page
+  under `/admin` needs it.
+
+The admin area has a sidebar with these pages:
+
+- **Overview** (`/admin`) — **system health**: CPU, memory, system and backup disk space,
+  per-disk SMART status (via `smartctl`, if installed) and how long ago the last backup ran,
+  flagged when it goes stale; then the table of containers. This part of the page rechecks itself
+  every 15 seconds while it's open. Buttons: **Start all**, **Restart apps**, **Stop apps**, and
+  **Shut down server** (a graceful power-off; the apps start again on the next boot, unless you
+  stopped them first).
+- **Apps** (`/admin/apps`) — **Switch off** / **Switch on** per app. Off stops the app and hides
+  its tile; its data is kept.
+- **Updates** (`/admin/updates`) — **Check for updates** compares every app against its registry;
+  **Update** applies one, **Apply all routine updates** applies every non-major one.
+- **Backups** (`/admin/backup`) — last backup, nightly timer and off-site replica at a glance;
+  destination, disk guard, retention, failure alerts and repo size; **Back up now**,
+  **Initialize repo**, **List snapshots**, **Self-test backups**, **Check backups**,
+  **Copy off-site**, **Prune old snapshots**; the settings and backup password forms; and the
+  destructive **Restore from a backup…**.
+- **Drives** (`/admin/devices`) — lists the attached disks (`lsblk`) and mounts one with
+  a click; the mount directory is pre-filled with a suggestion under `/mnt` and you can edit
+  it. Plus Eject. Mounts are one-shot — no `/etc/fstab` changes, so they clear on reboot.
+- **Remote access** (`/admin/remote`) — set up, check and change remote access over NetBird: the
+  status (rechecked every 15 seconds), the app names, moving the control plane, tokens and keys,
+  and VPS providers. See [docs/remote-access.md](../docs/remote-access.md).
+- **Command Center** (`/admin/commands`) — the `hsctl` commands as explained cards with a
+  Run button and a search box; the output appears in a panel at the bottom of the page, and the
+  command keeps running if you leave. Each card maps to a fixed argument list (the browser only
+  sends a slug), so there's no command-injection surface. Destructive ones are flagged red
+  and confirm first.
+- **Terminal** (`/admin/terminal`) — a real shell on the server (xterm.js over a
+  WebSocket; admin-session gated + Origin-checked). Powerful — it's a root shell on the LAN.
 
 **Make it permanent (auto-start on boot):**
 
@@ -193,3 +230,9 @@ it in one go.
 `0644`) · `.ui-password` (dashboard admin, `0600`) · `backup.conf` (backup
 destination, `0600`) · `.restic-password` (`0600` — back this up separately!) · `.backup-env`
 (cloud credentials, `0600`) · `caddy-root-ca.crt` (the CA cert, from `get-ca`).
+
+Once remote access is set up, also: `infra/.env` (its tokens, `0600`) · `infra/state/`
+(Terraform's state, VPS provider keys and hsctl's SSH key for the VPS, `0700`) ·
+`netbird-client/.env` · `controlplane/.env` and `controlplane/config.yaml` (a control plane of
+your own). What each holds, and which are in backups:
+[docs/remote-access.md](../docs/remote-access.md#what-is-kept-where).

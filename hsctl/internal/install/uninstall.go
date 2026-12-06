@@ -12,6 +12,7 @@ import (
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/envfile"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/images"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/infra"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/layout"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
 )
@@ -83,6 +84,13 @@ func (s *Service) Uninstall(data, all, yes bool) error {
 	default:
 		fmt.Fprintln(s.Out, "\nKept: the app data volumes (your data) and the backups — restorable any time.")
 		fmt.Fprintln(s.Out, "(--data also deletes the volumes; --all deletes volumes and backups.)")
+	}
+	// What hsctl made outside this machine isn't touched by any tier, and a VPS keeps costing money.
+	if made := madeOutside(repo); len(made) > 0 {
+		fmt.Fprintln(s.Out, "\nNOT removed: what remote access set up outside this machine — a VPS (it keeps costing")
+		fmt.Fprintln(s.Out, "money) and the control plane's public DNS record. Tear those down FIRST, while hsctl and")
+		fmt.Fprintln(s.Out, "its tokens are still here:  hsctl infra destroy "+strings.Join(made, " ; hsctl infra destroy "))
+		fmt.Fprintln(s.Out, "(infra/state/, the only record of them, is kept either way.)")
 	}
 	fmt.Fprintln(s.Out)
 
@@ -231,4 +239,18 @@ func (s *Service) Uninstall(data, all, yes bool) error {
 	fmt.Fprintf(s.Out, "The repo checkout was kept%s; when you're sure, remove it with:  sudo rm -rf %s\n",
 		map[bool]string{true: "", false: " (it may hold your backups)"}[all], repo)
 	return nil
+}
+
+// madeOutside lists the Terraform roots that have made something outside this machine: the VPS
+// providers with a server standing, and the public DNS record.
+func madeOutside(repo string) []string {
+	states, _ := filepath.Glob(filepath.Join(repo, "infra", "state", "*", "terraform.tfstate"))
+	var out []string
+	for _, st := range states {
+		// NetBird's configuration lives on the control plane itself: it goes with the server.
+		if root := filepath.Base(filepath.Dir(st)); root != "netbird" && infra.Standing(st) {
+			out = append(out, root)
+		}
+	}
+	return out
 }

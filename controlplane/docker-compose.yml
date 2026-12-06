@@ -6,16 +6,16 @@
 # None of it joins homeserver-edge: the one internet-facing part of the setup can't reach the apps.
 services:
   netbird-server:
-    image: ${NETBIRD_SERVER_IMAGE:-netbirdio/netbird-server:0.83.2}
+    image: ${NETBIRD_SERVER_IMAGE:-netbirdio/netbird-server:0.84.1}
     container_name: netbird-server
     restart: unless-stopped
     command: ["--config", "/etc/netbird/config.yaml"]
     environment:
       # The secrets live in .env, not config.yaml. NB_STORE_ENCRYPTION_KEY encrypts the database:
       # it is never rotated, and moves with the data when the control plane does.
-      NB_AUTH_SECRET: ${NB_AUTH_SECRET:?run hsctl controlplane install first}
-      NB_STORE_ENCRYPTION_KEY: ${NB_STORE_ENCRYPTION_KEY:?run hsctl controlplane install first}
-      NB_IDP_SESSION_COOKIE_ENCRYPTION_KEY: ${NB_IDP_SESSION_COOKIE_ENCRYPTION_KEY:?run hsctl controlplane install first}
+      NB_AUTH_SECRET: ${NB_AUTH_SECRET:?run hsctl controlplane setup first}
+      NB_STORE_ENCRYPTION_KEY: ${NB_STORE_ENCRYPTION_KEY:?run hsctl controlplane setup first}
+      NB_IDP_SESSION_COOKIE_ENCRYPTION_KEY: ${NB_IDP_SESSION_COOKIE_ENCRYPTION_KEY:?run hsctl controlplane setup first}
       # On only while hsctl makes the owner: lets NetBird's setup call return an admin token.
       NB_SETUP_PAT_ENABLED: ${NB_SETUP_PAT_ENABLED:-false}
     ports:
@@ -28,12 +28,12 @@ services:
       - netbird
 
   dashboard:
-    image: ${NETBIRD_DASHBOARD_IMAGE:-netbirdio/dashboard:v2.98.0}
+    image: ${NETBIRD_DASHBOARD_IMAGE:-netbirdio/dashboard:v2.100.0}
     container_name: netbird-dashboard
     restart: unless-stopped
     environment:
       # The REST API through the same VPN-only origin as the dashboard itself.
-      NETBIRD_MGMT_API_ENDPOINT: ${NB_ADMIN_URL:?run hsctl controlplane install first}
+      NETBIRD_MGMT_API_ENDPOINT: ${NB_ADMIN_URL:?run hsctl controlplane setup first}
       NETBIRD_MGMT_GRPC_API_ENDPOINT: https://${NB_DOMAIN}
       # Login stays on the public name's login pages (they answer any origin).
       AUTH_AUTHORITY: https://${NB_DOMAIN}/oauth2
@@ -51,11 +51,11 @@ services:
       - netbird
 
   nb-proxy:
-    image: ${NB_PROXY_IMAGE:-caddy:2.11.7-alpine}
+    image: ${NB_PROXY_IMAGE:-caddy:2.11.9-alpine}
     container_name: nb-proxy
     restart: unless-stopped
     environment:
-      NB_DOMAIN: ${NB_DOMAIN:?run hsctl controlplane install first}
+      NB_DOMAIN: ${NB_DOMAIN:?run hsctl controlplane setup first}
       ACME_EMAIL: ${ACME_EMAIL:-}
       # Who may use the admin listener: the NetBird range, plus, on the homeserver, the Docker
       # network its Caddy connects from.
@@ -77,6 +77,17 @@ services:
         aliases:
           - ${NB_DOMAIN}
 
+  # Not a running service: hsctl runs it to copy the control plane's data out or in when the
+  # control plane moves between the homeserver and a VPS (`docker compose run --rm -T data …`).
+  data:
+    image: ${NB_PROXY_IMAGE:-caddy:2.11.9-alpine}
+    profiles: ["tools"]
+    network_mode: none
+    entrypoint: ["sh", "-c"]
+    volumes:
+      - netbird-data:/data/netbird   # the database: users, devices and their addresses, policies, the zone
+      - nb-proxy-data:/data/proxy    # the public certificate, so the new host needs no new one
+
 volumes:
   netbird-data:
   nb-proxy-data:
@@ -84,3 +95,10 @@ volumes:
 
 networks:
   netbird:
+    ipam:
+      config:
+        # Fixed, so the admin listener can tell this box's own connections (hsctl, through Docker's
+        # port forward, arriving from the gateway) from everyone else's. Change NB_SUBNET and
+        # NB_GATEWAY together in .env if the range is taken.
+        - subnet: ${NB_SUBNET:-172.31.213.0/24}
+          gateway: ${NB_GATEWAY:-172.31.213.1}

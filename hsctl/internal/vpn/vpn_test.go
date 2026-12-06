@@ -182,7 +182,7 @@ func TestCheck(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			v := vpn.New(paths.Repo{}, nil, nil, nil)
 			v.HTTPSAddr, v.Resolvers = deadAddr(t, "tcp"), tc.resolvers
-			checks := v.Check("home.test")
+			checks := v.Check(config.Settings{AppDomain: "home.test"})
 			var hosts []string
 			for _, c := range checks {
 				hosts = append(hosts, c.Host)
@@ -196,7 +196,7 @@ func TestCheck(t *testing.T) {
 					t.Errorf("%s: no certificate, yet %v / OK", c.Host, c.CertErr)
 				}
 			}
-			if !slices.Equal(hosts, vpn.Hosts("home.test")) {
+			if !slices.Equal(hosts, vpn.Hosts(config.Settings{AppDomain: "home.test"})) {
 				t.Errorf("checked %v", hosts)
 			}
 		})

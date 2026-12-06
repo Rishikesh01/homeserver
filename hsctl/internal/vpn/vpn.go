@@ -74,11 +74,12 @@ func New(repo paths.Repo, store Store, prov Provisioner, dk Docker) *Service {
 		Out: os.Stdout, Err: os.Stderr}
 }
 
-// Hosts are the names VPN mode serves under domain: the dashboard's, then each app's.
-func Hosts(domain string) []string {
+// Hosts are the names VPN mode serves under c's app domain: the dashboard's, then each app's, and
+// the NetBird admin dashboard's when the control plane is self-hosted.
+func Hosts(c config.Settings) []string {
 	var out []string
-	for _, h := range layout.VPNHosts {
-		out = append(out, h+"."+domain)
+	for _, h := range c.VPNHosts() {
+		out = append(out, h+"."+c.AppDomain)
 	}
 	return out
 }
@@ -178,7 +179,7 @@ func (s *Service) Enable(o EnableOptions) error {
 	s.follow(c)
 
 	fmt.Fprintf(s.Out, "\nVPN mode is on. Over NetBird, the apps are at:\n")
-	for _, h := range Hosts(c.AppDomain) {
+	for _, h := range Hosts(c) {
 		fmt.Fprintf(s.Out, "  https://%s\n", h)
 	}
 	fmt.Fprintln(s.Out, "\nThese names resolve only on NetBird peers: they belong in your NetBird network's DNS zone")
@@ -293,18 +294,18 @@ type Check struct {
 func (c Check) OK() bool { return c.CertErr == nil && len(c.Leaks) == 0 }
 
 // Check examines every VPN name concurrently: its certificate, and whether public DNS knows it.
-func (s *Service) Check(domain string) []Check {
-	hosts := Hosts(domain)
+func (s *Service) Check(c config.Settings) []Check {
+	hosts := Hosts(c)
 	checks := make([]Check, len(hosts))
 	var wg sync.WaitGroup
 	for i, h := range hosts {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			c := Check{Host: h}
-			c.DaysLeft, c.CertErr = CheckCert(s.HTTPSAddr, h, s.Roots, time.Now())
-			c.Leaks, c.DNSErr = s.publicAddrs(h)
-			checks[i] = c
+			ch := Check{Host: h}
+			ch.DaysLeft, ch.CertErr = CheckCert(s.HTTPSAddr, h, s.Roots, time.Now())
+			ch.Leaks, ch.DNSErr = s.publicAddrs(h)
+			checks[i] = ch
 		}()
 	}
 	wg.Wait()
@@ -349,7 +350,7 @@ func (s *Service) publicAddrs(host string) ([]string, error) {
 	var errs []error
 	asked := 0
 	for _, server := range s.Resolvers {
-		addrs, err := lookup(server, host)
+		addrs, err := PublicLookup(server, host)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", server, err))
 			continue
@@ -365,8 +366,9 @@ func (s *Service) publicAddrs(host string) ([]string, error) {
 	return leaks, nil
 }
 
-// lookup asks one DNS server for host's addresses; a name it doesn't know yields none, not an error.
-func lookup(server, host string) ([]string, error) {
+// PublicLookup asks the DNS server at server (host:port) for host's addresses, bypassing this box's
+// own resolver; a name it doesn't know yields none, not an error.
+func PublicLookup(server, host string) ([]string, error) {
 	r := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		var d net.Dialer
 		return d.DialContext(ctx, "udp", server)
@@ -389,7 +391,7 @@ func (s *Service) Status() error {
 		return nil
 	}
 	fmt.Fprintf(s.Out, "VPN mode is on: the apps are also at <app>.%s, over NetBird only (%s).\n\n", c.AppDomain, c.VPNRange)
-	checks := s.Check(c.AppDomain)
+	checks := s.Check(c)
 	tw := tabwriter.NewWriter(s.Out, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "NAME\tCERTIFICATE\tPUBLIC DNS")
 	bad := 0

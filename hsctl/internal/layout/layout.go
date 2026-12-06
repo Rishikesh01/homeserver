@@ -14,14 +14,15 @@ var Core = []string{"vaultwarden", "nextcloud", "pihole"}
 
 // ContainerFilters match the stack's containers by name (docker matches substrings, so
 // "nextcloud" covers nextcloud-app/-db/-redis).
-var ContainerFilters = []string{"vaultwarden", "nextcloud", "pihole", "caddy", "stirling-pdf", "it-tools", "imagetools"}
+var ContainerFilters = []string{"vaultwarden", "nextcloud", "pihole", "caddy", "stirling-pdf", "it-tools", "imagetools", "netbird", "nb-proxy"}
 
 // Containers are every compose file's fixed container_name.
-var Containers = []string{"caddy", "vaultwarden", "nextcloud-app", "nextcloud-db", "nextcloud-redis", "pihole", "stirling-pdf", "it-tools", "imagetools"}
+var Containers = []string{"caddy", "vaultwarden", "nextcloud-app", "nextcloud-db", "nextcloud-redis", "pihole", "stirling-pdf", "it-tools", "imagetools",
+	"netbird-client", "netbird-server", "netbird-dashboard", "nb-proxy"}
 
 // ComposeProjects are the volume-name prefixes compose has ever used for the stack
 // ("<project>_<volume>", project = folder name).
-var ComposeProjects = []string{"caddy", "vaultwarden", "nextcloud", "pihole", "stirling", "it-tools", "imagetools"}
+var ComposeProjects = []string{"caddy", "vaultwarden", "nextcloud", "pihole", "stirling", "it-tools", "imagetools", "netbird-client", "controlplane"}
 
 // EdgeNetwork is the shared reverse-proxy network Caddy and every app attach to (declared
 // `external` in the compose files). It replaces host-published app ports: Caddy reaches each app
@@ -43,6 +44,26 @@ const ComposeOverride = "docker-compose.override.yml"
 // VPNHosts are the names VPN mode serves under the app domain, as caddy/vpn.caddy routes them:
 // the dashboard, then each app's tile key (services.json).
 var VPNHosts = []string{"dash", "vault", "cloud", "pihole", "pdf", "tools", "image"}
+
+// NetBirdAdminHost is the VPN-only name, under the app domain, of a self-hosted control plane's
+// admin dashboard. Caddy forwards it to the control plane's admin listener.
+const NetBirdAdminHost = "netbird-admin"
+
+// The NetBird projects. They're infrastructure like the proxy: never an app, never stopped with
+// the apps, and only there once remote access is set up.
+const (
+	NetBirdClient = "netbird-client" // this box's own connection to the VPN (folder and container)
+	ControlPlane  = "controlplane"   // the control plane's bundle, when it runs on this box
+)
+
+// Infra are the NetBird projects, in start order. Backups take their volumes and settings along
+// with the apps': this box's identity on the VPN, and the control plane's database when it runs
+// here (losing that means every device joining again).
+var Infra = []string{ControlPlane, NetBirdClient}
+
+// InfraFiles are the settings files of the NetBird projects that backups keep (the secrets among
+// them: the control plane's database key, the setup key).
+var InfraFiles = []string{"controlplane/.env", "controlplane/config.yaml", "netbird-client/.env"}
 
 // The apps whose data needs special care in a backup.
 const (
@@ -95,6 +116,8 @@ func FolderFor(container string) string {
 		return "nextcloud"
 	case container == "stirling-pdf":
 		return "stirling"
+	case container == "netbird-server", container == "netbird-dashboard", container == "nb-proxy":
+		return ControlPlane
 	}
 	return container
 }

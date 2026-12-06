@@ -23,6 +23,7 @@ import (
 	"github.com/Rishikesh01/homeserver/hsctl/internal/envfile"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/infra"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/itest"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/remote"
 )
 
 const (
@@ -245,7 +246,7 @@ func TestBundle(t *testing.T) {
 		}
 		apply := func() {
 			t.Helper()
-			if _, err := r.Plan(infra.NetBird, vars, false); err != nil {
+			if _, err := r.Plan(infra.NetBird, vars); err != nil {
 				t.Fatal(err)
 			}
 			if err := r.Apply(infra.NetBird, ""); err != nil {
@@ -274,7 +275,7 @@ func TestBundle(t *testing.T) {
 		if len(records) != 3 || records["vault.home.example.test"] != "100.92.0.10" {
 			t.Errorf("records = %v", records)
 		}
-		p, err := r.Plan(infra.NetBird, vars, false)
+		p, err := r.Plan(infra.NetBird, vars)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -298,6 +299,101 @@ func TestBundle(t *testing.T) {
 		if !owner || !service {
 			t.Errorf("users = %+v, want the owner with family as their devices' group, and hsctl's service user", users)
 		}
+	})
+
+	// What a move does to the data: stopped, copied out, wiped, copied back in, started. The owner,
+	// hsctl's token and the encryption key's hold on the database all have to survive it.
+	t.Run("the data survives being copied out and in again", func(t *testing.T) {
+		site := &controlplane.Site{Host: remote.Local{Root: repo.Root, CLI: dk}, Source: dir, Admin: "127.0.0.1:8450", Out: &log, Err: &log}
+		kv, err := envfile.Read(repo.Path(infra.Folder, ".env"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		token := kv["NB_PAT"] // hsctl's own, made by the Terraform code above
+		api := site.API()
+		before, err := api.Peers(token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		owner, err := api.OwnerID(token)
+		if err != nil || owner != setup.OwnerID {
+			t.Fatalf("OwnerID = %q, %v, want %q", owner, err, setup.OwnerID)
+		}
+		if !site.Running() {
+			t.Fatal("Running() = false for a running server")
+		}
+		if err := site.Stop(); err != nil {
+			t.Fatal(err)
+		}
+		if site.Running() {
+			t.Fatal("Running() = true after Stop")
+		}
+		var data bytes.Buffer
+		if err := site.Export(&data); err != nil {
+			t.Fatal(err)
+		}
+		if data.Len() < 4096 {
+			t.Fatalf("the export is %d bytes: not a database", data.Len())
+		}
+		if err := site.Remove(); err != nil { // containers and volumes gone: a fresh machine
+			t.Fatal(err)
+		}
+		if err := site.Import(bytes.NewReader(data.Bytes())); err != nil {
+			t.Fatalf("Import: %v\n%s", err, log.String())
+		}
+		if err := site.Up(); err != nil {
+			t.Fatalf("Up: %v\n%s", err, log.String())
+		}
+		if err := api.WaitReady(2 * time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		if err := api.CheckToken(token); err != nil {
+			t.Fatalf("hsctl's token after the copy: %v", err)
+		}
+		if after, err := api.Peers(token); err != nil || after != before {
+			t.Errorf("devices: %d before, %d after (%v)", before, after, err)
+		}
+		if _, err := api.Bootstrap(controlplane.NewOwner("someone@example.test")); !errors.Is(err, controlplane.ErrSetupDone) {
+			t.Errorf("after the copy the control plane must still have its owner: %v", err)
+		}
+		if err := api.CheckToken("nbp_notARealTokenNotARealTokenNotAReal"); !errors.Is(err, controlplane.ErrNoToken) {
+			t.Errorf("CheckToken with a made-up token = %v", err)
+		}
+	})
+
+	// hsctl and Terraform reach the admin listener from the machine itself, through Docker's port
+	// forward. The listener must see those connections as coming from the bundle's own gateway
+	// (or Docker's bridge gateway): that's all its allow-list holds besides the VPN range.
+	t.Run("the machine's own connections pass the admin listener's allow-list", func(t *testing.T) {
+		gw := dk.BridgeGateway()
+		o := options()
+		o.AdminBind = "0.0.0.0" // as on a VPS: reached at 127.0.0.1
+		o.AdminFrom = []string{"100.64.0.0/10", controlplane.Gateway + "/32", gw + "/32"}
+		site := &controlplane.Site{Host: remote.Local{Root: repo.Root, CLI: dk}, Source: dir, Out: &log, Err: &log}
+		if err := site.Deploy(o, false); err != nil {
+			t.Fatal(err)
+		}
+		up()
+		for _, admin := range []string{"127.0.0.1:8450", gw + ":8450"} {
+			site.Admin = admin
+			if err := site.API().WaitReady(time.Minute); err != nil {
+				t.Errorf("the admin listener at %s refused this machine: %v", admin, err)
+			}
+		}
+		// And Terraform's way in: a local forward to it.
+		site.Admin = "127.0.0.1:8450"
+		local, stop, err := remote.Forward(site.Host, site.Admin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stop()
+		if got := status(&http.Client{Timeout: 10 * time.Second}, "GET", "http://"+local+"/api/users", ""); got != 401 {
+			t.Errorf("the API through the forward = %d, want 401", got)
+		}
+		if err := controlplane.Write(dir, options()); err != nil {
+			t.Fatal(err)
+		}
+		up()
 	})
 
 	t.Run("admin listener refuses anyone outside its ranges", func(t *testing.T) {

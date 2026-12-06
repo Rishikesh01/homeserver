@@ -100,7 +100,9 @@ func (s *Service) Up() error {
 	if len(cfg.DisabledApps) > 0 {
 		fmt.Fprintf(s.Out, "(skipping disabled apps: %s — `hsctl apps enable <name>` to turn one on)\n", strings.Join(cfg.DisabledApps, ", "))
 	}
-	failed := UpEach(cfg.Enabled(), func(svc string) error {
+	// The NetBird projects first, where remote access is set up: Caddy's VPN sites answer on the
+	// address the client brings up.
+	failed := UpEach(append(s.Infra(cfg), cfg.Enabled()...), func(svc string) error {
 		fmt.Fprintf(s.Out, "== up: %s ==\n", svc)
 		err := s.Docker.Run(s.Repo.Path(svc), s.Docker.ComposeUpArgs()...)
 		if err != nil {
@@ -163,6 +165,18 @@ func (s *Service) Down(volumes, keepProxy bool) error {
 			return fmt.Errorf("%s: %w", svc, err)
 		}
 	}
+	// The NetBird projects are infrastructure like Caddy: they only stop when everything does, and
+	// their data is never deleted here (the control plane's database is every device's membership).
+	if !keepProxy {
+		infra := s.Infra(s.Settings.Loaded())
+		slices.Reverse(infra)
+		for _, svc := range infra {
+			fmt.Fprintf(s.Out, "== down: %s ==\n", svc)
+			if err := s.Docker.Run(s.Repo.Path(svc), "compose", "down"); err != nil {
+				return fmt.Errorf("%s: %w", svc, err)
+			}
+		}
+	}
 	if keepProxy {
 		fmt.Fprintln(s.Out, "\nThe apps are stopped. Caddy (and so the dashboard) is still running — start them again")
 		fmt.Fprintln(s.Out, "with Start all in the dashboard, or `hsctl up`. Stopped apps stay stopped after a reboot.")
@@ -171,6 +185,19 @@ func (s *Service) Down(volumes, keepProxy bool) error {
 		fmt.Fprintln(s.Out, "Stopped containers stay stopped after a reboot too.")
 	}
 	return nil
+}
+
+// Infra lists the NetBird projects set up on this box, in start order: the control plane when it
+// runs here, and this box's own VPN client once it has its settings.
+func (s *Service) Infra(c config.Settings) []string {
+	var out []string
+	if c.ControlPlane == config.OnHomeserver && fsutil.Exists(s.Repo.Path(layout.ControlPlane, ".env")) {
+		out = append(out, layout.ControlPlane)
+	}
+	if c.ControlPlane != "" && fsutil.Exists(s.Repo.Path(layout.NetBirdClient, ".env")) {
+		out = append(out, layout.NetBirdClient)
+	}
+	return out
 }
 
 // Restart stops the apps and starts the stack again. Caddy keeps running throughout (up leaves a

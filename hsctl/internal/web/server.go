@@ -15,8 +15,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/Rishikesh01/homeserver/hsctl/internal/access"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/backup"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/catalog"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/config"
@@ -26,6 +28,7 @@ import (
 	"github.com/Rishikesh01/homeserver/hsctl/internal/jobs"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/oplock"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/provider"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/provision"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/restic"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/secret"
@@ -127,8 +130,21 @@ type Privileged interface {
 	Command(name string, args ...string) *exec.Cmd
 }
 
+// Access is remote access as its page shows and changes it.
+type Access interface {
+	Overview() access.Overview
+	Where() string
+	OldName() string
+	SetToken(t access.Token, value string) error
+	SetProviderKeys(id string, vals map[string]string) error
+	AddProvider(id string, files map[string][]byte, replace bool) (provider.Provider, error)
+	RemoveProvider(id string) error
+	RefreshProviders(maxAge time.Duration) error
+}
+
 // Deps are the services the dashboard drives.
 type Deps struct {
+	Access    Access
 	Settings  Settings
 	Provision Provisioner
 	Stack     Stack
@@ -153,6 +169,8 @@ type Server struct {
 
 	mu       sync.Mutex
 	sessions map[string]time.Time // token -> expiry
+
+	listing atomic.Bool // the providers' regions and plans are being asked for
 
 	// Login throttling (see loginBlocked): failures per client and per connection peer, plus a
 	// lock so password checks run one at a time.
@@ -205,6 +223,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/terminal", s.requireAuth(s.handleTerminalPage))
 	mux.HandleFunc("/admin/terminal/ws", s.requireAuth(s.handleTerminalWS))
 	mux.HandleFunc("/admin/assets/", s.requireAuth(s.handleAsset))
+	mux.HandleFunc("/admin/live", s.requireAuth(s.handleAdminLive))
+	mux.HandleFunc("/admin/remote", s.requireAuth(s.handleRemote))
+	mux.HandleFunc("/admin/remote/live", s.requireAuth(s.handleRemoteLive))
+	mux.HandleFunc("/admin/remote/token", s.requireAuth(s.handleRemoteToken))
+	mux.HandleFunc("/admin/remote/setup", s.requireAuth(s.handleRemoteSetup))
+	mux.HandleFunc("/admin/remote/provider/add", s.requireAuth(s.handleRemoteProviderAdd))
+	mux.HandleFunc("/admin/remote/provider/remove", s.requireAuth(s.handleRemoteProviderRemove))
+	mux.HandleFunc("/admin/remote/move", s.requireAuth(s.handleRemoteMove))
+	mux.HandleFunc("/admin/remote/remove-old", s.requireAuth(s.handleRemoteRemoveOld))
 	mux.HandleFunc("/admin/backup", s.requireAuth(s.handleBackup))
 	mux.HandleFunc("/admin/backup/config", s.requireAuth(s.handleBackupConfig))
 	mux.HandleFunc("/admin/backup/password", s.requireAuth(s.handleBackupPassword))
@@ -651,8 +678,8 @@ type adminData struct {
 	JobID      string // the dashboard job to follow, if one is running
 }
 
-func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
-	d := adminData{Cfg: s.Settings.Loaded(), Flash: takeFlash(w, r), Backup: s.Backup.Freshness(), SetupDone: s.Provision.Configured()}
+func (s *Server) adminData() adminData {
+	d := adminData{Cfg: s.Settings.Loaded(), Backup: s.Backup.Freshness(), SetupDone: s.Provision.Configured()}
 	d.Busy, d.JobID = s.busyNote()
 	// gatherSysStats blocks ~300ms for its CPU sample, so overlap it with docker ps.
 	sysCh := make(chan sysinfo.Stats, 1)
@@ -666,7 +693,20 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 	}
 	d.Containers = st
 	d.Sys = <-sysCh
+	return d
+}
+
+func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
+	d := s.adminData()
+	d.Flash = takeFlash(w, r)
 	render(w, adminTmpl, d)
+}
+
+// handleAdminLive renders the Overview's meters and services again: the page asks for it every
+// few seconds, so they show the server as it is now.
+func (s *Server) handleAdminLive(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	render(w, adminLiveTmpl, s.adminData())
 }
 
 // handleAction powers the machine off. Start/Stop/Restart on the admin page are Command Center
@@ -1064,7 +1104,11 @@ func serveCert(w http.ResponseWriter, b []byte) {
 }
 
 var tmplFuncs = template.FuncMap{
-	"css": func() template.CSS { return template.CSS(cssText) },
+	"css":   func() template.CSS { return template.CSS(cssText) },
+	"head":  pageHead,
+	"shell": pageShell,
+	"top":   pageTop,
+	"foot":  pageFoot,
 	// meterClass colours a usage bar by how full it is: green, amber from 70%, red from 90%.
 	"meterClass": func(pct int) string {
 		switch {

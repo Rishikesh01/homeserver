@@ -39,6 +39,7 @@ var Owned = []string{
 	SetupConf, BackupConf, ResticPassword, BackupEnv, UIPassword,
 	"vaultwarden/.env", "nextcloud/.env", "pihole/.env", "caddy/.env",
 	"stirling/.env", "it-tools/.env", "imagetools/.env",
+	"netbird-client/.env", "controlplane/.env", "controlplane/config.yaml", "infra/.env",
 	PiholeList, Welcome, CACert, LockFile,
 }
 

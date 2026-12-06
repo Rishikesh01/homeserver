@@ -1,5 +1,6 @@
 # Example hsctl backup config. Normally written for you by:
 #   hsctl backup config --repo <dest> [--retention "..."] [--replica <dest>]
+# or by the dashboard's Backups page (Settings).
 # Copy to backup.conf only to pre-seed it by hand. backup.conf is gitignored (it's
 # host-specific). The repo PASSWORD is separate, in .restic-password (auto-generated;
 # back it up elsewhere — without it the backups are unrecoverable).
@@ -19,7 +20,8 @@ RETENTION=--keep-daily 7 --keep-weekly 4 --keep-monthly 6
 # Optional safety guard. If set, every backup/restore op REFUSES unless this path is a real
 # mount (a different device than /). This stops a backup from silently landing on the root
 # disk when an external HDD isn't mounted. Set it to the mountpoint your repo lives on; leave
-# unset to disable. Set/clear it via:  hsctl backup config --require-mount /mnt/restic
+# unset to disable. `hsctl backup config --repo` sets it by itself for a repo under /mnt/… or
+# /media/…. Set/clear it via:  hsctl backup config --require-mount /mnt/restic
 # REQUIRE_MOUNT=/mnt/restic
 
 # Optional restic version pin, recorded by:  hsctl backup config --pin-restic
@@ -27,10 +29,11 @@ RETENTION=--keep-daily 7 --keep-weekly 4 --keep-monthly 6
 # that swaps restic out is caught instead of silently changing your backup tool.
 # RESTIC_VERSION=0.16.4
 
-# Optional off-site replica — a second copy for fire/theft, not just disk failure.
-# `hsctl backup replicate` creates it on first run, then copies incrementally with the SAME
-# encryption password, and applies RETENTION to it too. Cloud backends (s3:) need their
-# credentials in .backup-env, one KEY=VALUE per line; local paths and sftp: don't.
+# Optional off-site replica — a second copy for fire/theft, not just disk failure. Every
+# `hsctl backup run` copies to it afterwards, and `hsctl backup replicate` does it on demand. The
+# first copy creates it; later ones are incremental, use the SAME encryption password, and apply
+# RETENTION to it too. Cloud backends (s3:) need their credentials in .backup-env, one KEY=VALUE
+# per line; local paths and sftp: don't.
 # REPLICA_REPO=sftp:user@nas:/backups
 
 # Optional failure alert: a URL that gets a plain-text POST whenever a backup run fails (an ntfy

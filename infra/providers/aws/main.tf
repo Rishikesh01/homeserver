@@ -1,4 +1,5 @@
-# The VPS the NetBird control plane runs on when it isn't on the homeserver: an AWS Lightsail
+# The AWS provider for the control plane's VPS (see ../README.md for what a provider has to offer):
+# the VPS the NetBird control plane runs on when it isn't on the homeserver, as an AWS Lightsail
 # instance with a static IP and a firewall that opens only what devices need. Lightsail rather
 # than EC2: a fixed monthly price that includes the public IPv4 and a data-transfer allowance (3 TB
 # on the default plan), which matters because relayed VPN traffic flows through this box.
@@ -49,7 +50,7 @@ variable "name" {
   }
 }
 
-variable "bundle" {
+variable "plan" {
   description = "The Lightsail plan. small_3_0: 2 vCPU, 2 GB, 60 GB disk, 3 TB transfer, public IPv4."
   type        = string
   default     = "small_3_0"
@@ -100,7 +101,7 @@ resource "aws_lightsail_instance" "control_plane" {
   name              = var.name
   availability_zone = local.availability_zone
   blueprint_id      = var.blueprint
-  bundle_id         = var.bundle
+  bundle_id         = var.plan
   key_pair_name     = aws_lightsail_key_pair.hsctl.name
   # IPv4 only: the public record is an A record, and nothing should listen where it isn't asked to.
   ip_address_type = "ipv4"

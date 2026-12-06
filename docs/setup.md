@@ -6,9 +6,11 @@ afterwards. `HOST` below = your server's LAN IP.
 - [Prerequisites](#prerequisites)
 - [Install](#install)
 - [Install the certificate (once per device)](#install-the-certificate-once-per-device)
+- [Switching apps on and off](#switching-apps-on-and-off)
 - [Day-to-day](#day-to-day)
 - [Keeping it updated](#keeping-it-updated)
 - [Pi-hole / network-wide ad-blocking](#pi-hole--network-wide-ad-blocking)
+- [Reaching the apps away from home](#reaching-the-apps-away-from-home)
 
 ---
 
@@ -120,7 +122,8 @@ hsctl up                        # start everything
 ```
 
 **What `hsctl setup` asks:** your server's LAN IP, timezone, the dashboard
-port, the Pi-hole DNS bind address, and whether Vaultwarden allows open signups — all
+port, the Pi-hole DNS bind address, whether Vaultwarden allows open signups, and which apps
+to switch off (none by default) — all
 pre-filled with sensible autodetected values, so you can usually just press Enter through it.
 (The apps themselves aren't published on the LAN — Caddy reaches them over an internal
 network — so there are no per-app ports to set.) It writes the configuration to `setup.conf`
@@ -188,6 +191,7 @@ hsctl up | down | status        # start / stop / show the stack (status includes
 hsctl restart                   # stop the apps and start everything again (Caddy keeps running)
 hsctl down --keep-proxy         # stop the apps but keep Caddy (and so the dashboard) up
 hsctl updates                   # check whether newer app images are available (read-only)
+hsctl updates --apply all       # apply the routine (non-major) updates; see "Keeping it updated"
 hsctl ui                        # run the dashboard in the foreground (hsctl install runs it as a service)
 hsctl get-ca                    # save caddy-root-ca.crt to hand to a new device
 hsctl secrets show              # print the generated logins
@@ -195,10 +199,12 @@ hsctl apps                      # list apps; hsctl apps disable stirling switche
 hsctl backup run | list         # see docs/backup-restore.md
 ```
 
-Almost all of this is also available without a terminal, from the dashboard's
-**Command Center** at `/admin/commands`. Its buttons run each command as a background job on
-the server: the output appears on the page, and the command runs to the end even if you close
-the page or your phone sleeps (reopen the page to see where it got to). One state-changing
+Almost all of this is also available without a terminal, from the dashboard's admin area
+(sign in at `https://HOST/admin`): the **Overview** page has *Start all*, *Restart apps* and
+*Stop apps*, and the **Command Center** at `/admin/commands` has a card per command. The
+buttons run each command as a background job on
+the server: the output appears in a panel at the bottom of the page, and the command runs to the
+end even if you close the page or your phone sleeps (reopen the page to see where it got to). One state-changing
 operation runs at a time — from the dashboard, a terminal or the nightly backup — and the
 others say what's running instead of colliding with it. *Stop apps* and *Restart apps* never
 stop Caddy, so the dashboard stays reachable to start them again.
@@ -229,13 +235,22 @@ hsctl updates          # read-only: compares each installed image against its re
 This needs `docker buildx` (`sudo apt-get install -y docker-buildx-plugin`). It downloads
 nothing and restarts nothing — it just reports which services have a newer image available.
 
-To take an update, bump the tag in that service's `docker-compose.yml`, then:
+To take the updates:
 
 ```bash
-cd <service> && docker compose pull && docker compose up -d
+hsctl updates --apply all           # every routine update (new patch or minor versions)
+hsctl updates --apply nextcloud-app # one app, by container name — also for a major upgrade
 ```
 
-Try it in the [sandbox](../sandbox/README.md) first if it's a major version — `make sandbox`
+Both ask before they change anything (`--yes` skips the question), download the new image and
+restart that app. The new version is recorded in the app's gitignored `.env`; the tracked
+`docker-compose.yml` files are never edited. `--apply all` skips major upgrades (a new
+Nextcloud or Postgres generation) and lists them, so those are applied one at a time.
+
+The dashboard's **Updates** page does the same: *Check for updates*, then *Update* next to an
+app, or *Apply all routine updates*.
+
+Try a major version in the [sandbox](../sandbox/README.md) first — `make sandbox`
 runs a complete copy of the stack inside its own nested Docker daemon, so nothing it does can
 reach your live containers or volumes.
 
@@ -258,3 +273,13 @@ DHCP reservation.
 libvirt/LXC dnsmasq), `hsctl setup` binds Pi-hole to the LAN IP so they don't clash. Check
 with `sudo ss -tulpn | grep ':53 '`. If the server is on **WiFi**, disable "client/AP
 isolation" on the router or other devices can't reach it.
+
+---
+
+## Reaching the apps away from home
+
+Everything above works on the home network only, and nothing is opened to the internet. To use
+the apps from anywhere, set up **remote access**: a VPN (NetBird) that gives every app its own
+name with a publicly trusted certificate, while the home network keeps working as it is. It is
+opt-in and needs a domain whose DNS is at Cloudflare. Start on the dashboard's **Remote access**
+page, or read [Remote access](remote-access.md).

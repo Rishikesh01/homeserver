@@ -3,13 +3,19 @@
 package web_test
 
 import (
+	"bytes"
 	"fmt"
+	"mime/multipart"
+	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 
+	"github.com/Rishikesh01/homeserver/hsctl/internal/config"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/docker"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/envfile"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/fsutil"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/itest"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/registry"
@@ -292,4 +298,262 @@ func TestBackupPages(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestRemote drives the Remote access page: tokens are checked and stored without ever reaching a
+// job's arguments, the forms only start hsctl with values of a plain shape, and the old control
+// plane is deleted only when its name is typed.
+func TestRemote(t *testing.T) {
+	itest.Hsctl(t)
+	itest.NeedDocker(t)
+	repo := configured(t)
+	d := newDash(t, repo, nil)
+	d.login()
+
+	_, body := d.get("/admin/remote")
+	for _, want := range []string{"<title>Remote access</title>", "not set up", "On a VPS", "On this server", "NetBird Cloud",
+		"Cloudflare API token", "AWS Lightsail keys", "DigitalOcean keys", "https://10.0.0.5", "Frankfurt (eu-central-1)", "Frankfurt (fra1)",
+		`name="key.DIGITALOCEAN_TOKEN"`, "Add a provider of your own", "comes with hsctl"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the page lacks %q", want)
+		}
+	}
+	for _, notYet := range []string{"Move the control plane", "Delete the old control plane", "Undo the move"} {
+		if strings.Contains(body, notYet) {
+			t.Errorf("the page offers %q before anything is set up", notYet)
+		}
+	}
+
+	t.Run("tokens", func(t *testing.T) {
+		cf := "0123456789abcdefghijABCDEFGHIJ0123456789"
+		secret := "wJalrXUtnFEMI/" + "K7MDENG/bPxRfiCYEXAMPLEKEY"
+		for _, c := range []struct {
+			name    string
+			form    url.Values
+			wantErr string
+		}{
+			{"empty", url.Values{"kind": {"cloudflare"}, "value": {" "}}, "the box was empty"},
+			{"wrong shape", url.Values{"kind": {"cloudflare"}, "value": {"nope"}}, "Cloudflare"},
+			{"unknown kind", url.Values{"kind": {"github"}, "value": {"x"}}, "unknown token"},
+			{"half an AWS key", url.Values{"kind": {"provider"}, "provider": {"aws"}, "key.AWS_ACCESS_KEY_ID": {"AKIA" + "ABCDEFGHIJKLMNOP"}, "key.AWS_SECRET_ACCESS_KEY": {"short"}},
+				"look like AWS Lightsail&#39;s secret access key"},
+			{"a provider that isn't there", url.Values{"kind": {"provider"}, "provider": {"moon"}, "key.X": {"y"}}, "no VPS provider"},
+			{"cloudflare", url.Values{"kind": {"cloudflare"}, "value": {cf}}, ""},
+			{"aws", url.Values{"kind": {"provider"}, "provider": {"aws"}, "key.AWS_ACCESS_KEY_ID": {"AKIA" + "ABCDEFGHIJKLMNOP"}, "key.AWS_SECRET_ACCESS_KEY": {secret}}, ""},
+		} {
+			resp, _ := d.post("/admin/remote/token", c.form)
+			if resp.StatusCode != 303 {
+				t.Fatalf("%s: %d", c.name, resp.StatusCode)
+			}
+			_, page := d.get("/admin/remote")
+			switch {
+			case c.wantErr != "" && !strings.Contains(page, c.wantErr):
+				t.Errorf("%s: the page doesn't say %q", c.name, c.wantErr)
+			case c.wantErr == "" && !strings.Contains(page, "It isn&#39;t shown again"):
+				t.Errorf("%s: not confirmed as saved", c.name)
+			}
+			if strings.Contains(page, cf) || strings.Contains(page, secret) {
+				t.Fatalf("%s: the page shows a stored token", c.name)
+			}
+		}
+		kv, err := envfile.Read(repo.Path("infra", ".env"))
+		if err != nil || kv["CLOUDFLARE_API_TOKEN"] != cf || kv["AWS_SECRET_ACCESS_KEY"] != "" {
+			t.Errorf("infra/.env = %v, %v", kv, err)
+		}
+		if kv, err := envfile.Read(repo.Path("infra", "state", "aws", "keys.env")); err != nil || kv["AWS_SECRET_ACCESS_KEY"] != secret {
+			t.Errorf("the AWS keys = %v, %v", kv, err)
+		}
+		if _, page := d.get("/admin/remote"); !strings.Contains(page, `AWS Lightsail keys <span class="tag ok">stored</span>`) ||
+			!strings.Contains(page, `DigitalOcean keys <span class="tag bad">missing</span>`) {
+			t.Error("the page doesn't show which provider's keys are stored")
+		}
+		if resp, _ := d.get("/admin/remote/token"); resp.StatusCode != 303 {
+			t.Errorf("GET = %d, want a redirect back to the page", resp.StatusCode)
+		}
+	})
+
+	t.Run("a provider of your own", func(t *testing.T) {
+		upload := func(name string, files map[string]string) string {
+			var buf bytes.Buffer
+			mw := multipart.NewWriter(&buf)
+			_ = mw.WriteField("name", name)
+			for n, content := range files {
+				// As a browser sends a picked folder's files: with the folder in front.
+				fw, _ := mw.CreateFormFile("files", "myprovider/"+n)
+				_, _ = fw.Write([]byte(content))
+			}
+			mw.Close()
+			req, _ := http.NewRequest("POST", d.url+"/admin/remote/provider/add", &buf)
+			req.Header.Set("Content-Type", mw.FormDataContentType())
+			resp, err := d.c.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != 303 {
+				t.Fatalf("add %s = %d", name, resp.StatusCode)
+			}
+			_, page := d.get("/admin/remote")
+			return page
+		}
+		manifest := `{"name": "Hetzner Cloud", "summary": "A small cloud server.", "cost": "About 5 EUR a month",
+  "keys": [{"env": "HCLOUD_TOKEN", "label": "API token"}], "regions": [{"id": "fsn1", "name": "Falkenstein"}],
+  "plans": [{"id": "cx22"}], "server": "hcloud_server"}`
+		tf := `terraform {
+  backend "local" {}
+}
+variable "region" {}
+variable "plan" {}
+variable "name" {}
+variable "ssh_public_key" {}
+variable "ssh_from" {}
+resource "hcloud_server" "control_plane" {}
+output "ipv4" { value = "203.0.113.9" }
+output "ssh_user" { value = "root" }
+output "name" { value = var.name }
+`
+		for _, c := range []struct {
+			name, id string
+			files    map[string]string
+			want     string
+		}{
+			{"no Terraform", "hetzner", map[string]string{"provider.json": manifest}, "needs at least provider.json and main.tf"},
+			{"code without the contract", "hetzner", map[string]string{"provider.json": manifest, "main.tf": "# empty"}, "declares no variable &#34;region&#34;"},
+			{"a name that's taken", "aws", map[string]string{"provider.json": manifest, "main.tf": tf}, "comes with hsctl"},
+			{"a bad name", "../x", map[string]string{"provider.json": manifest, "main.tf": tf}, "a provider&#39;s name is"},
+		} {
+			if page := upload(c.id, c.files); !strings.Contains(page, "Not added") || !strings.Contains(page, c.want) {
+				t.Errorf("%s: the page doesn't say %q", c.name, c.want)
+			}
+		}
+		page := upload("hetzner", map[string]string{"provider.json": manifest, "main.tf": tf, "launch.sh": "#!/bin/sh\n"})
+		for _, want := range []string{"Added Hetzner Cloud", "<b>Hetzner Cloud</b> <code>hetzner</code>", `name="key.HCLOUD_TOKEN"`, "Falkenstein (fsn1)",
+			`name="provider" value="hetzner"`, "About 5 EUR a month"} {
+			if !strings.Contains(page, want) {
+				t.Errorf("after adding, the page lacks %q", want)
+			}
+		}
+		if fi, err := os.Stat(repo.Path("infra", "providers", "hetzner", "launch.sh")); err != nil || fi.Mode().Perm() != 0755 {
+			t.Errorf("the provider's files weren't installed: %v", err)
+		}
+		// Its keys are stored like any provider's.
+		d.post("/admin/remote/token", url.Values{"kind": {"provider"}, "provider": {"hetzner"}, "key.HCLOUD_TOKEN": {"hc-secret-token"}})
+		if kv, _ := envfile.Read(repo.Path("infra", "state", "hetzner", "keys.env")); kv["HCLOUD_TOKEN"] != "hc-secret-token" {
+			t.Errorf("the added provider's keys = %v", kv)
+		}
+		// The ones that come with hsctl can't be removed; your own can, keys included.
+		d.post("/admin/remote/provider/remove", url.Values{"provider": {"aws"}})
+		if _, page := d.get("/admin/remote"); !strings.Contains(page, "Not removed") || !fsutil.Exists(repo.Path("infra", "providers", "aws", "main.tf")) {
+			t.Error("aws was removed, or the refusal isn't shown")
+		}
+		d.post("/admin/remote/provider/remove", url.Values{"provider": {"hetzner"}})
+		_, page = d.get("/admin/remote")
+		if !strings.Contains(page, "Removed the provider hetzner") || fsutil.Exists(repo.Path("infra", "providers", "hetzner")) ||
+			fsutil.Exists(repo.Path("infra", "state", "hetzner", "keys.env")) {
+			t.Error("the added provider wasn't removed with its keys")
+		}
+	})
+
+	t.Run("forms that don't start anything", func(t *testing.T) {
+		for _, c := range []struct {
+			name, path string
+			form       url.Values
+			want       int
+		}{
+			{"no choice", "/admin/remote/setup", url.Values{"app_domain": {"home.example.com"}}, 400},
+			{"unknown choice", "/admin/remote/setup", url.Values{"on": {"moon"}}, 400},
+			{"a flag as a value", "/admin/remote/setup", url.Values{"on": {"cloud"}, "app_domain": {"--rebuild"}}, 400},
+			{"two words as a value", "/admin/remote/setup", url.Values{"on": {"vps"}, "app_domain": {"home.example.com"}, "domain": {"a.example.com --confirm x"}}, 400},
+			{"move nowhere", "/admin/remote/move", url.Values{"to": {"cloud"}}, 400},
+			{"move with a bad region", "/admin/remote/move", url.Values{"to": {"vps"}, "region": {"eu central"}}, 400},
+			{"nothing old to delete", "/admin/remote/remove-old", url.Values{"confirm": {"homeserver"}}, 409},
+		} {
+			if resp, body := d.post(c.path, c.form); resp.StatusCode != c.want {
+				t.Errorf("%s: %d %s, want %d", c.name, resp.StatusCode, body, c.want)
+			}
+		}
+		if busy := d.lock.Busy(); busy != "" {
+			t.Errorf("a refused form started something: %s", busy)
+		}
+	})
+
+	t.Run("setup runs hsctl with the form's choices", func(t *testing.T) {
+		// NetBird Cloud without its token: hsctl gets as far as saying what's missing, which shows
+		// the form's values arrived as the right flags — and that a field of another choice (the
+		// region) wasn't passed along.
+		st := d.waitJob(d.startJob("/admin/remote/setup", url.Values{"on": {"cloud"}, "app_domain": {"home.example.com"},
+			"url": {"https://api.netbird.io"}, "region": {"eu-central-1"}, "domain": {"netbird.example.com"}}))
+		if st.OK {
+			t.Fatalf("setup without a NetBird token succeeded:\n%s", st.Out)
+		}
+		for _, want := range []string{"$ hsctl controlplane setup --on cloud --app-domain home.example.com --url https://api.netbird.io\n", "a NetBird access token"} {
+			if !strings.Contains(st.Out, want) {
+				t.Errorf("the job's output lacks %q:\n%s", want, st.Out)
+			}
+		}
+		c := config.NewStore(repo, config.LocalHost{}).Load()
+		if c.ControlPlane != "cloud" || c.AppDomain != "home.example.com" || c.VPN {
+			t.Errorf("settings = %+v", c)
+		}
+		_, page := d.get("/admin/remote")
+		for _, want := range []string{"runs at NetBird Cloud", "https://api.netbird.io", "not joined", "Rejoin this server to the VPN"} {
+			if !strings.Contains(page, want) {
+				t.Errorf("the page lacks %q", want)
+			}
+		}
+		if strings.Contains(page, "Move the control plane") {
+			t.Error("NetBird Cloud can't be moved, but the page offers it")
+		}
+	})
+
+	t.Run("moving and deleting the old place", func(t *testing.T) {
+		// As after a move from this server to a VPS.
+		store := config.NewStore(repo, config.LocalHost{})
+		c := store.Load()
+		c.ControlPlane, c.NetBirdDomain, c.DNSZone, c.VPSRegion = "vps", "netbird.example.com", "example.com", "eu-west-1"
+		if err := store.Save(c); err != nil {
+			t.Fatal(err)
+		}
+		itest.WriteFile(t, repo.Root, "infra/state/access.json", `{"servers":{"aws":{"ip":"203.0.113.7"}},"previous":"homeserver","moved_at":"2026-12-01T10:00:00Z"}`)
+		_, page := d.get("/admin/remote")
+		for _, want := range []string{"runs on a VPS", "203.0.113.7", "Move to this server", "Undo the move", "Delete the old control plane",
+			"Type <code>homeserver</code>", `value="eu-west-1" selected`, "https://netbird-admin.home.example.com",
+			"as it was at the move (1 Dec 2026, ", `value="digitalocean" form="setup" disabled`, "To have it at another, use <b>Move the control plane</b>"} {
+			if !strings.Contains(page, want) {
+				t.Errorf("the page lacks %q", want)
+			}
+		}
+		if strings.Contains(page, "Move to a VPS") {
+			t.Error("it's on a VPS already, but the page offers moving it to one")
+		}
+		for _, wrong := range []string{"", "vps", "homeserver-netbird", "HOMESERVER"} {
+			if resp, _ := d.post("/admin/remote/remove-old", url.Values{"confirm": {wrong}}); resp.StatusCode != 403 {
+				t.Errorf("remove-old confirmed with %q = %d, want 403", wrong, resp.StatusCode)
+			}
+		}
+		// With the name, hsctl is run with exactly it. (Here there's no stopped bundle to delete,
+		// so compose has nothing to do; the state is what shows it went through.)
+		st := d.waitJob(d.startJob("/admin/remote/remove-old", url.Values{"confirm": {"homeserver"}}))
+		if !strings.Contains(st.Out, "$ hsctl controlplane remove-old --confirm homeserver\n") {
+			t.Errorf("the job:\n%s", st.Out)
+		}
+		// A move asks hsctl, which refuses here for want of tokens it can use: nothing is created.
+		st = d.waitJob(d.startJob("/admin/remote/move", url.Values{"to": {"homeserver"}, "region": {"eu-west-1"}}))
+		if st.OK || !strings.Contains(st.Out, "$ hsctl controlplane move --to homeserver\n") {
+			t.Errorf("the move job (ok=%v):\n%s", st.OK, st.Out)
+		}
+	})
+
+	t.Run("the Command Center lists the remote access commands", func(t *testing.T) {
+		_, page := d.get("/admin/commands")
+		for _, want := range []string{"<h3>Remote access</h3>", "Check the app names", "Undo the last move", "Stop serving the app names"} {
+			if !strings.Contains(page, want) {
+				t.Errorf("the Command Center lacks %q", want)
+			}
+		}
+		st := d.waitJob(d.startJob("/admin/run", url.Values{"slug": {"controlplane-status"}}))
+		if !st.OK || !strings.Contains(st.Out, "The NetBird control plane runs on a VPS.") {
+			t.Errorf("controlplane status (ok=%v):\n%s", st.OK, st.Out)
+		}
+	})
 }

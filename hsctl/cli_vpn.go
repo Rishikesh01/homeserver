@@ -24,7 +24,12 @@ func (a *app) vpnCmd() *cobra.Command {
 		Args: cobra.NoArgs, RunE: a.inRepo(a.locked("vpn disable", 0, func(*cobra.Command, []string) error { return a.vpn.Disable() }))}
 	check := &cobra.Command{Use: "status", Short: "Check every VPN name: a public-CA certificate, and kept out of public DNS",
 		Args: cobra.NoArgs, RunE: a.inRepo(status)}
-	cmd.AddCommand(enable, disable, check)
+	join := &cobra.Command{Use: "join", Short: "Give this server a new place on the VPN (after its client lost its identity or was removed in NetBird)",
+		Args: cobra.NoArgs, RunE: a.inRepo(a.locked("vpn join", 0, func(c *cobra.Command, _ []string) error {
+			return a.confirmed(c, a.access.Rejoin)
+		}))}
+	join.Flags().String("confirm", "", "the name to type for a step that deletes or replaces something")
+	cmd.AddCommand(enable, disable, check, join)
 	return cmd
 }
 

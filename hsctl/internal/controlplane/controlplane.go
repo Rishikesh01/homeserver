@@ -76,7 +76,7 @@ func (o Options) Validate() error {
 // Config renders the combined server's config.yaml. It holds no secrets (those are in .env).
 func Config(o Options) string {
 	return fmt.Sprintf(`# NetBird's server, written by hsctl from the install's settings: change those (hsctl
-# controlplane install rewrites this file), not this. The secrets are in .env.
+# controlplane setup rewrites this file), not this. The secrets are in .env.
 server:
   listenAddress: ":80"
   exposedAddress: "https://%[1]s:443"
