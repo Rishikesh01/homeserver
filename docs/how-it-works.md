@@ -33,22 +33,26 @@ what was tested. Moving to a newer release is described in
 
 ```mermaid
 flowchart LR
-    dev["Phone or laptop<br>trusts the server's CA"]
+    dev["Phone or laptop"]
     subgraph server["Home server"]
-        caddy["Caddy<br>443 and 8443 to 8448"]
-        ui["hsctl ui<br>host process, root"]
+        caddy["Caddy"]
+        ui["hsctl ui"]
         subgraph edge["homeserver-edge, an internal Docker network"]
             vw["vaultwarden"]
             nc["nextcloud-app"]
             ph["pihole"]
-            tools["stirling-pdf, it-tools, imagetools"]
+            st["stirling-pdf"]
+            it["it-tools"]
+            im["imagetools"]
         end
     end
     dev -- "HTTPS" --> caddy
     caddy --> vw
     caddy --> nc
     caddy --> ph
-    caddy --> tools
+    caddy --> st
+    caddy --> it
+    caddy --> im
     caddy -- "host.docker.internal" --> ui
 ```
 
@@ -75,12 +79,12 @@ Remote access adds a second way in beside the first. Nothing above changes.
 
 ```mermaid
 flowchart LR
-    dev["Phone or laptop<br>NetBird app"]
-    cp["NetBird control plane<br>this server, a VPS, or NetBird Cloud"]
+    dev["Phone or laptop"]
+    cp["NetBird control plane"]
     subgraph server["Home server"]
-        nb["netbird-client<br>VPN address 100.x.y.z"]
-        caddy["Caddy<br>*.home.example.com on 443<br>public certificate"]
-        apps["apps and dashboard"]
+        nb["netbird-client"]
+        caddy["Caddy"]
+        apps["Apps"]
     end
     dev -. "sign-in, keys, DNS" .-> cp
     nb -. "sign-in, keys" .-> cp
