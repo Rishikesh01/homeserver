@@ -141,9 +141,12 @@ and every [restore](restore.md) works on it.
 - **If the server can't be reached**, the backup still saves everything else, but ends with
   an error that says the app is NOT freshly backed up. The snapshot then holds that app as
   of the last backup that reached it, and no old snapshot is pruned.
-- **If the data arrives but can't be put into the copy at home** (a full disk, say), no
-  snapshot is taken at all: that copy is then part old, part new. The earlier snapshots
-  stay, and the next backup fills the copy again.
+- **If the data arrives but can't be put into the copy at home** (a full disk, say), that
+  copy is part old, part new, and the app is left out of the snapshot until a backup fills
+  the copy again. The backup ends with an error that says so. Everything else is saved, the
+  earlier snapshots hold the app, and no old snapshot is pruned.
+- **If Vaultwarden can't be started again on its server** after its one-second stop, its
+  data is still saved and the backup ends with an error that says it is down there.
 - Deleting the copy at home with `apps remove-old` frees the space only until the next
   backup, which fetches the data again.
 
@@ -151,7 +154,16 @@ and every [restore](restore.md) works on it.
 
 `--snapshot ID` restores an older snapshot instead of the app as it is now. The app then
 keeps running until it answers at the new place, and whatever changed since that snapshot
-is not moved. It stays in the old copy.
+is not moved. Where that newer data stays depends on where the app runs:
+
+- **From the homeserver**, it is in the backup the move takes first, for as long as your
+  retention keeps that snapshot. The old copy at home has it too, but only until the next
+  backup, which replaces that copy with the app's data from the other server.
+- **From another server**, no backup is taken. It stays only in the old copy on that
+  server, and `apps remove-old` deletes it for good.
+
+`--latest` is for bringing an app back from another server as the newest snapshot has it.
+For an app that runs on the homeserver it is refused: name the snapshot.
 
 The backup a move takes never prunes old snapshots, so the one you chose can't be dropped
 by the retention policy on the way. The nightly backup prunes as usual.

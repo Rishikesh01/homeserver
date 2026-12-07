@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -90,6 +91,9 @@ func (s *Service) Move(o MoveOptions) error {
 		return fmt.Errorf("remote access isn't set up, so %s couldn't be reached anywhere but here — set it up first: hsctl controlplane setup", app)
 	case o.Snapshot != "" && o.Latest:
 		return errors.New("--snapshot names the snapshot to restore and --latest means the newest: give one of them")
+	case o.Latest && from == Home:
+		return fmt.Errorf("--latest brings an app back from another server as the newest snapshot has it; %s runs here, and a move "+
+			"from here takes a backup of it as it is now. For older data name the snapshot: --snapshot <id> (hsctl backup list)", app)
 	case o.SourceGone && from == Home:
 		return errors.New("--source-gone is for an app on a server that can't be reached any more; this one runs here")
 	case o.SourceGone && o.Snapshot == "" && !o.Latest:
@@ -150,6 +154,13 @@ func (s *Service) Move(o MoveOptions) error {
 			return err
 		}
 		want = backup.AppVolumes(all, app)
+	} else if to == Home {
+		// Its server is gone, so it can't say which volumes it has. The copy on this box can: a
+		// snapshot that lacks them — one taken while that copy was incomplete leaves the app out
+		// — must be refused, not "restored" into an app that starts on whatever is here.
+		if all, err := dst.allVolumes(app); err == nil {
+			want = backup.AppVolumes(all, app)
+		}
 	}
 	// The app's name has to be able to follow it: a token or a place on the VPN that's missing
 	// is said now, not after the app has been stopped and copied.
@@ -202,7 +213,14 @@ func (s *Service) Move(o MoveOptions) error {
 			return nothing(fmt.Errorf("the backup before the move failed, so nothing was moved: %w", err))
 		}
 		s.say("%s moves as it was in snapshot %s (%s): anything written to it since then is NOT part of this move.", app, snap.Short, when(snap))
-		s.say("It stays in the copy kept on this server, and in the backup just taken.")
+		kept := "the backup just taken"
+		if snaps, err := s.Backup.SnapshotList(); err == nil {
+			if last, err := backup.FindSnapshot(snaps, ""); err == nil {
+				kept = "the backup just taken, snapshot " + last.Short
+			}
+		}
+		s.say("That is in %s, for as long as your retention keeps it. The copy kept on this server has it too, but only", kept)
+		s.say("until the next backup, which replaces that copy with %s's data from %s.", app, placeWords(to))
 	default:
 		s.say("No backup is taken: %s comes from %s as it was in snapshot %s (%s);", app, from, snap.Short, when(snap))
 		s.say("anything that changed on %s since then is NOT part of this move. It stays in the copy kept there.", from)
@@ -217,6 +235,9 @@ func (s *Service) Move(o MoveOptions) error {
 	}
 	plan, err := backup.PlanApp(app, scratch, want)
 	if err != nil {
+		if o.Latest {
+			err = fmt.Errorf("%w\nThe newest snapshot isn't always one that holds the app: pick an older one with --snapshot <id> (hsctl backup list)", err)
+		}
 		return nothing(fmt.Errorf("snapshot %s can't be used for %s: %w", snap.Short, app, err))
 	}
 	size, err := plan.Size()
@@ -312,6 +333,18 @@ func (s *Service) Move(o MoveOptions) error {
 			return undo(s.nameBack(err, app, from, to))
 		}
 	}
+	if from == Home {
+		// The copy left here is at rest, its database inside its volume. One staged by a backup
+		// while the app still ran is older than that: in the next snapshot beside the volume — the
+		// app's server out of reach that night — a restore would lay it over the newer one.
+		staging := s.Repo.Path(paths.Staging)
+		switch app {
+		case layout.Vaultwarden:
+			_ = os.RemoveAll(filepath.Join(staging, layout.Vaultwarden))
+		case layout.NextcloudFolder:
+			_ = os.Remove(filepath.Join(staging, backup.NextcloudDumpFile))
+		}
+	}
 	moved := App{On: to, Previous: from, MovedAt: s.Now().Format(time.RFC3339), Snapshot: snap.ID}
 	if src == nil {
 		moved.Previous = "" // the server is gone, and the copy on it with it
@@ -325,6 +358,12 @@ func (s *Service) Move(o MoveOptions) error {
 	}
 	if err := s.saveState(st); err != nil {
 		return fmt.Errorf("%s now runs on %s and is stopped on %s, but recording that failed: %w", app, placeWords(to), placeWords(from), err)
+	}
+	if to == Home {
+		// Whatever a broken-off fetch left marked incomplete here is settled: the volumes on this
+		// box were just filled from the snapshot. (A move between two other servers doesn't touch
+		// the copy here, and must leave its mark.)
+		_ = os.Remove(backup.IncompleteMark(s.Repo, app))
 	}
 	if s.Publish != nil && from != Home {
 		// Also for a server that's gone: its place on the VPN and its key go, even if nothing on

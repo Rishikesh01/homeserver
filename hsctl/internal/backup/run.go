@@ -218,6 +218,35 @@ func (s *Service) RunKeepingAll() error { return s.run(false) }
 // that failed part-way: they hold neither the old data nor the new.
 var ErrCopyBroken = errors.New("the copy on this server is incomplete")
 
+// IncompleteMark is the file that says an away app's volumes on this box are being replaced, or
+// were when that broke off. Fetch makes it before it touches them and removes it when they are
+// whole again. While it's there the backup leaves those volumes out of its snapshot: part old,
+// part new, they'd pass for the app's last good data — also on a later night when the app's
+// server can't even be reached.
+func IncompleteMark(repo paths.Repo, app string) string {
+	return repo.Path(paths.Backups, "incomplete-"+app)
+}
+
+// FetchWarning is a Fetch that brought the app's data whole but left something wrong behind it
+// (the app not running again on its server): the snapshot is good, and the backup still ends
+// with a problem, so that it is noticed.
+//
+// Err is what else went wrong, when the data did not come whole: the warning rides along with
+// that failure and is never lost for it.
+type FetchWarning struct {
+	Msg string
+	Err error
+}
+
+func (e *FetchWarning) Error() string {
+	if e.Err != nil {
+		return e.Err.Error() + "\n" + e.Msg
+	}
+	return e.Msg
+}
+
+func (e *FetchWarning) Unwrap() error { return e.Err }
+
 func (s *Service) run(prune bool) error {
 	cfg, err := s.preflight()
 	if err != nil {
@@ -245,10 +274,7 @@ func (s *Service) run(prune bool) error {
 	// the snapshot then takes like any other.
 	away := s.Away()
 	var problems []string // things that went wrong but still left a usable snapshot
-	stale, err := s.fetchAway(away, staging, &problems)
-	if err != nil {
-		return err
-	}
+	stale, incomplete := s.fetchAway(away, staging, &problems)
 	// (Away, Nextcloud's dump is the one fetched from its server — or none, when it's stopped there.)
 	if away[layout.NextcloudFolder] == "" {
 		if err := s.dumpNextcloudDB(staging); err != nil {
@@ -278,6 +304,11 @@ func (s *Service) run(prune bool) error {
 		return fmt.Errorf("no stack data volumes found — is the stack up (hsctl status)? " +
 			"refusing to take an empty backup that would then prune your good snapshots")
 	}
+	// An away app whose copy here is incomplete stays out of this snapshot.
+	for _, app := range incomplete {
+		skip := AppVolumes(vols, app)
+		vols = slices.DeleteFunc(vols, func(v string) bool { return slices.Contains(skip, v) })
+	}
 	fmt.Fprintf(s.Out, "volumes to back up (%d): %s\n", len(vols), strings.Join(vols, " "))
 	var targets []string
 	for _, v := range vols {
@@ -306,8 +337,8 @@ func (s *Service) run(prune bool) error {
 		// Exclude the live (torn) DB from the volume backup; the consistent copy is in staging.
 		args = append(args, "--exclude", vwExclude)
 	}
-	if nbExclude != "" {
-		args = append(args, "--exclude", nbExclude)
+	for _, glob := range nbExclude {
+		args = append(args, "--exclude", glob)
 	}
 	if err := s.Restic.Run(cfg.Repo, append(args, targets...)...); err != nil {
 		var ee *exec.ExitError
@@ -365,10 +396,11 @@ func (e *ProblemsError) Error() string {
 // snapshot still takes the volumes it has on this box — its data as of the last backup that
 // reached it — and whatever of it is in staging from then stays there with them.
 //
-// One failure is not survivable: a fetch that broke off while it replaced those volumes
-// (ErrCopyBroken). They are then part old, part new, and a snapshot of them would pass for the
-// app's last good data. No snapshot is taken; the next run that reaches the app fills them again.
-func (s *Service) fetchAway(away map[string]string, staging string, problems *[]string) (stale []string, err error) {
+// incomplete are those of them whose volumes here were being replaced when a fetch broke off, now
+// or on an earlier night (IncompleteMark): part old, part new, they are left out of the snapshot,
+// which says so. The other apps are backed up as ever, and the next fetch that goes through
+// fills the volumes again.
+func (s *Service) fetchAway(away map[string]string, staging string, problems *[]string) (stale, incomplete []string) {
 	for _, app := range layout.Apps() {
 		place := away[app]
 		if place == "" {
@@ -388,10 +420,23 @@ func (s *Service) fetchAway(away map[string]string, staging string, problems *[]
 		}
 		fmt.Fprintf(s.Out, "== %s runs on %s: fetching its data ==\n", app, place)
 		if err := s.Fetch(app, staging); err != nil {
-			if errors.Is(err, ErrCopyBroken) {
-				return nil, fmt.Errorf("NO snapshot was taken: %s's data came from %s, but putting it into this server's volumes "+
-					"failed part-way, so they hold neither the old copy nor the new one (%w). The earlier snapshots are "+
-					"untouched. Fix what stopped it (a full disk?) and run the backup again", app, place, err)
+			var warn *FetchWarning
+			if errors.As(err, &warn) {
+				// (Fetch has said it once already, when it happened.)
+				*problems = append(*problems, warn.Msg)
+				if err = warn.Err; err == nil {
+					continue
+				}
+			}
+			if fsutil.Exists(IncompleteMark(s.Repo, app)) {
+				msg := fmt.Sprintf("%s (on %s) is NOT in this snapshot: the copy of its data on this server is incomplete — replacing it "+
+					"with the data from %s broke off part-way, now or in an earlier backup — and this time: %s. An incomplete copy is "+
+					"left out rather than saved as the app's data; the earlier snapshots hold it. Fix what stopped it (a full disk?); "+
+					"the next backup that reaches %s fills the copy again", app, place, place, FirstLine(err.Error()), place)
+				fmt.Fprintln(s.Err, msg)
+				*problems = append(*problems, msg)
+				stale, incomplete = append(stale, app), append(incomplete, app)
+				continue
 			}
 			msg := fmt.Sprintf("%s (on %s) is NOT freshly backed up: its data couldn't be fetched (%s). This snapshot has it as of the "+
 				"last backup that reached it. If %s is gone for good: sudo hsctl apps move %s --to homeserver --source-gone --latest",
@@ -401,7 +446,7 @@ func (s *Service) fetchAway(away map[string]string, staging string, problems *[]
 			stale = append(stale, app)
 		}
 	}
-	return stale, nil
+	return stale, incomplete
 }
 
 // NetBirdStaging is the folder in staging that holds the control plane's databases.
@@ -418,24 +463,24 @@ const NetBirdStaging = "netbird"
 // Best-effort, like stageVaultwardenDB: with the control plane elsewhere or stopped (its volume is
 // then at rest), or when a step fails, nothing is staged and it returns "" — the backup takes the
 // live volume whole. Put lays the staged files over the volume.
-func (s *Service) stageNetBirdDB(staging string) (exclude string) {
+func (s *Service) stageNetBirdDB(staging string) (exclude []string) {
 	// Last run's copy goes first, whatever happens next: laid over a newer volume it would undo it.
 	dest := filepath.Join(staging, NetBirdStaging)
 	if err := os.RemoveAll(dest); err != nil {
 		fmt.Fprintln(s.Err, "netbird: clearing staging dir:", err)
-		return ""
+		return nil
 	}
 	svc := layout.NetBirdServer
 	if s.Docker.ContainerState(svc) != "running" {
-		return ""
+		return nil
 	}
 	mp, err := s.Docker.VolumeMountpoint(layout.NetBirdVolume)
 	if err != nil {
-		return "" // a container of that name that isn't the bundle's
+		return nil // a container of that name that isn't the bundle's
 	}
 	if err := fsutil.MkdirAllOwned(dest, 0700); err != nil {
 		fmt.Fprintln(s.Err, "netbird: staging mkdir:", err)
-		return ""
+		return nil
 	}
 	restart := func() error {
 		_, err := s.Docker.Output(s.Repo.Root, "start", svc)
@@ -446,7 +491,7 @@ func (s *Service) stageNetBirdDB(staging string) (exclude string) {
 		closeWindow()
 		_ = os.RemoveAll(dest)
 		fmt.Fprintf(s.Err, "netbird: stop failed, backing up its live volume as-is: %v\n", err)
-		return ""
+		return nil
 	}
 	// Always, even if the copy fails: the VPN's control plane is never left down.
 	defer func() {
@@ -455,26 +500,32 @@ func (s *Service) stageNetBirdDB(staging string) (exclude string) {
 		}
 		closeWindow()
 	}()
-	glob := filepath.Join(mp, netBirdDBGlob)
-	files, _ := filepath.Glob(glob)
+	var files []string
+	for _, name := range netBirdDBs {
+		glob := filepath.Join(mp, name+"*")
+		found, _ := filepath.Glob(glob)
+		files, exclude = append(files, found...), append(exclude, glob)
+	}
 	if len(files) == 0 {
 		_ = os.RemoveAll(dest)
-		return ""
+		return nil
 	}
 	for _, f := range files {
 		if err := fsutil.CopyFile(f, filepath.Join(dest, filepath.Base(f)), s.Err); err != nil {
 			_ = os.RemoveAll(dest)
 			fmt.Fprintln(s.Err, "netbird: copying its databases to staging failed, backing up its live volume as-is:", err)
-			return ""
+			return nil
 		}
 	}
 	fmt.Fprintf(s.Out, "netbird: copied its %d database file(s) while the control plane was stopped for a moment\n", len(files))
-	return glob
+	return exclude
 }
 
-// netBirdDBGlob matches the SQLite files in the control plane's volume, journals included
-// (store.db, store.db-wal, idp.db, …). What else is there is downloaded reference data.
-const netBirdDBGlob = "*.db*"
+// netBirdDBs are the SQLite databases the control plane writes (each with its journals: store.db,
+// store.db-wal, …): the devices and their keys, the logins, the event and access logs. What else
+// is in its volume is reference data it downloads — the GeoNames database is tens of megabytes,
+// and copying that too would stretch the stop.
+var netBirdDBs = []string{"store.db", "idp.db", "events.db", "access_logs.db"}
 
 // Replicate copies every snapshot the off-site replica doesn't have yet.
 func (s *Service) Replicate() error {
