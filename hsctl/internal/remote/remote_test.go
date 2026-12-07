@@ -170,7 +170,7 @@ func TestSSH(t *testing.T) {
 	defer h.Close()
 
 	// The pinned key says which of the machine's keys it is: that's the one to compare there.
-	if fp, kind := keys.Pinned("127.0.0.1"); !strings.HasPrefix(fp, "SHA256:") || kind != "ed25519" {
+	if fp, kind := keys.Pinned(srv.addr); !strings.HasPrefix(fp, "SHA256:") || kind != "ed25519" {
 		t.Errorf("the pinned host key = %q, a %q key; the server's is an ed25519 one", fp, kind)
 	}
 
@@ -272,21 +272,42 @@ func TestSSH(t *testing.T) {
 	})
 
 	t.Run("another server at the same address is refused", func(t *testing.T) {
-		// The pinned key is for srv; pretend a different machine now answers there.
+		// Another machine behind the same address, on another port, is pinned by itself: it
+		// neither clashes with srv's key nor replaces it.
+		other := startServer(t, pub)
+		h2 := &remote.SSH{Addr: other.addr, User: "admin", Base: "homeserver", Keys: keys}
+		if err := h2.Connect(5 * time.Second); err != nil {
+			t.Fatalf("Connect to a second server at the same address, another port: %v", err)
+		}
+		h2.Close()
+		first, _ := keys.Pinned(srv.addr)
+		second, _ := keys.Pinned(other.addr)
+		if first == "" || second == "" || first == second {
+			t.Fatalf("the two servers' pinned keys: %q and %q", first, second)
+		}
+		// A different machine answering where other was is refused, until its pin is forgotten.
 		pin, _ := filepath.Glob(filepath.Join(keys.Dir, "host-*.pub"))
-		if len(pin) != 1 {
+		if len(pin) != 2 {
 			t.Fatalf("pinned host keys: %v", pin)
 		}
-		other := startServer(t, pub)
-		otherHost, _, _ := net.SplitHostPort(other.addr)
-		_ = otherHost // same host (127.0.0.1): the pin is per address, so it applies
-		h2 := &remote.SSH{Addr: other.addr, User: "admin", Base: "homeserver", Keys: keys}
+		_, port, _ := net.SplitHostPort(other.addr)
+		otherPin := filepath.Join(keys.Dir, "host-127.0.0.1_port"+port+".pub")
+		srvPin, err := os.ReadFile(strings.Replace(otherPin, "_port"+port, "_port"+portOf(srv.addr), 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(otherPin, srvPin, 0600); err != nil {
+			t.Fatal(err)
+		}
 		if err := h2.Connect(2 * time.Second); err == nil || !strings.Contains(err.Error(), "host key changed") {
 			t.Fatalf("Connect to a different server = %v", err)
 		}
-		keys.Forget("127.0.0.1")
+		keys.Forget(other.addr)
 		if err := h2.Connect(5 * time.Second); err != nil {
 			t.Fatalf("after Forget: %v", err)
+		}
+		if again, _ := keys.Pinned(srv.addr); again != first {
+			t.Fatalf("forgetting one server's key changed the other's: %q, was %q", again, first)
 		}
 		h2.Close()
 	})
@@ -318,4 +339,10 @@ func TestLocal(t *testing.T) {
 	if got := remote.QuoteAll("a b", "it's", "$HOME"); got != `'a b' 'it'\''s' '$HOME'` {
 		t.Errorf("QuoteAll = %s", got)
 	}
+}
+
+// portOf is the port of a host:port address.
+func portOf(addr string) string {
+	_, port, _ := net.SplitHostPort(addr)
+	return port
 }

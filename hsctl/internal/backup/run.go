@@ -137,8 +137,15 @@ func (s *Service) Stats() (string, error) {
 		Raw       float64 `json:"total_uncompressed_size"`
 		Snapshots int     `json:"snapshots_count"`
 	}
-	// restic prints progress lines before the JSON on some versions: the answer is the last line.
-	line := out[strings.LastIndexByte(strings.TrimSpace(out), '\n')+1:]
+	// restic prints progress lines before the JSON on some versions, and a warning on stderr can
+	// follow it: the answer is the last line that is a JSON object.
+	line := ""
+	lines := strings.Split(out, "\n")
+	for i := len(lines) - 1; i >= 0 && line == ""; i-- {
+		if l := strings.TrimSpace(lines[i]); strings.HasPrefix(l, "{") {
+			line = l
+		}
+	}
 	if err := json.Unmarshal([]byte(line), &st); err != nil {
 		return "", fmt.Errorf("reading restic's stats: %w", err)
 	}

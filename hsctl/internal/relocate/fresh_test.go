@@ -149,6 +149,13 @@ func TestBackupFetchesFromTheServer(t *testing.T) {
 		serverHost+"/-: start vaultwarden", serverHost+"/-: exec nextcloud-db pg_dump", "restic backup", "restic forget"); err != nil {
 		t.Error(err)
 	}
+	// The copy at home is data only: nothing of an app that is away is started here, Nextcloud's
+	// Postgres included (the next fetch empties its volume).
+	for _, c := range []string{"vaultwarden", "nextcloud-app", "nextcloud-db"} {
+		if running(w.home, c) {
+			t.Errorf("the backup left %s running at home, where the app no longer runs", c)
+		}
+	}
 	for _, c := range []string{"vaultwarden", "nextcloud-app", "nextcloud-db"} {
 		if !running(nas.state, c) {
 			t.Errorf("%s isn't running on the server after the backup", c)
@@ -445,6 +452,29 @@ func TestUntar(t *testing.T) {
 	}{
 		{"a file above the volume", []tar.Header{{Name: "../evil", Typeflag: tar.TypeReg, Mode: 0644, Uid: me, Gid: os.Getgid()}}, "outside the volume"},
 		{"a hard link to a file outside it", []tar.Header{{Name: "link", Typeflag: tar.TypeLink, Linkname: "../../etc/passwd"}}, "outside the volume"},
+		// A symlink the archive brought is never walked through: as root this would write anywhere.
+		{"a file through a symlink that leaves the volume", []tar.Header{
+			{Name: "./a", Typeflag: tar.TypeSymlink, Linkname: ".."},
+			{Name: "./a/evil", Typeflag: tar.TypeReg, Mode: 0644, Uid: me, Gid: os.Getgid()},
+		}, "outside the volume"},
+		{"a folder through a symlink that leaves the volume", []tar.Header{
+			{Name: "./a", Typeflag: tar.TypeSymlink, Linkname: "../"},
+			{Name: "./a/evil/", Typeflag: tar.TypeDir, Mode: 0755, Uid: me, Gid: os.Getgid()},
+		}, "outside the volume"},
+		{"a hard link through a symlink that leaves the volume", []tar.Header{
+			{Name: "./a", Typeflag: tar.TypeSymlink, Linkname: ".."},
+			{Name: "./f", Typeflag: tar.TypeReg, Mode: 0644, Uid: me, Gid: os.Getgid()},
+			{Name: "./a/evil", Typeflag: tar.TypeLink, Linkname: "./f"},
+		}, "outside the volume"},
+		// A file with a symlink's name replaces the symlink; it isn't written to where that points.
+		{"a file over a symlink", []tar.Header{
+			{Name: "./", Typeflag: tar.TypeDir, Mode: 0750, Uid: me, Gid: os.Getgid()},
+			{Name: "./sub/", Typeflag: tar.TypeDir, Mode: 0700, Uid: me, Gid: os.Getgid()},
+			{Name: "./sub/file", Typeflag: tar.TypeSymlink, Linkname: "../../evil"},
+			{Name: "./sub/file", Typeflag: tar.TypeReg, Mode: 0640, Uid: me, Gid: os.Getgid()},
+			{Name: "./sub/hard", Typeflag: tar.TypeLink, Linkname: "./sub/file"},
+			{Name: "./sym", Typeflag: tar.TypeSymlink, Linkname: "sub/file"},
+		}, ""},
 		{"files, folders and links", []tar.Header{
 			{Name: "./", Typeflag: tar.TypeDir, Mode: 0750, Uid: me, Gid: os.Getgid()},
 			{Name: "./sub/", Typeflag: tar.TypeDir, Mode: 0700, Uid: me, Gid: os.Getgid()},

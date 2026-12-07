@@ -66,8 +66,7 @@ func (k Keys) signer() (ssh.Signer, error) {
 // hostKey pins a server's host key at the first connection and insists on it afterwards. The
 // first connection is to a server hsctl created moments ago at an address the provider returned.
 func (k Keys) hostKey(addr string) ssh.HostKeyCallback {
-	host, _, _ := net.SplitHostPort(addr)
-	path := k.hostKeyPath(host)
+	path := k.hostKeyPath(addr)
 	return func(_ string, _ net.Addr, key ssh.PublicKey) error {
 		got := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))
 		want, err := os.ReadFile(path)
@@ -79,18 +78,19 @@ func (k Keys) hostKey(addr string) ssh.HostKeyCallback {
 		}
 		if strings.TrimSpace(string(want)) != got {
 			return fmt.Errorf("the server at %s isn't the one hsctl set up: its SSH host key changed. "+
-				"If you rebuilt it on purpose, delete %s and try again", host, path)
+				"If you rebuilt it on purpose, delete %s and try again", addr, path)
 		}
 		return nil
 	}
 }
 
-// Pinned returns the fingerprint (SHA256:…) of the host key pinned for host and which of the
-// machine's keys it is, as sshd names its key files (ecdsa, ed25519, rsa); both "" when none is
-// pinned. It's what the operator compares with the machine's own, since the first connection takes
-// the key on trust — and a machine has one key of each kind, with a fingerprint each.
-func (k Keys) Pinned(host string) (fingerprint, kind string) {
-	b, err := os.ReadFile(k.hostKeyPath(host))
+// Pinned returns the fingerprint (SHA256:…) of the host key pinned for the server at addr (host
+// or host:port) and which of the machine's keys it is, as sshd names its key files (ecdsa,
+// ed25519, rsa); both "" when none is pinned. It's what the operator compares with the machine's
+// own, since the first connection takes the key on trust — and a machine has one key of each
+// kind, with a fingerprint each.
+func (k Keys) Pinned(addr string) (fingerprint, kind string) {
+	b, err := os.ReadFile(k.hostKeyPath(addr))
 	if err != nil {
 		return "", ""
 	}
@@ -109,13 +109,23 @@ func (k Keys) Pinned(host string) (fingerprint, kind string) {
 	return ssh.FingerprintSHA256(key), kind
 }
 
-// Forget drops the pinned host key for host: the server there is gone, and a new one may get the
-// same address.
-func (k Keys) Forget(host string) { _ = os.Remove(k.hostKeyPath(host)) }
+// Forget drops the pinned host key for the server at addr (host or host:port): the server there
+// is gone, and a new one may get the same address.
+func (k Keys) Forget(addr string) { _ = os.Remove(k.hostKeyPath(addr)) }
 
-// hostKeyPath is the file host's pinned key is kept in.
-func (k Keys) hostKeyPath(host string) string {
-	return filepath.Join(k.Dir, "host-"+strings.NewReplacer(":", "_", "/", "_").Replace(host)+".pub")
+// hostKeyPath is the file the pinned key of the server at addr (host or host:port) is kept in.
+// The port is part of it: behind one public address, each forwarded port is another machine. On
+// port 22 the file is named for the host alone, as it was before ports were told apart.
+func (k Keys) hostKeyPath(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		host, port = addr, "22"
+	}
+	name := host
+	if port != "22" {
+		name += "_port" + port
+	}
+	return filepath.Join(k.Dir, "host-"+strings.NewReplacer(":", "_", "/", "_").Replace(name)+".pub")
 }
 
 // SSH is a server reached over SSH. Project folders live under Base in the login user's home.
