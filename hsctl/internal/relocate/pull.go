@@ -10,7 +10,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/backup"
@@ -162,19 +161,28 @@ func (s *Service) pull(app, staging string) (warning string, err error) {
 	return warning, whole()
 }
 
-// clearOnInterrupt removes dir and exits when the process is told to stop, until the function it
-// returns is called.
+// clearOnInterrupt is the one thing that happens when the process is told to stop during a fetch,
+// until the function it returns is called: Vaultwarden is started again on its server, if the
+// fetch has it stopped there at that moment (restartOnInterrupt), then dir — the plaintext copy
+// fetched so far — is removed, and the process exits. One handler for both, so that a signal is
+// never taken by one that then leaves the other undone.
 func (x *site) clearOnInterrupt(dir string) (stop func()) {
 	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	signal.Notify(sigs, backup.StopSignals()...)
 	done := make(chan struct{})
 	go func() {
 		select {
-		case <-sigs:
-			if x.inWindow.Load() {
-				return // the stop window's own handler restarts Vaultwarden, clears and exits
+		case sig := <-sigs:
+			fmt.Fprintf(x.s.Err, "\ninterrupted (%v) while fetching from %s — removing what was fetched so far\n", sig, x.name)
+			x.restartMu.Lock()
+			restart := x.restart
+			x.restartMu.Unlock()
+			if restart != nil {
+				fmt.Fprintf(x.s.Err, "vaultwarden is stopped on %s for the copy of its database — starting it again first\n", x.name)
+				if err := restart(); err != nil {
+					fmt.Fprintf(x.s.Err, "vaultwarden could NOT be started again on %s (%v) — start it there: %s\n", x.name, err, startHint(x.name, layout.Vaultwarden))
+				}
 			}
-			fmt.Fprintln(x.s.Err, "\ninterrupted while fetching from "+x.name+" — removing what was fetched so far")
 			removeFor(dir)
 			os.Exit(130)
 		case <-done:
@@ -184,6 +192,14 @@ func (x *site) clearOnInterrupt(dir string) (stop func()) {
 		signal.Stop(sigs)
 		close(done)
 	}
+}
+
+// restartOnInterrupt says what an interrupt has to start again on the server before the process
+// exits; nil for nothing.
+func (x *site) restartOnInterrupt(restart func() error) {
+	x.restartMu.Lock()
+	x.restart = restart
+	x.restartMu.Unlock()
 }
 
 // removeFor removes dir on the way out of the process, while an unpack may still be writing into
@@ -260,17 +276,11 @@ func (x *site) fetchVaultwardenDB(dir string) (warning string, err error) {
 		_, err := x.docker("", "start", layout.Vaultwarden)
 		return err
 	}
-	// As at home: an interrupt during the stop restarts the password manager before hsctl exits.
-	// It exits the process, so nothing deferred runs: the plaintext copy of the app's data that
-	// was fetched so far goes here.
-	x.inWindow.Store(true)
-	defer x.inWindow.Store(false)
-	closeWindow := backup.StopWindow(x.s.Err, layout.Vaultwarden+" on "+x.name, func() error {
-		err := restart()
-		removeFor(x.s.pullScratch())
-		return err
-	})
-	defer closeWindow()
+	// As at home: an interrupt during the stop restarts the password manager before hsctl exits
+	// (clearOnInterrupt). Said before the stop and until after the restart: started twice does
+	// no harm, left stopped does.
+	x.restartOnInterrupt(restart)
+	defer x.restartOnInterrupt(nil)
 	down := func(err error) string {
 		msg := fmt.Sprintf("vaultwarden is DOWN on %s: it couldn't be started again after the backup's brief stop (%v) — start it there: %s",
 			x.name, firstLine(err.Error()), startHint(x.name, layout.Vaultwarden))

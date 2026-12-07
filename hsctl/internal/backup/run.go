@@ -682,7 +682,7 @@ func (s *Service) stageVaultwardenDB(staging string) (excludePath string) {
 // function StopWindow returned.
 func StopWindow(errw io.Writer, what string, restart func() error) (closeWindow func()) {
 	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	signal.Notify(sigs, StopSignals()...)
 	done := make(chan struct{})
 	go func() {
 		select {
@@ -697,6 +697,19 @@ func StopWindow(errw io.Writer, what string, restart func() error) (closeWindow 
 		signal.Stop(sigs)
 		close(done)
 	}
+}
+
+// StopSignals are the signals that end a run and that this process doesn't ignore. Asking to be
+// notified of one switches it back on: a run started under nohup, which has the hangup ignored,
+// must go on past its terminal closing, as it would without a handler.
+func StopSignals() []os.Signal {
+	var out []os.Signal
+	for _, sig := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
+		if !signal.Ignored(sig) {
+			out = append(out, sig)
+		}
+	}
+	return out
 }
 
 // NextcloudDumpFile is the consistent Postgres dump inside the staging dir.
