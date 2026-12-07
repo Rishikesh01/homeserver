@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Rishikesh01/homeserver/hsctl/internal/backup"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/config"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/controlplane"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/infra"
@@ -117,7 +118,15 @@ func (s *Service) Move(o MoveOptions) error {
 	}
 	if s.Backup != nil {
 		s.say("== a backup first ==")
-		if err := s.Backup.Run(); err != nil {
+		err := s.Backup.Run()
+		// A snapshot that was saved, with problems elsewhere (the off-site copy, an app on another
+		// server that couldn't be fetched), has what this move needs: the control plane's data.
+		var partial *backup.ProblemsError
+		if errors.As(err, &partial) {
+			fmt.Fprintf(s.Err, "(the snapshot was saved; its problems are not this move's: %s)\n", strings.Join(partial.Problems, "; "))
+			err = nil
+		}
+		if err != nil {
 			return fmt.Errorf("the backup before the move failed, so nothing was moved: %w", err)
 		}
 	}
