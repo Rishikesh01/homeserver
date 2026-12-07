@@ -30,6 +30,7 @@ import (
 	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/provider"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/provision"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/relocate"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/restic"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/secret"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/stack"
@@ -135,6 +136,7 @@ type Access interface {
 	Overview() access.Overview
 	Where() string
 	OldName() string
+	HasToken(t access.Token) bool
 	SetToken(t access.Token, value string) error
 	SetProviderKeys(id string, vals map[string]string) error
 	AddProvider(id string, files map[string][]byte, replace bool) (provider.Provider, error)
@@ -142,9 +144,26 @@ type Access interface {
 	RefreshProviders(maxAge time.Duration) error
 }
 
+// Mover is where the apps run and the machines they can be moved to, as the Apps page shows
+// them. Moving itself is done by hsctl, as a job.
+type Mover interface {
+	// Where lists every app with the place it runs and the place its old copy is kept.
+	Where() []relocate.Placement
+	// Servers are the machines apps can be moved to, with what is on each.
+	Servers() []relocate.ServerStatus
+	// VPSHost is the control plane's VPS while an app can be moved to it, else "".
+	VPSHost() string
+	// Snapshots are the snapshots a move can restore, oldest first.
+	Snapshots() ([]backup.Snapshot, error)
+	// OldCopy says what deleting an app's old copy removes and the word that confirms it; want
+	// is "" when the app has none.
+	OldCopy(app string) (want string, losses []string)
+}
+
 // Deps are the services the dashboard drives.
 type Deps struct {
 	Access    Access
+	Move      Mover
 	Settings  Settings
 	Provision Provisioner
 	Stack     Stack
@@ -213,6 +232,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/job", s.requireAuth(s.handleJob))
 	mux.HandleFunc("/admin/apps", s.requireAuth(s.handleApps))
 	mux.HandleFunc("/admin/apps/toggle", s.requireAuth(s.handleAppsToggle))
+	mux.HandleFunc("/admin/apps/move", s.requireAuth(s.handleAppsMove))
+	mux.HandleFunc("/admin/apps/remove-old", s.requireAuth(s.handleAppsRemoveOld))
+	mux.HandleFunc("/admin/apps/token", s.requireAuth(s.handleAppsToken))
+	mux.HandleFunc("/admin/apps/server/add", s.requireAuth(s.handleServerAdd))
+	mux.HandleFunc("/admin/apps/server/check", s.requireAuth(s.handleServerCheck))
+	mux.HandleFunc("/admin/apps/server/remove", s.requireAuth(s.handleServerRemove))
 	mux.HandleFunc("/admin/updates", s.requireAuth(s.handleUpdatesPage))
 	mux.HandleFunc("/admin/updates/check", s.requireAuth(s.handleUpdatesCheck))
 	mux.HandleFunc("/admin/updates/apply", s.requireAuth(s.handleUpdatesApply))

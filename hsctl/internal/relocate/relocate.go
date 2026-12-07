@@ -318,3 +318,27 @@ func (s *Service) Elsewhere() (there, here []string) {
 	}
 	return there, here
 }
+
+// ---- for the dashboard ---------------------------------------------------------
+
+// VPSHost is the address of the control plane's VPS while it runs on one hsctl made (an app can
+// then be moved to "vps"), "" otherwise.
+func (s *Service) VPSHost() string {
+	if srv, ok := s.VPS(); ok {
+		return srv.Host
+	}
+	return ""
+}
+
+// Snapshots lists the snapshots a move can restore, oldest first.
+func (s *Service) Snapshots() ([]backup.Snapshot, error) { return s.Backup.SnapshotList() }
+
+// OldCopy says what RemoveOld would delete for app, and the word the operator has to type for
+// it. want is "" when there is no old copy to delete. Nothing is changed.
+func (s *Service) OldCopy(app string) (want string, losses []string) {
+	var confirm *infra.ConfirmError
+	if errors.As(s.RemoveOld(app, "", false), &confirm) {
+		return confirm.Want, confirm.Losses
+	}
+	return "", nil
+}

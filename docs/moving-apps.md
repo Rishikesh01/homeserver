@@ -6,6 +6,12 @@ at a time, to a machine of your own or to the control plane's VPS. It needs
 
 Every command and flag is in the [command reference](commands.md#moving-an-app-to-another-server).
 
+All of it can be done in the dashboard too, on **Admin → Apps**, in the panel **Move an app
+to another server**: store the token, add and check a machine, move an app there and back,
+and delete an old copy. Each button runs the command shown on this page. Only
+[a server that is gone](#when-the-other-server-is-gone) needs the terminal (`--source-gone`,
+`--latest`, `--unreachable`).
+
 ## What a move does
 
 1. Stops the app where it runs, so nothing is written to it on the way.

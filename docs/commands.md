@@ -235,8 +235,8 @@ page it belongs to.
 
 | Where | Commands |
 |---|---|
-| Command Center | `up`, `down --keep-proxy`, `down --volumes --keep-proxy`, `restart`, `status`, `updates`, `updates --apply all`, `images`, `setup --yes`, `setup --yes --force`, `get-ca`, `install`, the `backup` commands except `config` and `restore`, `controlplane status\|up\|down\|rollback`, `vpn status\|enable\|disable\|join`, `infra plan`, `secrets show`, `secrets rotate-vw-admin` |
-| Apps page | `apps enable\|disable` |
+| Command Center | `up`, `down --keep-proxy`, `down --volumes --keep-proxy`, `restart`, `status`, `updates`, `updates --apply all`, `images`, `setup --yes`, `setup --yes --force`, `get-ca`, `install`, the `backup` commands except `config` and `restore`, `controlplane status\|up\|down\|rollback`, `vpn status\|enable\|disable\|join`, `infra plan`, `secrets show`, `secrets rotate-vw-admin`, `apps where`, `server list` |
+| Apps page | `apps enable\|disable`, `apps move` (with `--snapshot`), `apps remove-old`, `server add\|check\|remove`, `infra token cloudflare-servers` |
 | Updates page | `updates --apply` |
 | Backups page | `backup config`, `backup restore --into-volumes` |
 | Remote access page | `controlplane setup\|move\|remove-old`, `infra token`, `infra provider add\|remove` |
