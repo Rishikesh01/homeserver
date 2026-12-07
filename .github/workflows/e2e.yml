@@ -1,0 +1,51 @@
+name: E2E
+
+# The end-to-end rig (e2e/README.md): slow, and it downloads every image of the stack, so it runs
+# on request and for pull requests that touch what it exercises — not on every push.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'hsctl/**'
+      - 'infra/**'
+      - 'caddy/**'
+      - 'controlplane/**'
+      - 'netbird-client/**'
+      - 'e2e/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e:
+    name: end-to-end rig
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: hsctl/go.mod
+          cache-dependency-path: |
+            hsctl/go.sum
+            e2e/tools/go.sum
+
+      # A homeserver, two other servers and a phone as privileged Docker-in-Docker containers, with
+      # stand-ins for Cloudflare, Let's Encrypt and AWS; every scenario in e2e/scenarios.
+      - name: make e2e
+        run: make e2e E2E_DASH_PORT=none
+
+      # The credentials in these logs were made for this run's rig and open nothing else.
+      - name: Upload the rig's logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-logs
+          path: e2e/_run/logs/
+          if-no-files-found: ignore
+          retention-days: 7

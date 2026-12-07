@@ -32,6 +32,9 @@ backups/
 # sandbox: host-built hsctl binary (rebuilt by `make sandbox`)
 sandbox/_build/
 
+# e2e rig: everything a run makes (built tools, generated credentials, logs)
+e2e/_run/
+
 # hsctl: cross-compiled release archives (make -C hsctl dist)
 hsctl/dist/
 

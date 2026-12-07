@@ -14,6 +14,7 @@
 - [ ] `make -C hsctl test`
 - [ ] Tried it in the sandbox (`make sandbox`) — required for changes to compose files, the
       Caddyfile, the backup path, or `hsctl up`/`down`
+- [ ] `make e2e` — for changes to remote access or moving apps
 - [ ] Ran it on a real stack
 - [ ] Docs only, no code changed
 
