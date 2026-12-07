@@ -79,6 +79,133 @@ run "control_plane_on_a_vps" {
   }
 }
 
+run "no_app_servers_until_an_app_moves" {
+  variables {
+    homeserver_ip = "100.92.0.10"
+  }
+  assert {
+    condition     = length(netbird_group.app_servers) == 0 && length(netbird_policy.family_to_app_servers) == 0 && length(netbird_setup_key.app_server) == 0
+    error_message = "While every app runs on the homeserver there is no app-servers group, key or policy."
+  }
+  assert {
+    condition     = length(output.app_server_setup_keys) == 0
+    error_message = "No app server, no key."
+  }
+}
+
+run "an_app_on_a_registered_server" {
+  variables {
+    homeserver_ip = "100.92.0.10"
+    app_servers   = ["nas"]
+    records       = { cloud = "100.92.0.31" }
+  }
+  assert {
+    condition = output.records == {
+      "dash.home.example.com"          = "100.92.0.10"
+      "vault.home.example.com"         = "100.92.0.10"
+      "cloud.home.example.com"         = "100.92.0.31"
+      "netbird-admin.home.example.com" = "100.92.0.10"
+    }
+    error_message = "A moved app's name must point at its server, and every other name at the homeserver."
+  }
+  assert {
+    condition     = netbird_setup_key.app_server["nas"].type == "one-off" && toset(netbird_setup_key.app_server["nas"].auto_groups) == toset([netbird_group.app_servers[0].id])
+    error_message = "A server that hosts an app must get its own single-use key, which puts it in app-servers."
+  }
+  assert {
+    condition     = keys(output.app_server_setup_keys) == ["nas"]
+    error_message = "The server's key must be handed out under the server's name."
+  }
+  assert {
+    condition = alltrue([
+      for r in netbird_policy.family_to_app_servers[0].rule :
+      r.protocol == "tcp" && toset(r.ports) == toset(["443"]) && !r.bidirectional &&
+      toset(r.sources) == toset([netbird_group.family.id]) && toset(r.destinations) == toset([netbird_group.app_servers[0].id])
+    ])
+    error_message = "family may reach the app servers on TCP 443 only, one way."
+  }
+}
+
+run "an_app_on_the_control_planes_vps" {
+  variables {
+    homeserver_ip        = "100.92.0.10"
+    control_plane_on_vps = true
+    apps_on_vps          = true
+    records              = { vault = "100.92.0.20" }
+  }
+  assert {
+    condition     = output.records["vault.home.example.com"] == "100.92.0.20" && output.records["cloud.home.example.com"] == "100.92.0.10"
+    error_message = "The name of an app on the VPS must point at the VPS's NetBird IP."
+  }
+  assert {
+    condition     = length(netbird_group.app_servers) == 0 && length(netbird_setup_key.app_server) == 0
+    error_message = "The VPS is already on the VPN: it needs no app-servers group or key."
+  }
+  assert {
+    condition = alltrue([
+      for r in netbird_policy.family_to_app_servers[0].rule :
+      toset(r.ports) == toset(["443"]) && toset(r.sources) == toset([netbird_group.family.id]) &&
+      toset(r.destinations) == toset([netbird_group.controlplane[0].id])
+    ])
+    error_message = "With an app on the VPS, family must reach the controlplane group on TCP 443."
+  }
+}
+
+run "apps_on_a_server_and_on_the_vps" {
+  variables {
+    control_plane_on_vps = true
+    apps_on_vps          = true
+    app_servers          = ["nas", "box2"]
+  }
+  assert {
+    condition = alltrue([
+      for r in netbird_policy.family_to_app_servers[0].rule :
+      toset(r.destinations) == toset([netbird_group.app_servers[0].id, netbird_group.controlplane[0].id])
+    ])
+    error_message = "family must reach both the app servers and the VPS."
+  }
+  assert {
+    condition     = length(netbird_setup_key.app_server) == 2
+    error_message = "Every app server gets its own key."
+  }
+}
+
+run "a_moved_name_before_the_homeserver_joins" {
+  variables {
+    records = { cloud = "100.92.0.31" }
+  }
+  assert {
+    condition     = output.records == { "cloud.home.example.com" = "100.92.0.31" }
+    error_message = "A moved app's name doesn't wait for the homeserver's address."
+  }
+}
+
+run "the_vps_without_apps_is_not_open_to_family" {
+  variables {
+    control_plane_on_vps = true
+  }
+  assert {
+    condition     = length(netbird_policy.family_to_app_servers) == 0
+    error_message = "People's devices may not reach the VPS on 443 over the VPN unless an app runs there."
+  }
+}
+
+run "rejects_a_bad_server_name" {
+  command = plan
+  variables {
+    app_servers = ["My_Box"]
+  }
+  expect_failures = [var.app_servers]
+}
+
+run "rejects_a_record_that_is_not_an_address" {
+  command = plan
+  variables {
+    records = { cloud = "nas.example.net" }
+  }
+  expect_failures = [var.records]
+}
+
 run "hsctl_manages_it_with_its_own_service_user" {
   assert {
     condition     = netbird_user.hsctl.is_service_user && netbird_user.hsctl.role == "admin"

@@ -66,7 +66,7 @@ func (s *Service) SetEnabled(dir string, enabled bool, w io.Writer) error {
 	// start a second copy here on the data it left behind, and off would leave it running there.
 	if place := s.Away()[dir]; place != "" {
 		return fmt.Errorf("%s runs on %s, so there's nothing to switch here — bring it home first: "+
-			"sudo hsctl apps move %s --to homeserver --latest", dir, place, dir)
+			"sudo hsctl apps move %s --to homeserver", dir, place, dir)
 	}
 	c := s.Settings.Loaded()
 	c.SetDisabled(dir, !enabled)

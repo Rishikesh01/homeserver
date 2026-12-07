@@ -13,7 +13,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -470,4 +472,128 @@ func getJSON(c *http.Client, url, token string, out any) error {
 		return fmt.Errorf("%s: %s", url, resp.Status)
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+// TestWriteBind: the public listener's addresses. None is every address, as before; with them
+// (an app runs on the same VPS, and its front door has 443 on the NetBird address) the first goes
+// into .env and any further one into an overlay that .env names — and all of it goes again when
+// the listener is given every address back. Compose must then publish 443 on exactly those.
+func TestWriteBind(t *testing.T) {
+	dir := t.TempDir()
+	read := func() map[string]string {
+		t.Helper()
+		kv, err := envfile.Read(filepath.Join(dir, ".env"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return kv
+	}
+	overlay := filepath.Join(dir, controlplane.BindOverlay)
+	o := options()
+	o.HTTPSPort = 443
+
+	if err := controlplane.Write(dir, o); err != nil {
+		t.Fatal(err)
+	}
+	if kv := read(); kv["NB_HTTPS_BIND"] != "0.0.0.0" || kv["COMPOSE_FILE"] != "" {
+		t.Errorf("no addresses given: .env = %v, want every address and no overlay", kv)
+	}
+
+	o.HTTPSBind = []string{"203.0.113.7"}
+	if err := controlplane.Write(dir, o); err != nil {
+		t.Fatal(err)
+	}
+	if kv := read(); kv["NB_HTTPS_BIND"] != "203.0.113.7" || kv["COMPOSE_FILE"] != "" {
+		t.Errorf("one address: .env = %v", kv)
+	}
+	if _, err := os.Stat(overlay); err == nil {
+		t.Error("one address needs no overlay")
+	}
+
+	o.HTTPSBind = []string{"203.0.113.7", "10.19.0.5"}
+	if err := controlplane.Write(dir, o); err != nil {
+		t.Fatal(err)
+	}
+	if kv := read(); kv["NB_HTTPS_BIND"] != "203.0.113.7" || kv["COMPOSE_FILE"] != "docker-compose.yml:"+controlplane.BindOverlay {
+		t.Errorf("two addresses: .env = %v", kv)
+	}
+	if got := itest.ReadFile(overlay); !strings.Contains(got, `- "10.19.0.5:443:443"`) || strings.Contains(got, "203.0.113.7") {
+		t.Errorf("the overlay must publish the further address only:\n%s", got)
+	}
+
+	o.HTTPSBind = nil
+	if err := controlplane.Write(dir, o); err != nil {
+		t.Fatal(err)
+	}
+	if kv := read(); kv["NB_HTTPS_BIND"] != "0.0.0.0" || kv["COMPOSE_FILE"] != "" {
+		t.Errorf("given every address back: .env = %v", kv)
+	}
+	if _, err := os.Stat(overlay); err == nil {
+		t.Error("the overlay stayed after the listener got every address back")
+	}
+
+	for _, bad := range []string{"", "everywhere", "::1", "203.0.113.7/32"} {
+		o.HTTPSBind = []string{bad}
+		if err := controlplane.Write(t.TempDir(), o); err == nil {
+			t.Errorf("Write accepted the address %q", bad)
+		}
+	}
+}
+
+// TestBundlePublishesOnTheGivenAddresses: the repo's own compose file, as Compose reads it with
+// what Write rendered. By default the public listener is on every address; narrowed, on those
+// given and no other — which is what leaves 443 free on a VPS's NetBird address.
+func TestBundlePublishesOnTheGivenAddresses(t *testing.T) {
+	itest.NeedDocker(t)
+	published := func(bind ...string) []string {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.CopyFS(dir, os.DirFS(filepath.Join(itest.SourceRoot(t), controlplane.Folder))); err != nil {
+			t.Fatal(err)
+		}
+		o := options()
+		o.HTTPSPort, o.HTTPSBind = 443, bind
+		if err := controlplane.Write(dir, o); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("docker", "compose", "config", "--format", "json")
+		cmd.Dir = dir
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("compose config: %v", err)
+		}
+		var cfg struct {
+			Services map[string]struct {
+				Ports []struct {
+					HostIP    string `json:"host_ip"`
+					Published string `json:"published"`
+					Target    int    `json:"target"`
+				} `json:"ports"`
+			} `json:"services"`
+		}
+		if err := json.Unmarshal(out, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, p := range cfg.Services["nb-proxy"].Ports {
+			if p.Target == 443 {
+				got = append(got, p.HostIP+":"+p.Published)
+			}
+		}
+		slices.Sort(got)
+		return got
+	}
+	for _, tc := range []struct {
+		name string
+		bind []string
+		want []string
+	}{
+		{"every address, as before", nil, []string{"0.0.0.0:443"}},
+		{"the public address only", []string{"203.0.113.7"}, []string{"203.0.113.7:443"}},
+		{"both addresses of the public interface", []string{"203.0.113.7", "10.19.0.5"}, []string{"10.19.0.5:443", "203.0.113.7:443"}},
+	} {
+		if got := published(tc.bind...); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: 443 is published on %v, want %v", tc.name, got, tc.want)
+		}
+	}
 }

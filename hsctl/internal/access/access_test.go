@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -79,6 +80,17 @@ type world struct {
 	// failOn makes a machine's docker command fail: the start of its line in the log
 	// ("vps/controlplane: compose up").
 	failOn string
+	// failOnce is failOn for the first such command only.
+	failOnce string
+
+	// Apps on other servers (publish_test.go): the names this box's Caddy was last told are away,
+	// what each server's public interface carries, the domains its Nextcloud trusts, and what fails.
+	moved    map[string]string
+	movedErr error
+	public   map[string]string // host -> the addresses its default-route interface has, one a line
+	trusted  []string
+	doorErr  error
+	offline  map[string]bool // place -> can't be connected to
 
 	onImport func() // runs when a machine takes the data in
 	dnsIP    string // what public DNS answers
@@ -173,7 +185,13 @@ func (w *world) Outputs(root infra.Root) (map[string]any, error) {
 	}
 	switch root {
 	case infra.NetBird:
-		return map[string]any{"homeserver_setup_key": "KEY-HOME", "controlplane_setup_key": "KEY-VPS",
+		// A key for each machine of the operator's that has a place on the VPN.
+		keys := map[string]any{}
+		servers, _ := w.applied[root]["app_servers"].([]any)
+		for _, name := range servers {
+			keys[fmt.Sprint(name)] = "KEY-" + fmt.Sprint(name)
+		}
+		return map[string]any{"homeserver_setup_key": "KEY-HOME", "controlplane_setup_key": "KEY-VPS", "app_server_setup_keys": keys,
 			"hsctl_token": hsctlPAT, "hsctl_token_expires": time.Now().Add(300 * 24 * time.Hour).Format(time.RFC3339)}, nil
 	}
 	return map[string]any{}, nil
@@ -226,7 +244,24 @@ func (h host) Docker(dir string, stdin io.Reader, stdout, _ io.Writer, args ...s
 	if h.w.failOn != "" && strings.HasPrefix(key+": "+line, h.w.failOn) {
 		return errors.New("the daemon refused")
 	}
+	if h.w.failOnce != "" && strings.HasPrefix(key+": "+line, h.w.failOnce) {
+		h.w.failOnce = ""
+		return errors.New("the daemon refused")
+	}
 	switch {
+	case line == "compose config --quiet":
+		// A project that was never put on the machine has no folder to read.
+		h.w.mu.Lock()
+		_, there := h.w.pushed[key]
+		h.w.mu.Unlock()
+		if !there {
+			return errors.New("no such file or directory")
+		}
+	case strings.Contains(line, "occ config:system:get trusted_domains"):
+		_, err := io.WriteString(stdout, strings.Join(h.w.trusted, "\n")+"\n")
+		return err
+	case strings.Contains(line, "occ config:system:set trusted_domains"):
+		h.w.trusted = append(h.w.trusted, line[strings.Index(line, "--value=")+len("--value="):])
 	case strings.Contains(line, "tar -C /data -cf"):
 		_, err := io.WriteString(stdout, h.w.dataAt[h.name])
 		return err
@@ -252,6 +287,34 @@ func (h host) Docker(dir string, stdin io.Reader, stdout, _ io.Writer, args ...s
 		if dir == "controlplane" && strings.Contains(line, "-v") {
 			h.w.dataAt[h.name] = ""
 		}
+	}
+	return nil
+}
+
+// Run is the shell on a machine an app was moved to: what its public interface carries, whether
+// a folder of hsctl's is there, and deleting one.
+func (h host) Run(script string, _ io.Reader, stdout, _ io.Writer) error {
+	h.w.note("%s: sh %s", h.name, strings.SplitN(script, "\n", 2)[0])
+	if h.w.failOn != "" && strings.HasPrefix(h.name+": sh "+script, h.w.failOn) {
+		return errors.New("the shell refused")
+	}
+	folder := func(after string) string {
+		rest := strings.TrimPrefix(script[strings.Index(script, after)+len(after):], "'")
+		rest = strings.TrimPrefix(rest, "homeserver-apps/")
+		return h.name + "/" + rest[:strings.IndexAny(rest, "'/ ")]
+	}
+	h.w.mu.Lock()
+	defer h.w.mu.Unlock()
+	switch {
+	case strings.Contains(script, "route show default"):
+		_, err := io.WriteString(stdout, h.w.public[h.name])
+		return err
+	case strings.HasPrefix(script, "test -e "):
+		if _, there := h.w.pushed[folder("test -e ")]; !there {
+			return errors.New("exit status 1")
+		}
+	case strings.HasPrefix(script, "rm -rf "):
+		delete(h.w.pushed, folder("rm -rf "))
 	}
 	return nil
 }
@@ -311,6 +374,16 @@ func (v vpnMode) Enable(o vpn.EnableOptions) error {
 	return nil
 }
 
+// Moved records which apps this box's Caddy was told run elsewhere.
+func (v vpnMode) Moved(away map[string]string) error {
+	if v.w.movedErr != nil {
+		return v.w.movedErr
+	}
+	v.w.moved = maps.Clone(away)
+	v.w.note("caddy moved %v", away)
+	return nil
+}
+
 type backupRun struct{ w *world }
 
 func (b backupRun) Run() error { b.w.backups++; b.w.note("backup"); return nil }
@@ -346,6 +419,7 @@ func setup(t *testing.T) (*access.Service, *world, *config.Store) {
 	w := &world{t: t, repo: repo, vars: map[infra.Root]map[string]any{}, applied: map[infra.Root]map[string]any{},
 		pending: map[infra.Root]*infra.Plan{}, tearing: map[infra.Root]bool{}, losses: map[infra.Root][]infra.Change{}, dataAt: map[string]string{},
 		running: map[string]bool{}, joined: map[string]bool{}, pushed: map[string]map[string]string{},
+		public: map[string]string{}, offline: map[string]bool{},
 		peers: []string{"homeserver", "phone", "laptop"}}
 	w.api = httptest.NewServer(http.HandlerFunc(w.serveAPI))
 	t.Cleanup(w.api.Close)

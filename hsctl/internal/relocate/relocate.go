@@ -16,6 +16,7 @@ package relocate
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -40,13 +41,12 @@ const (
 )
 
 // Base is the folder in the login user's home on a server that an app's compose folder is put
-// under (~/homeserver-apps/<app>). It's hsctl's own, and not the ~/homeserver the control plane's
-// bundle lives under on its VPS: a machine of the operator's may well have a checkout by that name.
-const Base = "homeserver-apps"
-
-// Marker is the file in an app's folder on a server that says hsctl put the folder there, so that
-// it — and the containers and volumes that go with it — are hsctl's to replace and delete.
-const Marker = ".moved-by-hsctl"
+// under (~/homeserver-apps/<app>), and Marker the file in such a folder that says hsctl put it
+// there (see layout).
+const (
+	Base   = layout.ServerBase
+	Marker = layout.ServerMarker
+)
 
 // Machine is a server an app can be moved to: a remote.Host that also runs shell commands, for
 // what Docker can't say (how much disk is free) or do (delete the app's folder).
@@ -70,10 +70,13 @@ type Backup interface {
 	Here() backup.Place
 }
 
-// Publisher makes an app's VPN name lead to the place it runs. It is the seam for the reverse
-// proxy, certificate and NetBird DNS record on a server: Move calls Publish once the app answers
-// at its new place and before the old one stops, and Unpublish for the place it left.
+// Publisher makes an app's VPN name lead to the place it runs (access.Service): a server's place
+// on the VPN, the front door with its certificate there, the name's record in NetBird's zone, and
+// this box's Caddy. Move asks Ready before anything is changed, calls Publish once the app answers
+// at its new place and before the old one is given up, and Unpublish for the place it left. A
+// Publish that fails is undone by publishing the app where it was and unpublishing where it went.
 type Publisher interface {
+	Ready(place string) error
 	Publish(app, place string) error
 	Unpublish(app, place string) error
 }
@@ -272,9 +275,46 @@ func (s *Service) Busy(host string) error {
 			continue
 		}
 		if uses := st.uses(name); len(uses) > 0 {
-			return fmt.Errorf("the server at %s still holds an app: %s. Move it away (sudo hsctl apps move <app> --to homeserver --latest) "+
+			return fmt.Errorf("the server at %s still holds an app: %s. Move it away (sudo hsctl apps move <app> --to homeserver) "+
 				"or delete its old copy (hsctl apps remove-old <app>) first", host, uses[0])
 		}
 	}
 	return nil
+}
+
+// Open connects to a place an app can run on besides this box — "vps", or a registered server —
+// for whoever sets something up beside the apps there (the front door). done closes the connection.
+func (s *Service) Open(place string) (Machine, func(), error) {
+	if place == Home {
+		return nil, nil, errors.New("homeserver is this server, not one to connect to")
+	}
+	srv, err := s.lookup(s.LoadState(), place)
+	if err != nil {
+		return nil, nil, err
+	}
+	m, done, err := s.Connect(srv)
+	if err != nil {
+		return nil, nil, s.unreachable(place, srv, err)
+	}
+	return m, done, nil
+}
+
+// Elsewhere says what of the apps is on another server, or kept here for an app that is, one
+// sentence each: what removing this box's stack would leave behind there, and delete here.
+func (s *Service) Elsewhere() (there, here []string) {
+	st := s.LoadState()
+	for _, app := range layout.Apps() {
+		a, ok := st.Apps[app]
+		if !ok {
+			continue
+		}
+		if a.place() != Home {
+			there = append(there, fmt.Sprintf("%s runs on %s", app, a.place()))
+			here = append(here, fmt.Sprintf("the copy of %s's data kept on this server (%s itself runs on %s, and stays there)", app, app, a.place()))
+		}
+		if a.Previous != "" && a.Previous != Home {
+			there = append(there, fmt.Sprintf("the old copy of %s is kept on %s", app, a.Previous))
+		}
+	}
+	return there, here
 }

@@ -190,14 +190,8 @@ VPN mode is the part of remote access that serves the apps' names from Caddy.
 
 ## Moving an app to another server
 
-> [!WARNING]
-> This is unfinished. After a move, the app's VPN name still leads to this server, so the app
-> is reached on its new server only through a port you forward yourself (`ssh -L`), and the
-> nightly backup doesn't yet include what changes there. Don't move an app you rely on.
-
 An app other than Pi-hole can run on a machine of your own, or on the control plane's VPS,
-and come back. The data travels as a backup snapshot: a backup is taken, and that app's part
-of the snapshot is restored on the destination.
+and come back. The steps and what to expect: [Moving an app to another server](moving-apps.md).
 
 | Command | What it does |
 |---|---|
@@ -205,24 +199,29 @@ of the snapshot is restored on the destination.
 | `hsctl server check NAME` | Log in and check it can run an app: Linux, Docker with compose, tar, free disk and memory |
 | `hsctl server list` | The registered machines and what is on each |
 | `hsctl server remove NAME` | Forget a machine. Refused while an app or an app's old copy is on it |
-| `hsctl apps where` | Where each app runs |
+| `hsctl infra token cloudflare-servers --file FILE` | Store the Cloudflare token the other servers get certificates with. Needed once, before the first move away |
+| `hsctl apps where` | Where each app runs, its VPN name and where that name leads |
 | `sudo hsctl apps move APP --to NAME` | Move an app to a registered machine, to `vps`, or back with `--to homeserver` |
 | `hsctl apps remove-old APP --confirm APP` | Delete the stopped copy the app left where it ran before |
 
 | Flag | On | Meaning |
 |---|---|---|
-| `--snapshot ID` | `apps move` | Restore this snapshot's data instead of the one the move takes (ids: `hsctl backup list`) |
-| `--latest` | `apps move` | Coming back from a server: restore the newest snapshot, without what changed on the server since |
-| `--source-gone` | `apps move` | The server the app runs on can't be reached: don't stop it there, and keep no old copy |
+| `--snapshot ID` | `apps move` | Restore this older snapshot instead of the app as it is now (ids: `hsctl backup list`). What changed since stays behind in the old copy |
+| `--latest` | `apps move` | From a server: restore the newest snapshot there is, without fetching what changed on the server since |
+| `--source-gone` | `apps move` | The server the app runs on can't be reached: nothing is stopped or fetched there and no old copy is kept. Needs `--snapshot` or `--latest` |
+| `--unreachable` | `apps remove-old` | If the server with the old copy can't be reached, forget the copy instead. Nothing is deleted on that machine |
 
-- The app keeps running where it is until it answers at the new place. Then it is stopped at
-  the old one, which keeps its data until `apps remove-old`.
-- On a server the app's port is published on `127.0.0.1` only, under the number it has on
-  the home network. Nothing is opened to the internet.
-- `vps` is a destination only while the control plane runs on a VPS that hsctl made, and
-  that VPS can't be deleted while an app or an old copy is on it.
-- Coming back from a server, one of `--snapshot` and `--latest` is required: no fresh backup
-  can be taken from a server yet.
+- A move stops the app where it runs, backs it up, restores that snapshot at the new place
+  and starts it there. If any step fails, the app is started again where it was.
+- After a move away the app is reached at its VPN name only, also while this server is off.
+  Its port is published on the other machine's `127.0.0.1` too, for `ssh -L`. Nothing is
+  opened to the internet.
+- The place the app left keeps its data, stopped, until `apps remove-old`.
+- `vps` is a destination only while the control plane runs on a VPS that hsctl made. That
+  VPS can't be deleted, and the control plane can't leave it, while an app is on it.
+- `hsctl backup run` fetches the data of an app on another server. If the server can't be
+  reached, the backup still saves the rest, ends with an error that names the app, and
+  prunes no old snapshot.
 
 ## Shell completion
 

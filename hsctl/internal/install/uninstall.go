@@ -92,6 +92,17 @@ func (s *Service) Uninstall(data, all, yes bool) error {
 		fmt.Fprintln(s.Out, "its tokens are still here:  hsctl infra destroy "+strings.Join(made, " ; hsctl infra destroy "))
 		fmt.Fprintln(s.Out, "(infra/state/, the only record of them, is kept either way.)")
 	}
+	// Apps that were moved to another server: nothing there is touched by any tier, and the copy
+	// of their data on this box — which the backups are taken from — is app data like the rest.
+	there, here := s.Elsewhere()
+	if len(there) > 0 {
+		fmt.Fprintln(s.Out, "\nNOT removed: what is on other servers — "+strings.Join(there, "; ")+".")
+		fmt.Fprintln(s.Out, "Bring those apps home first (sudo hsctl apps move <app> --to homeserver) and delete old copies")
+		fmt.Fprintln(s.Out, "(hsctl apps remove-old <app>), while hsctl still knows where they are.")
+	}
+	if data && len(here) > 0 {
+		fmt.Fprintln(s.Out, "\nDeleted with the app data: "+strings.Join(here, "; ")+".")
+	}
 	fmt.Fprintln(s.Out)
 
 	// Deleting data always demands a typed, interactive double confirmation — --yes

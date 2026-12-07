@@ -172,6 +172,13 @@ func (s *Service) Down(volumes, keepProxy bool) error {
 	// only deleted by `hsctl apps remove-old` — never by --volumes on the way past.
 	away := s.Away()
 	s.sayAway(away)
+	if volumes {
+		for _, app := range layout.Apps() {
+			if place := away[app]; place != "" {
+				fmt.Fprintf(s.Out, "!! NOT deleted: the copy of %s's data kept on this server (it runs on %s) — that is `hsctl apps remove-old %s`\n", app, place, app)
+			}
+		}
+	}
 	for _, svc := range StopOrder(keepProxy) {
 		if away[svc] != "" {
 			continue

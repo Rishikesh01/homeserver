@@ -317,13 +317,24 @@ func (s *Service) Check(c config.Settings) []Check {
 // returns the whole days left before it expires.
 func CheckCert(addr, host string, roots *x509.CertPool, now time.Time) (int, error) {
 	d := &net.Dialer{Timeout: 5 * time.Second}
-	// Verified by hand below, so the handshake itself accepts anything: a bad certificate should be
-	// reported as such, not as a failed connection.
-	conn, err := tls.DialWithDialer(d, "tcp", addr, &tls.Config{ServerName: host, InsecureSkipVerify: true}) //nolint:gosec
+	raw, err := d.Dial("tcp", addr)
 	if err != nil {
 		return 0, fmt.Errorf("no certificate yet (%v) — Caddy may still be getting it; see: docker logs caddy", err)
 	}
-	defer conn.Close()
+	return CheckCertOn(raw, host, roots, now)
+}
+
+// CheckCertOn is CheckCert over a connection that is already open — to a port of another machine,
+// reached through it (remote.Host's Dial). It closes the connection.
+func CheckCertOn(raw net.Conn, host string, roots *x509.CertPool, now time.Time) (int, error) {
+	defer raw.Close()
+	_ = raw.SetDeadline(time.Now().Add(10 * time.Second))
+	// Verified by hand below, so the handshake itself accepts anything: a bad certificate should be
+	// reported as such, not as a failed connection.
+	conn := tls.Client(raw, &tls.Config{ServerName: host, InsecureSkipVerify: true}) //nolint:gosec
+	if err := conn.Handshake(); err != nil {
+		return 0, fmt.Errorf("no certificate yet (%v) — Caddy may still be getting it; see: docker logs caddy", err)
+	}
 	certs := conn.ConnectionState().PeerCertificates
 	if len(certs) == 0 {
 		return 0, errors.New("no certificate offered")

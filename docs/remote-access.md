@@ -21,7 +21,7 @@ WireGuard VPN, without opening any app to the internet.
   anything that doesn't arrive from a NetBird address.
 - **Access on the home network doesn't change.** `https://<server-ip>` and each app's port
   keep working as before, for devices with or without NetBird.
-- **The apps and their data always stay on this server.**
+- **The apps and their data stay on this server unless you [move one](moving-apps.md).**
 
 It is off until you set it up. How the pieces fit: [How it works](how-it-works.md#over-the-vpn).
 

@@ -129,7 +129,7 @@ func (s *Service) RemoveServer(name string) error {
 		return fmt.Errorf("there's no server called %s — see: hsctl server list", name)
 	}
 	if uses := st.uses(name); len(uses) > 0 {
-		return fmt.Errorf("%s is still in use: %s. Move the app away (sudo hsctl apps move <app> --to homeserver --latest) "+
+		return fmt.Errorf("%s is still in use: %s. Move the app away (sudo hsctl apps move <app> --to homeserver) "+
 			"or delete its old copy (hsctl apps remove-old <app>) first", name, strings.Join(uses, "; "))
 	}
 	delete(st.Servers, name)

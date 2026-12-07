@@ -70,6 +70,10 @@ type Service struct {
 	UIPassword func() (string, error)
 	// Configured reports whether the apps are set up (every core .env exists).
 	Configured func() bool
+	// Elsewhere says what of the apps is on other servers (there), which an uninstall leaves on
+	// them, and what is kept on this box for an app that runs elsewhere (here), which --data
+	// deletes with the rest. One sentence each.
+	Elsewhere func() (there, here []string)
 
 	Out, Err io.Writer
 }
@@ -77,7 +81,8 @@ type Service struct {
 // New returns the install service for repo.
 func New(repo paths.Repo, dk Docker, settings Settings, st Stack, ask Asker, uiPassword func() (string, error), configured func() bool) *Service {
 	return &Service{Repo: repo, Docker: dk, Settings: settings, Stack: st, Ask: ask,
-		UIPassword: uiPassword, Configured: configured, Out: os.Stdout, Err: os.Stderr}
+		UIPassword: uiPassword, Configured: configured,
+		Elsewhere: func() ([]string, []string) { return nil, nil }, Out: os.Stdout, Err: os.Stderr}
 }
 
 // Install is the one terminal command a first install needs after installing hsctl. It runs as

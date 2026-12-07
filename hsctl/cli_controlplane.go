@@ -129,9 +129,13 @@ func (a *app) controlplaneCmd() *cobra.Command {
 func (a *app) infraCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "infra", Short: "What remote access keeps outside this server (VPS, DNS record, NetBird's configuration), as Terraform code"}
 
-	token := &cobra.Command{Use: "token {cloudflare|netbird|<provider>}", Short: "Store a token Terraform runs with (never shown again)",
+	token := &cobra.Command{Use: "token {cloudflare|cloudflare-servers|netbird|<provider>}", Short: "Store a token Terraform runs with (never shown again)",
 		Long: "Stores a token on this server (readable by you only).\n\n" +
 			"  cloudflare  an API token with Zone → Zone → Read and Zone → DNS → Edit on your domain's zone\n" +
+			"  cloudflare-servers  a second API token with the same two permissions on that zone, for the\n" +
+			"              servers apps are moved to (hsctl apps move): each one's front door proves the\n" +
+			"              certificate for the app names with it. It must not be the cloudflare token:\n" +
+			"              that one never leaves this server\n" +
 			"  netbird     a NetBird access token (only for NetBird Cloud; hsctl makes its own otherwise)\n" +
 			"  <provider>  a VPS provider's keys (aws, digitalocean, or one you added): the values in the\n" +
 			"              order `hsctl infra providers` lists them, separated by a space or on separate\n" +

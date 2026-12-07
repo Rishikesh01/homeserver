@@ -210,6 +210,25 @@ func (x *site) down(app string) error {
 	return err
 }
 
+// quiesce stops whatever writes to the app's data there, for a backup of the app as it is at that
+// moment. For every app but Nextcloud that is the app itself, as down. Nextcloud's database is
+// left running (rest), with nothing writing to it any more: the backup dumps it, and a restore
+// rebuilds the database from that dump — which, unlike its files, any machine can read.
+func (x *site) quiesce(app string) (rest bool, err error) {
+	if app != layout.NextcloudFolder || !x.running(layout.NextcloudDB) {
+		return false, x.down(app)
+	}
+	for _, c := range layout.AppContainers(app) {
+		if c == layout.NextcloudDB || !x.running(c) {
+			continue
+		}
+		if _, err := x.docker("", "stop", c); err != nil {
+			return true, err
+		}
+	}
+	return true, nil
+}
+
 // remove deletes the app from the site: its containers, its volumes and, on a server, its folder.
 // On this box the folder is the repo's own and stays.
 func (x *site) remove(app string) error {

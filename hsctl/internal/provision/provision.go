@@ -383,8 +383,14 @@ func (s *Service) TrustNextcloudIP(ip string) {
 // EnsureNextcloudTrusts makes sure ip (an address or a hostname) is in Nextcloud's trusted_domains
 // (via occ), reporting whether it had to add it. It errors while Nextcloud isn't installed/ready yet.
 func (s *Service) EnsureNextcloudTrusts(ip string) (bool, error) {
+	return TrustNextcloud(func(args ...string) (string, error) { return s.Docker.Combined(s.Repo.Root, args...) }, ip)
+}
+
+// TrustNextcloud is EnsureNextcloudTrusts for a Nextcloud wherever it runs: docker runs a docker
+// command on that machine and returns what it printed.
+func TrustNextcloud(docker func(args ...string) (string, error), ip string) (bool, error) {
 	occ := func(args ...string) (string, error) {
-		return s.Docker.Combined(s.Repo.Root, append([]string{"exec", "-u", "www-data", layout.NextcloudApp, "php", "occ"}, args...)...)
+		return docker(append([]string{"exec", "-u", "www-data", layout.NextcloudApp, "php", "occ"}, args...)...)
 	}
 	out, err := occ("config:system:get", "trusted_domains")
 	if err != nil {

@@ -60,6 +60,34 @@ variable "control_plane_on_vps" {
   default     = false
 }
 
+variable "app_servers" {
+  description = "The machines of the operator's own that host an app (hsctl apps move), by the name they were registered under. Each joins the VPN with its own key."
+  type        = set(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for n in var.app_servers : can(regex("^[a-z][a-z0-9-]{1,30}$", n))])
+    error_message = "app_servers must be server names as hsctl registers them, e.g. nas."
+  }
+}
+
+variable "apps_on_vps" {
+  description = "Whether an app runs on the control plane's VPS, which people's devices then reach on 443 like any app server."
+  type        = bool
+  default     = false
+}
+
+variable "records" {
+  description = "Names (from hosts) that lead somewhere other than the homeserver: the name's label to the NetBird IP of the server its app runs on."
+  type        = map(string)
+  default     = {}
+
+  validation {
+    condition     = alltrue([for h, ip in var.records : can(cidrnetmask("${ip}/32"))])
+    error_message = "records must map a name to an IPv4 address."
+  }
+}
+
 variable "owner_user_id" {
   description = "The owner NetBird's setup call made. Taken over here so their devices land in family."
   type        = string
@@ -91,6 +119,21 @@ resource "netbird_group" "family" {
 resource "netbird_group" "controlplane" {
   count = var.control_plane_on_vps ? 1 : 0
   name  = "controlplane"
+}
+
+# The machines apps were moved to. Only there while one hosts something.
+resource "netbird_group" "app_servers" {
+  count = length(var.app_servers) > 0 ? 1 : 0
+  name  = "app-servers"
+}
+
+locals {
+  # Who people's devices reach an app on besides the homeserver: the app servers, and the
+  # control plane's VPS while an app runs on it.
+  app_hosts = concat(
+    netbird_group.app_servers[*].id,
+    var.apps_on_vps ? netbird_group.controlplane[*].id : [],
+  )
 }
 
 # --- Policies: nothing is allowed unless listed here ---
@@ -130,6 +173,24 @@ resource "netbird_policy" "homeserver_to_controlplane" {
   }
 }
 
+resource "netbird_policy" "family_to_app_servers" {
+  count       = length(local.app_hosts) > 0 ? 1 : 0
+  name        = "family to app servers"
+  description = "People's devices reach the apps that were moved to another server over HTTPS. Managed by hsctl."
+  enabled     = true
+
+  rule {
+    name          = "https"
+    action        = "accept"
+    enabled       = true
+    bidirectional = false
+    protocol      = "tcp"
+    ports         = ["443"]
+    sources       = [netbird_group.family.id]
+    destinations  = local.app_hosts
+  }
+}
+
 # --- Setup keys: machines join with these, so they never hit a login expiry ---
 
 resource "netbird_setup_key" "homeserver" {
@@ -145,6 +206,15 @@ resource "netbird_setup_key" "controlplane" {
   name           = "controlplane"
   type           = "one-off"
   auto_groups    = [netbird_group.controlplane[0].id]
+  ephemeral      = false
+  expiry_seconds = var.setup_key_days * 86400
+}
+
+resource "netbird_setup_key" "app_server" {
+  for_each       = var.app_servers
+  name           = "app-server-${each.key}"
+  type           = "one-off"
+  auto_groups    = [netbird_group.app_servers[0].id]
   ephemeral      = false
   expiry_seconds = var.setup_key_days * 86400
 }
@@ -192,13 +262,19 @@ resource "netbird_dns_zone" "apps" {
   enable_search_domain = false
 }
 
+# Every name points at the homeserver, except the ones whose app runs on another server
+# (var.records). A name without an address yet (the homeserver hasn't joined) has no record.
+locals {
+  addresses = { for h in var.hosts : h => lookup(var.records, h, var.homeserver_ip) }
+}
+
 resource "netbird_dns_record" "app" {
-  for_each = var.homeserver_ip == "" ? toset([]) : toset(var.hosts)
+  for_each = { for h, ip in local.addresses : h => ip if ip != "" }
 
   zone_id = netbird_dns_zone.apps.id
   name    = "${each.key}.${var.app_domain}"
   type    = "A"
-  content = var.homeserver_ip
+  content = each.value
   ttl     = 300
 }
 
@@ -211,6 +287,12 @@ output "homeserver_setup_key" {
 output "controlplane_setup_key" {
   description = "The key the VPS joins with, when the control plane runs on one."
   value       = var.control_plane_on_vps ? netbird_setup_key.controlplane[0].key : ""
+  sensitive   = true
+}
+
+output "app_server_setup_keys" {
+  description = "The key each app server joins with, by the server's name."
+  value       = { for name, key in netbird_setup_key.app_server : name => key.key }
   sensitive   = true
 }
 

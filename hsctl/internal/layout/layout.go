@@ -144,6 +144,22 @@ var AppWeb = map[string]Web{
 	"imagetools":  {"image", "imagetools", 80, "IMAGETOOLS_HTTPS", 8448},
 }
 
+// What hsctl keeps on another server an app was moved to (hsctl apps move), in the login user's home.
+const (
+	// ServerBase is the folder the compose folders go under there: each moved app's, the front
+	// door's and, on a machine of the operator's own, the NetBird client's. It's hsctl's own, and
+	// not the ~/homeserver the control plane's bundle lives under on its VPS: a machine of the
+	// operator's may well have a checkout by that name.
+	ServerBase = "homeserver-apps"
+	// ServerMarker is the file in a folder there that says hsctl put the folder there, so that it
+	// — and the containers and volumes that go with it — are hsctl's to replace and delete.
+	ServerMarker = ".moved-by-hsctl"
+	// FrontDoor is the compose folder, and FrontDoorContainer the container, of the Caddy that
+	// serves the VPN names of the apps on that server.
+	FrontDoor          = "front-door"
+	FrontDoorContainer = "homeserver-front-door"
+)
+
 // HomeOnly are the apps that only make sense on the home network, with the reason: they can't be
 // moved to another server.
 var HomeOnly = map[string]string{

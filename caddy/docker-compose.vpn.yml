@@ -20,5 +20,9 @@ services:
       # A self-hosted NetBird control plane's admin listener (hsctl sets it): on this box, or the
       # VPS's NetBird address. Unset, netbird-admin.APP_DOMAIN answers 502.
       NETBIRD_ADMIN_UPSTREAM: ${NETBIRD_ADMIN_UPSTREAM:-127.0.0.1:9}
+      # The VPN names of the apps that were moved to another server (hsctl apps move): they're
+      # served there, and this Caddy no longer answers them. hsctl sets it; the default is a name
+      # that can't exist.
+      MOVED_HOSTS: ${MOVED_HOSTS:-moved.invalid}
     volumes:
       - ./vpn.caddy:/etc/caddy/sites.d/vpn.caddy:ro

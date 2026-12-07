@@ -10,3 +10,6 @@ import (
 func ServerPlace(m Machine, image string, out io.Writer) backup.Place {
 	return &serverPlace{m: m, image: image, out: out, err: out}
 }
+
+// Untar is the unpacking of a volume that came from a server.
+var Untar = untar

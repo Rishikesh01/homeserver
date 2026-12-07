@@ -18,28 +18,48 @@ func (a *app) addMoveCmds(apps *cobra.Command) {
 	where := &cobra.Command{Use: "where", Short: "Where each app runs: this server, or a server it was moved to",
 		Args: cobra.NoArgs, RunE: a.inRepo(func(*cobra.Command, []string) error {
 			tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-			fmt.Fprintln(tw, "APP\tRUNS ON\tOLD COPY KEPT ON\tMOVED\tSNAPSHOT")
+			fmt.Fprintln(tw, "APP\tRUNS ON\tVPN NAME\tLEADS TO\tOLD COPY KEPT ON\tMOVED\tSNAPSHOT")
+			var astray []string
 			for _, p := range a.move.Where() {
 				snap := p.Snapshot
 				if len(snap) > 8 {
 					snap = snap[:8]
 				}
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", p.App, p.On, orDash(p.Previous), orDash(p.MovedAt), orDash(snap))
+				// Where the name leads is what NetBird's zone was last told, read from this
+				// server's own records: nothing is asked of the network here.
+				url, leads, addr := a.access.Name(p.App)
+				if url != "" && leads != p.On {
+					astray = append(astray, fmt.Sprintf("%s runs on %s but its name leads to %s", p.App, p.On, leads))
+				}
+				if addr != "" {
+					leads += " (" + addr + ")"
+				}
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", p.App, p.On, orDash(url), orDash(leads), orDash(p.Previous), orDash(p.MovedAt), orDash(snap))
 			}
-			return tw.Flush()
+			if err := tw.Flush(); err != nil {
+				return err
+			}
+			for _, l := range astray {
+				fmt.Printf("\n!! %s — moving it again puts that right (sudo hsctl apps move)\n", l)
+			}
+			return nil
 		})}
 
 	move := &cobra.Command{Use: "move APP", Short: "Move an app to another server, or back to this one; the old copy is kept until remove-old [root]",
 		Long: "Moves one app to a server registered with `hsctl server add`, to the control plane's VPS (--to vps,\n" +
-			"while the control plane runs on one hsctl made), or back here (--to homeserver).\n\n" +
-			"A backup is taken first, and the app's data in that snapshot (or the one --snapshot names) is restored\n" +
-			"on the destination. The app keeps running where it is until it answers at the new place; then it is\n" +
-			"stopped at the old one, which keeps its data so the move can be undone by moving it back. Delete\n" +
-			"that copy with `hsctl apps remove-old` once you're sure.\n\n" +
-			"On a server the app's port is published on that machine's loopback only, under the number it has on\n" +
-			"the home network: nothing is opened to the internet.\n\n" +
-			"Coming back from a server, no fresh backup can be taken yet: the app returns as it was in a snapshot\n" +
-			"of this server's backups, so one has to be chosen with --snapshot or --latest. Pi-hole stays at home.",
+			"while the control plane runs on one hsctl made), or back here (--to homeserver). Pi-hole stays at home.\n\n" +
+			"The app is stopped where it runs, backed up as it is at that moment, restored from that snapshot at\n" +
+			"the new place and started there: nothing written to it is lost on the way. The place it leaves keeps\n" +
+			"its data, stopped, so the move can be undone by moving it back; delete that copy with\n" +
+			"`hsctl apps remove-old` once you're sure. If anything fails, the app is started again where it was.\n\n" +
+			"On a server the app is reached at its VPN name only (https://<app>.<your app domain>), also while this\n" +
+			"server is off: the server gets a front door of its own on its NetBird address, with a certificate for\n" +
+			"the app names. That needs a Cloudflare token for servers, stored once: hsctl infra token\n" +
+			"cloudflare-servers. The app's port is also published on that machine's loopback, for ssh -L; nothing\n" +
+			"is opened to the internet.\n\n" +
+			"--snapshot restores an older snapshot instead: the app then keeps running until it answers at the new\n" +
+			"place, and what changed since that snapshot stays behind in the copy that's kept. --source-gone brings\n" +
+			"an app back from a server that can't be reached any more, out of a snapshot (--snapshot or --latest).",
 		Args: cobra.ExactArgs(1), RunE: a.inRepo(a.locked("apps move", 0, func(c *cobra.Command, args []string) error {
 			// The backup a move starts with reads Docker's volume files, and the files it restores
 			// keep their owners only when root extracts them.
@@ -54,15 +74,17 @@ func (a *app) addMoveCmds(apps *cobra.Command) {
 			return a.move.Move(o)
 		}))}
 	move.Flags().String("to", "", "where to: a server's name (hsctl server list), vps, or homeserver")
-	move.Flags().String("snapshot", "", "restore this snapshot's data instead of the one the move takes (ids: hsctl backup list)")
-	move.Flags().Bool("latest", false, "coming back from a server: restore the newest snapshot, without what changed on the server since")
-	move.Flags().Bool("source-gone", false, "the server the app runs on can't be reached any more: don't stop it there, keep no old copy")
+	move.Flags().String("snapshot", "", "restore this older snapshot's data instead of the app as it is now (ids: hsctl backup list)")
+	move.Flags().Bool("latest", false, "from a server: restore the newest snapshot there is, without fetching what changed on the server since")
+	move.Flags().Bool("source-gone", false, "the server the app runs on can't be reached any more: don't stop it or fetch from it, keep no old copy (needs --snapshot or --latest)")
 
 	removeOld := &cobra.Command{Use: "remove-old APP", Short: "Delete the stopped copy an app left where it ran before its last move",
 		Args: cobra.ExactArgs(1), RunE: a.inRepo(a.locked("apps remove-old", 0, func(c *cobra.Command, args []string) error {
-			return a.confirmed(c, func(confirm string) error { return a.move.RemoveOld(args[0], confirm) })
+			unreachable, _ := c.Flags().GetBool("unreachable")
+			return a.confirmed(c, func(confirm string) error { return a.move.RemoveOld(args[0], confirm, unreachable) })
 		}))}
 	removeOld.Flags().String("confirm", "", "the app's name, to confirm deleting its old copy")
+	removeOld.Flags().Bool("unreachable", false, "if the server with the old copy can't be reached, forget the copy instead (nothing is deleted there)")
 
 	apps.AddCommand(where, move, removeOld)
 }
