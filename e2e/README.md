@@ -97,9 +97,7 @@ it shows the data arrived whole, not just that a page loads
 ([tools/probe](tools/probe/main.go)).
 
 A scenario can be run again on a rig that was used: it finds what earlier runs left and
-carries on. One exception today: `move-app` a second time on the same rig fails when
-Nextcloud comes home, because of a bug in hsctl (its LAN address drops out of Nextcloud's
-trusted domains on the second round trip). `make e2e` from the start is not affected.
+carries on.
 
 ## What it cannot prove
 
