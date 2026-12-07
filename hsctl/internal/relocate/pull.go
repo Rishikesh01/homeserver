@@ -44,32 +44,42 @@ func (s *Service) pullScratch() string { return s.Repo.Path(paths.Backups, "pull
 // changed on this box. One from then on wraps backup.ErrCopyBroken: the volumes here are part old,
 // part new, and must not go into a snapshot as the app's last good data.
 func (s *Service) Pull(app, staging string) error {
+	warning, err := s.pull(app, staging)
+	if warning != "" {
+		// Said with whatever else went wrong: an error must not hide that the app is down there.
+		return &backup.FetchWarning{Msg: warning, Err: err}
+	}
+	return err
+}
+
+// pull is Pull; warning is what it left wrong on the app's server, whether or not it went through.
+func (s *Service) pull(app, staging string) (warning string, err error) {
 	st := s.LoadState()
 	place := st.Apps[app].place()
 	if place == Home {
-		return nil
+		return warning, nil
 	}
 	srv, err := s.lookup(st, place)
 	if err != nil {
-		return err
+		return warning, err
 	}
 	x, done, err := s.open(place, srv, false)
 	if err != nil {
-		return err
+		return warning, err
 	}
 	defer done()
 	all, err := x.allVolumes(app)
 	if err != nil {
-		return err
+		return warning, err
 	}
 	vols := backup.AppVolumes(all, app)
 	if len(vols) == 0 {
-		return nil // an app that keeps no data
+		return warning, nil // an app that keeps no data
 	}
 	scratch := s.pullScratch()
 	defer os.RemoveAll(scratch)
 	if err := backup.PrepareTarget(scratch); err != nil {
-		return err
+		return warning, err
 	}
 	// The layout of an extracted snapshot, so that the same code checks it and puts it into the volumes.
 	data := func(vol string) string {
@@ -77,52 +87,67 @@ func (s *Service) Pull(app, staging string) error {
 	}
 	for _, vol := range vols {
 		if err := x.fetch(vol, "tar -C /data -cf - .", data(vol)); err != nil {
-			return fmt.Errorf("fetching %s from %s: %w", vol, place, err)
+			return warning, fmt.Errorf("fetching %s from %s: %w", vol, place, err)
 		}
 		s.say("  fetched %s from %s", vol, place)
 	}
 	dump := ""
 	switch app {
 	case layout.Vaultwarden:
-		if err := x.fetchVaultwardenDB(data(layout.VaultwardenVolume)); err != nil {
-			return err
+		if warning, err = x.fetchVaultwardenDB(data(layout.VaultwardenVolume)); err != nil {
+			return warning, err
 		}
 	case layout.NextcloudFolder:
 		if dump, err = x.dumpNextcloud(scratch); err != nil {
-			return err
+			return warning, err
 		}
 	}
 	plan, err := backup.PlanApp(app, scratch, vols)
 	if err != nil {
-		return fmt.Errorf("what came from %s isn't %s's data: %w", place, app, err)
+		return warning, fmt.Errorf("what came from %s isn't %s's data: %w", place, app, err)
 	}
 	broken := func(err error) error {
 		return fmt.Errorf("replacing the copy of %s on this server with its data from %s: %w: %w", app, place, backup.ErrCopyBroken, err)
 	}
+	// From here the volumes on this box are neither the old copy nor the new one, until the end:
+	// the mark keeps them out of a snapshot if this breaks off, tonight and on later nights.
+	mark := backup.IncompleteMark(s.Repo, app)
+	if err := fsutil.WritePrivate(mark, "the copy of "+app+"'s data on this server was being replaced\n"); err != nil {
+		return warning, err
+	}
+	// whole: the copy is complete again.
+	whole := func() error {
+		if err := os.Remove(mark); err != nil {
+			// The copy is good; only its mark is wrong, and would keep it out of the snapshots.
+			warning = strings.TrimSpace(warning + "\n" + fmt.Sprintf("the copy of %s on this server is whole again, but the file that marks it "+
+				"incomplete couldn't be removed (%v): delete %s, or the backups keep leaving %s out", app, err, mark, app))
+		}
+		return nil
+	}
 	if _, err := s.Backup.Put(plan, s.Backup.Here()); err != nil {
-		return broken(err)
+		return warning, broken(err)
 	}
 	// The staged databases belong to the data just put in place: Vaultwarden's is inside its
 	// volume, Nextcloud's is the dump from its server — or none, when it's at rest there.
 	switch app {
 	case layout.Vaultwarden:
 		if err := os.RemoveAll(filepath.Join(staging, layout.Vaultwarden)); err != nil {
-			return broken(err)
+			return warning, broken(err)
 		}
 	case layout.NextcloudFolder:
 		staged := filepath.Join(staging, backup.NextcloudDumpFile)
 		if dump == "" {
 			if err := os.Remove(staged); err != nil && !os.IsNotExist(err) {
-				return broken(err)
+				return warning, broken(err)
 			}
-			return nil
+			return warning, whole()
 		}
 		if err := os.Rename(dump, staged); err != nil {
-			return broken(err)
+			return warning, broken(err)
 		}
 		fsutil.InheritOwner(staged)
 	}
-	return nil
+	return warning, whole()
 }
 
 // running reports whether a container runs at the site.
@@ -177,9 +202,11 @@ const vaultwardenDB = `cd /data && set -- db.sqlite3*; [ -e "$1" ] || exit 0; ta
 // fetchVaultwardenDB replaces the database files in dir — fetched with the rest of the volume
 // while Vaultwarden ran, so possibly torn — with a consistent set, copied while Vaultwarden is
 // stopped on the server for that moment. Stopped already, the files that came are at rest.
-func (x *site) fetchVaultwardenDB(dir string) error {
+// warning is set when the copy went well but Vaultwarden couldn't be started there again: the
+// backup must end with that, or the password manager stays down unnoticed.
+func (x *site) fetchVaultwardenDB(dir string) (warning string, err error) {
 	if !x.running(layout.Vaultwarden) {
-		return nil
+		return "", nil
 	}
 	restart := func() error {
 		_, err := x.docker("", "start", layout.Vaultwarden)
@@ -188,36 +215,44 @@ func (x *site) fetchVaultwardenDB(dir string) error {
 	// As at home: an interrupt during the stop restarts the password manager before hsctl exits.
 	closeWindow := backup.StopWindow(x.s.Err, layout.Vaultwarden+" on "+x.name, restart)
 	defer closeWindow()
+	down := func(err error) string {
+		msg := fmt.Sprintf("vaultwarden is DOWN on %s: it couldn't be started again after the backup's brief stop (%v) — start it there: %s",
+			x.name, firstLine(err.Error()), startHint(x.name, layout.Vaultwarden))
+		fmt.Fprintln(x.s.Err, msg)
+		return msg
+	}
 	if _, err := x.docker("", "stop", layout.Vaultwarden); err != nil {
-		_ = restart()
-		return err
+		// A stop that failed may have stopped it all the same.
+		if rerr := restart(); rerr != nil {
+			warning = down(rerr)
+		}
+		return warning, err
 	}
 	fresh := dir + ".db"
 	defer os.RemoveAll(fresh)
 	ferr := x.fetch(layout.VaultwardenVolume, vaultwardenDB, fresh)
 	// Always, even if the copy failed: the password manager is never left down.
 	if err := restart(); err != nil {
-		fmt.Fprintf(x.s.Err, "vaultwarden: WARNING — it couldn't be started again on %s after the backup's brief stop (%v): start it there: %s\n",
-			x.name, err, startHint(x.name, layout.Vaultwarden))
+		warning = down(err)
 	}
 	if ferr != nil {
-		return fmt.Errorf("copying Vaultwarden's database from %s: %w", x.name, ferr)
+		return warning, fmt.Errorf("copying Vaultwarden's database from %s: %w", x.name, ferr)
 	}
 	// The whole set is replaced: a -wal that was there while it ran and is gone now must not stay.
 	torn, _ := filepath.Glob(filepath.Join(dir, "db.sqlite3*"))
 	for _, f := range torn {
 		if err := os.Remove(f); err != nil {
-			return err
+			return warning, err
 		}
 	}
 	set, _ := filepath.Glob(filepath.Join(fresh, "db.sqlite3*"))
 	for _, f := range set {
 		if err := os.Rename(f, filepath.Join(dir, filepath.Base(f))); err != nil {
-			return err
+			return warning, err
 		}
 	}
 	x.s.say("  vaultwarden: copied its database while it was stopped on %s for a moment", x.name)
-	return nil
+	return warning, nil
 }
 
 // dumpNextcloud writes a consistent dump of Nextcloud's database on the server into dir and

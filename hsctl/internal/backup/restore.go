@@ -273,6 +273,13 @@ func (s *Service) IntoVolumes(target string) (err error) {
 		return err
 	}
 	restoredAll = true
+	// An away app's copy here that a fetch had left incomplete is whole again, if the snapshot
+	// held it.
+	for _, app := range layout.Apps() {
+		if len(AppVolumes(done, app)) > 0 {
+			_ = os.Remove(IncompleteMark(s.Repo, app))
+		}
+	}
 	fmt.Fprintf(s.Out, "\nrestored %d volume(s). starting the stack...\n\n== starting the stack ==\n", len(done))
 	return s.Stack.Up()
 }

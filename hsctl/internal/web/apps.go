@@ -430,7 +430,7 @@ const appsTmpl = `{{head "Apps"}}{{shell "apps"}}
     <select class="in" id="mvto" name="to">{{range .Places}}<option value="{{.ID}}">{{.Label}}</option>{{end}}</select></div>
   <div class="field"><label for="mvsnap">With its data from</label>
     <select class="in" id="mvsnap" name="snapshot"><option value="">A fresh backup taken now</option>{{range .Snapshots}}<option value="{{.ID}}">The snapshot of {{.Label}}</option>{{end}}</select>
-    <p class="hint">{{if .SnapErr}}The older snapshots can't be listed: {{.SnapErr}}{{else}}With an older snapshot, what changed since then is not moved. It stays in the old copy.{{end}}</p></div>
+    <p class="hint">{{if .SnapErr}}The older snapshots can't be listed: {{.SnapErr}}{{else}}With an older snapshot, what changed since then is not moved. From this server, it is in the backup the move takes first, and in the old copy here only until the next backup. From another server no backup is taken: it stays only in the old copy there.{{end}}</p></div>
   </div>
   <button class="btn">Move</button>
 </form>{{else if not (or .RemoteOff .NoToken .NoServers)}}<p class="hint">No app can be moved right now: an app has to be switched on to move.</p>{{end}}

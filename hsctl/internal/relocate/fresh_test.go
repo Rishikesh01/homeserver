@@ -212,32 +212,108 @@ func TestBackupFetchesFromTheServer(t *testing.T) {
 }
 
 // TestBackupWithABrokenCopy: when an away app's data arrived but replacing its volumes here broke
-// off, they are part old, part new. That is no "last good copy": no snapshot is taken of it, and
-// the earlier ones stay.
+// off, they are part old, part new. That is no "last good copy": the app is left out of the
+// snapshot — also on a later night when its server can't be reached — while every other app is
+// backed up and can be moved, and nothing is pruned. The next fetch that goes through heals it.
 func TestBackupWithABrokenCopy(t *testing.T) {
 	w := newWorld(t)
 	w.mustMove(move("nextcloud", "nas"))
-	itest.WriteFile(t, w.machines[serverHost].state, "pgdump", "CREATE TABLE notes();"+pgFooter)
+	nas := w.machines[serverHost]
+	itest.WriteFile(t, nas.state, "pgdump", "CREATE TABLE notes();"+pgFooter)
+	stale := func(err error) {
+		t.Helper()
+		var partial *backup.ProblemsError
+		if !errors.As(err, &partial) || !slices.Equal(partial.Stale, []string{"nextcloud"}) {
+			t.Fatalf("backup = %v, want a snapshot with nextcloud named as not freshly in it", err)
+		}
+		wantErr(t, err, "nextcloud (on nas) is NOT in this snapshot")
+		if w.snapFile("nextcloud_nc-data", "admin", "files", "note.txt") != "" {
+			t.Error("the incomplete copy of nextcloud's files is in the snapshot")
+		}
+		if w.snapFile("stirling_stirling-config", "settings.yml") == "" {
+			t.Error("the other apps aren't in the snapshot")
+		}
+		if w.index("restic forget") >= 0 {
+			t.Error("old snapshots were pruned though an app isn't in the new one")
+		}
+	}
 	snaps := len(w.restic.snaps)
 	w.clearLog()
 	w.failOn("home/-: volume create nextcloud_nc-data")
-	err := w.backup.Run()
-	wantErr(t, err, "NO snapshot was taken")
-	var partial *backup.ProblemsError
-	if errors.As(err, &partial) {
-		t.Errorf("a broken copy was reported as a snapshot with problems: %v", err)
+	stale(w.backup.Run())
+	if len(w.restic.snaps) != snaps+1 {
+		t.Fatalf("%d snapshots, want one more", len(w.restic.snaps))
 	}
-	if len(w.restic.snaps) != snaps || w.index("restic backup") >= 0 || w.index("restic forget") >= 0 {
-		t.Errorf("a snapshot was taken or pruned over a broken copy: %v", w.log())
+	// The next night the server is off: the copy here is still the broken one, and still left out.
+	w.failOn("nothing at all")
+	nas.off = true
+	w.clearLog()
+	stale(w.backup.Run())
+	// Coming home out of the newest snapshot would be coming home with nothing: refused, and the
+	// copy stays marked incomplete.
+	err := w.svc.Move(relocate.MoveOptions{App: "nextcloud", To: "homeserver", SourceGone: true, Latest: true})
+	wantErr(t, err, "doesn't hold nextcloud's volume")
+	wantErr(t, err, "pick an older one with --snapshot")
+	if _, serr := os.Stat(backup.IncompleteMark(w.repo, "nextcloud")); serr != nil {
+		t.Errorf("the copy is no longer marked incomplete: %v", serr)
 	}
-	// The next run, with nothing in the way, fills the copy again and is whole.
+	// Another app's move isn't held up by it.
+	nas.off = false
+	w.failOn("home/-: volume create nextcloud_nc-data")
+	w.mustMove(move("stirling", "nas"))
+	// With nothing in the way the copy is filled again, and the snapshot is whole.
 	w.failOn("nothing at all")
 	if err := w.backup.Run(); err != nil {
 		t.Fatalf("the backup after that: %v", err)
 	}
-	if len(w.restic.snaps) != snaps+1 {
-		t.Error("the backup after that took no snapshot")
+	if w.snapFile("nextcloud_nc-data", "admin", "files", "note.txt") == "" {
+		t.Error("nextcloud's files aren't in the snapshot after a fetch that went through")
 	}
+}
+
+// TestBackupSaysVaultwardenStayedDown: the backup stops Vaultwarden on its server for a moment. If
+// it can't be started there again, the data is still saved — and the backup ends with a problem,
+// so that the password manager isn't down unnoticed.
+func TestBackupSaysVaultwardenStayedDown(t *testing.T) {
+	w := newWorld(t)
+	w.mustMove(move("vaultwarden", "nas"))
+	itest.WriteFile(t, volume(w.machines[serverHost].state, layout.VaultwardenVolume), "db.sqlite3", "vault db v2 on nas")
+	w.failOn(serverHost + "/-: start vaultwarden")
+	err := w.backup.Run()
+	var partial *backup.ProblemsError
+	if !errors.As(err, &partial) || len(partial.Stale) != 0 {
+		t.Fatalf("backup = %v, want a saved snapshot with a problem and no stale app", err)
+	}
+	wantErr(t, err, "vaultwarden is DOWN on nas")
+	if w.snapFile(layout.VaultwardenVolume, "db.sqlite3") != "vault db v2 on nas" {
+		t.Error("the snapshot doesn't hold the data that was fetched")
+	}
+	// Also when the fetch itself then fails: the app is stale, and still said to be down.
+	w = newWorld(t)
+	w.mustMove(move("vaultwarden", "nas"))
+	w.failOn(serverHost+"/-: start vaultwarden", "home/-: volume create "+layout.VaultwardenVolume)
+	err = w.backup.Run()
+	if !errors.As(err, &partial) || !slices.Equal(partial.Stale, []string{"vaultwarden"}) {
+		t.Fatalf("backup = %v, want vaultwarden stale", err)
+	}
+	wantErr(t, err, "vaultwarden is DOWN on nas")
+	wantErr(t, err, "vaultwarden (on nas) is NOT in this snapshot")
+}
+
+// TestSnapshotMoveLeavesNoStagedDatabase: a move with an older snapshot backs the app up while it
+// runs, which stages its database. Once the app has left, that staged copy is older than the
+// database in the copy kept here, and a restore would lay it over it: it goes with the move.
+func TestSnapshotMoveLeavesNoStagedDatabase(t *testing.T) {
+	w := newWorld(t)
+	if err := w.backup.Run(); err != nil {
+		t.Fatal(err)
+	}
+	old := w.restic.snaps[0].ID
+	w.mustMove(relocate.MoveOptions{App: "vaultwarden", To: "nas", Snapshot: old[:8]})
+	if _, err := os.Stat(w.repo.Path(paths.Staging, "vaultwarden")); err == nil {
+		t.Error("the database staged while vaultwarden still ran here was left in staging")
+	}
+	wantErr(t, w.svc.Move(relocate.MoveOptions{App: "stirling", To: "nas", Latest: true}), "--latest brings an app back")
 }
 
 // TestComeHomeFresh: an app comes home with the data it has on its server today — stopped there,
