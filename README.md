@@ -106,6 +106,21 @@ It needs a domain whose DNS is at Cloudflare. What each choice needs and costs:
 
 ## 📸 A look around
 
+Recorded in the [end-to-end rig](e2e/README.md), a pretend homeserver with stand-ins for the
+cloud, so the names and logins in them are throwaway ones.
+
+**First login**: the setup wizard configures every app and starts them.
+
+<img src="docs/screenshots/setup.gif" alt="The setup wizard: settings, the generated logins, every app starting" width="820">
+
+**Remote access**: two tokens and a few names in, the VPN's control plane on a VPS out.
+
+<img src="docs/screenshots/remote-access-setup.gif" alt="Setting up remote access from the dashboard, ending at 'Remote access is on'" width="820">
+
+**Moving an app**: add a machine, check it, and the password manager runs there half a minute later.
+
+<img src="docs/screenshots/app-move.gif" alt="Backups set up, a machine added and checked, Vaultwarden moved to it from the Apps page" width="820">
+
 <details>
 <summary><b>Screenshots</b>: install, the admin area, backups, remote access</summary>
 
