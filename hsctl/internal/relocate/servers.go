@@ -53,6 +53,13 @@ func parseTarget(target string, port int) (Server, error) {
 	return Server{Host: host, User: user, Port: port}, nil
 }
 
+// ValidTarget reports whether target (user@host) and port can be a server's login, as AddServer
+// would take them.
+func ValidTarget(target string, port int) error {
+	_, err := parseTarget(target, port)
+	return err
+}
+
 // AddServer registers a machine under name and makes the first contact with it: that pins its SSH
 // host key, which every later connection insists on. It prints the public key the machine has to
 // accept; until it does, the contact ends at the login, with the host key already pinned.

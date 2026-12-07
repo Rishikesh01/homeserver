@@ -726,3 +726,49 @@ func TestMoveFailsLayingTheDatabaseOver(t *testing.T) {
 		t.Errorf("left on the server: %v", found)
 	}
 }
+
+// TestForTheDashboard: what the dashboard asks before it offers anything. An old copy is named
+// with the word that deletes it, and asking changes nothing; a login is checked as `server add`
+// would; "vps" is offered only while the control plane runs on one.
+func TestForTheDashboard(t *testing.T) {
+	w := newWorld(t)
+	s := w.svc
+	if want, losses := s.OldCopy("vaultwarden"); want != "" || losses != nil {
+		t.Errorf("an app that never moved has an old copy: %q %q", want, losses)
+	}
+	w.mustMove(move("vaultwarden", "nas"))
+	before := w.state()
+	want, losses := s.OldCopy("vaultwarden")
+	if want != "vaultwarden" || len(losses) == 0 || !strings.Contains(losses[0], "Delete the stopped copy of vaultwarden on this server") {
+		t.Errorf("the old copy at home: %q %q", want, losses)
+	}
+	if want, _ := s.OldCopy("no-such-app"); want != "" {
+		t.Errorf("an unknown app has an old copy: %q", want)
+	}
+	if after := w.state(); after.Apps["vaultwarden"] != before.Apps["vaultwarden"] {
+		t.Errorf("asking about the old copy changed the records: %+v", after.Apps)
+	}
+	snaps, err := s.Snapshots()
+	if err != nil || len(snaps) == 0 || snaps[len(snaps)-1].ID != w.state().Apps["vaultwarden"].Snapshot {
+		t.Errorf("the snapshots = %+v, %v; the last should be the one the move took", snaps, err)
+	}
+	for target, ok := range map[string]bool{
+		"ops@nas.example.net": true, "_svc@192.168.1.20": true, "ops@::1": true,
+		"nas.example.net": false, "@nas": false, "ops@": false, "Ops@nas": false, "-o@nas": false,
+		"ops@nas;id": false, "ops@$(id)": false, "ops@nas box": false, "ops@-oProxyCommand": false, "ops@nas\n--port": false,
+	} {
+		if err := relocate.ValidTarget(target, 22); (err == nil) != ok {
+			t.Errorf("ValidTarget(%q) = %v, want ok=%v", target, err, ok)
+		}
+	}
+	if err := relocate.ValidTarget("ops@nas", 70000); err == nil {
+		t.Error("port 70000 is accepted")
+	}
+	if got := s.VPSHost(); got != "" {
+		t.Errorf("a VPS is offered though the control plane isn't on one: %q", got)
+	}
+	w.vps = "203.0.113.7"
+	if got := s.VPSHost(); got != "203.0.113.7" {
+		t.Errorf("the VPS = %q, want 203.0.113.7", got)
+	}
+}

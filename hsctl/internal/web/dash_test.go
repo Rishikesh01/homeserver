@@ -36,6 +36,7 @@ import (
 	"github.com/Rishikesh01/homeserver/hsctl/internal/provision"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/registry"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/relocate"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/remote"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/restic"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/stack"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/sysinfo"
@@ -112,8 +113,10 @@ func newDash(t *testing.T, repo paths.Repo, reg *registry.Client) *dash {
 		return nil, errors.New("no network in tests")
 	}
 	acc.Out, acc.Err = out, out
+	mv := relocate.New(repo, store, bk, remote.Local{Root: repo.Root, CLI: dk}, access.Keys(repo))
+	mv.Out, mv.Err = out, out
 	s := web.New(repo, password, web.Deps{
-		Access:   acc,
+		Access: acc, Move: mv,
 		Settings: store, Provision: prov, Stack: st, Backup: bk, Restic: rs, Updates: upd, Devices: devs,
 		Sysinfo: sysinfo.New(devs, priv.Root{}, func() (string, bool) { return "", false }),
 		Docker:  dk, Jobs: jr, Lock: lock, Priv: priv.Root{},
