@@ -50,7 +50,7 @@ func TestMoveHomeFailures(t *testing.T) {
 		{"starting it at home", func(w *world) { w.failOn("home/vaultwarden: compose up") },
 			relocate.MoveOptions{Latest: true}, "the daemon refused", "The old copy that was kept there went with it", ""},
 		{"stopping it on the server", func(w *world) { w.failOn(serverHost + "/vaultwarden: compose down") },
-			relocate.MoveOptions{Latest: true}, "the daemon refused", "vaultwarden still runs on nas, as before", ""},
+			relocate.MoveOptions{Latest: true}, "the daemon refused", "vaultwarden is running on nas again, as before", ""},
 		{"the server is off", func(w *world) { w.machines[serverHost].off = true },
 			relocate.MoveOptions{Latest: true}, "add --source-gone", "can't log in to nas", "homeserver"},
 	}
@@ -113,21 +113,51 @@ func TestInterruptedMove(t *testing.T) {
 	}
 }
 
-// TestPublish: the step that will point an app's VPN name at its new place runs once the app
-// answers there and before it stops where it was; the place it left is withdrawn afterwards.
+// TestPublish: an app's VPN name follows it. Whether it can is asked before anything is touched;
+// the name is pointed at the new place once the app answers there, and what served it at a server
+// the app left is cleared once the move is recorded. (This box's own Caddy follows in Publish, so
+// nothing is cleared for "homeserver".)
 func TestPublish(t *testing.T) {
 	w := newWorld(t)
 	w.svc.Publish = publisher{w}
+
+	w.readyErr = errors.New("store the servers' token first: hsctl infra token cloudflare-servers")
+	w.clearLog()
+	wantErr(t, w.svc.Move(move("stirling", "nas")), "hsctl infra token cloudflare-servers")
+	for _, l := range w.log() {
+		for _, verb := range []string{"compose up", "compose down", "volume create", " run ", "restic", "publish"} {
+			if strings.Contains(l, verb) {
+				t.Errorf("a name that can't follow was found out after something was done: %s", l)
+			}
+		}
+	}
+	if !running(w.home, "stirling-pdf") {
+		t.Fatal("the app was stopped for a move that was refused")
+	}
+	w.readyErr = nil
+
 	w.mustMove(move("stirling", "nas"))
-	if got := strings.Join(w.pub, ", "); got != "publish stirling nas, unpublish stirling homeserver" {
+	if got := strings.Join(w.pub, ", "); got != "publish stirling nas" {
 		t.Errorf("calls: %s", got)
 	}
-	up, pub, down := w.index(serverHost+"/stirling: compose up"), w.index("publish stirling nas"), w.index("home/stirling: compose down")
-	if up < 0 || pub < up || down < pub {
-		t.Errorf("out of order (up %d, publish %d, down %d):\n%s", up, pub, down, strings.Join(w.log(), "\n"))
+	up, pub := w.index(serverHost+"/stirling: compose up"), w.index("publish stirling nas")
+	if up < 0 || pub < up {
+		t.Errorf("out of order (up %d, publish %d):\n%s", up, pub, strings.Join(w.log(), "\n"))
 	}
-	if strings.Contains(w.out.String(), "doesn't lead there yet") {
-		t.Error("the note about the VPN name is for when nothing publishes it")
+	if strings.Contains(w.out.String(), "doesn't lead there yet") || !strings.Contains(w.out.String(), "https://pdf."+appDomain) {
+		t.Errorf("the move should say where the app is reached now:\n%s", w.out.String())
+	}
+
+	// Home again: the name comes back once the app answers here, then the server is cleared.
+	w.pub = nil
+	w.clearLog()
+	w.mustMove(move("stirling", "homeserver"))
+	if got := strings.Join(w.pub, ", "); got != "publish stirling homeserver, unpublish stirling nas" {
+		t.Errorf("calls on the way home: %s", got)
+	}
+	up, pub = w.index("home/stirling: compose up"), w.index("publish stirling homeserver")
+	if up < 0 || pub < up {
+		t.Errorf("out of order on the way home (up %d, publish %d):\n%s", up, pub, strings.Join(w.log(), "\n"))
 	}
 }
 
@@ -172,7 +202,7 @@ func TestVPS(t *testing.T) {
 		}},
 		{"its old copy still holds the server", func() error { return s.Busy(vpsHost) }, "the old copy of stirling is kept there", nil},
 		{"until that's deleted", func() error {
-			if err := s.RemoveOld("stirling", "stirling"); err != nil {
+			if err := s.RemoveOld("stirling", "stirling", false); err != nil {
 				return err
 			}
 			return s.Busy(vpsHost)
@@ -206,17 +236,18 @@ func TestVPS(t *testing.T) {
 }
 
 // TestAway: with an app on another server, the stack on this box neither starts nor stops it (nor
-// deletes the copy it left with --volumes), its switch is refused, and a backup doesn't stop or
-// dump it — and still succeeds, with the copy left here in the snapshot as it lies.
+// deletes the copy it left with --volumes, and says so), its switch is refused, and a backup
+// doesn't stop or dump anything of it on this box: it fetches the app's data from its server.
 func TestAway(t *testing.T) {
 	w := newWorld(t)
 	w.mustMove(move("vaultwarden", "nas"))
 	w.mustMove(move("nextcloud", "nas"))
+	itest.WriteFile(t, w.machines[serverHost].state, "pgdump", "CREATE TABLE notes_on_nas();"+pgFooter)
 	st := w.stack()
 	touched := func(what string) error {
 		for _, l := range w.log() {
 			for _, app := range []string{"vaultwarden", "nextcloud"} {
-				if strings.HasPrefix(l, "home/"+app+": compose") || strings.Contains(l, "stop "+app) || strings.Contains(l, "pg_dump") {
+				if strings.HasPrefix(l, "home/"+app+": compose") || (strings.HasPrefix(l, "home/") && (strings.Contains(l, "stop "+app) || strings.Contains(l, "pg_dump"))) {
 					return fmt.Errorf("%s touched an app that isn't here: %s", what, l)
 				}
 			}
@@ -252,27 +283,30 @@ func TestAway(t *testing.T) {
 			}
 			return nil
 		}},
-		{"a backup", w.backup.Run, "", []string{"vaultwarden runs on nas: this snapshot doesn't have its data there", "nextcloud runs on nas"}, func() error {
+		{"a backup", w.backup.Run, "", []string{"vaultwarden runs on nas: fetching its data", "nextcloud runs on nas: fetching its data"}, func() error {
 			snap := w.restic.snaps[len(w.restic.snaps)-1]
 			if got := itest.ReadFile(filepath.Join(snap.dir, "var/lib/docker/volumes", layout.VaultwardenVolume, "_data", "db.sqlite3")); got != "vault db v1" {
-				return fmt.Errorf("the copy left here isn't in the snapshot as it lies: %q", got)
+				return fmt.Errorf("vaultwarden's data in the snapshot: %q", got)
 			}
-			for _, staged := range []string{"vaultwarden", "nextcloud-db.sql"} {
-				if _, err := os.Stat(w.repo.Path(paths.Staging, staged)); err == nil {
-					return fmt.Errorf("a stale %s from before the move is staged", staged)
-				}
+			// Vaultwarden's database came inside its volume; Nextcloud's dump is its server's.
+			if _, err := os.Stat(w.repo.Path(paths.Staging, "vaultwarden")); err == nil {
+				return errors.New("a stale copy of Vaultwarden's database from before the move is staged")
+			}
+			if got := itest.ReadFile(w.repo.Path(paths.Staging, "nextcloud-db.sql")); !strings.Contains(got, "notes_on_nas") {
+				return fmt.Errorf("the staged dump isn't the one from Nextcloud's server: %q", got)
 			}
 			return touched("the backup")
 		}},
-		{"down, volumes and all", func() error { return st.Down(true, false) }, "", []string{"(nextcloud runs on nas, not here"}, func() error {
-			if itest.ReadFile(volume(w.home, layout.VaultwardenVolume, "db.sqlite3")) != "vault db v1" {
-				return errors.New("--volumes deleted the copy the app left here")
-			}
-			if itest.ReadFile(volume(w.home, "stirling_stirling-config", "settings.yml")) != "" {
-				return errors.New("--volumes should still delete the data of what is here")
-			}
-			return touched("down")
-		}},
+		{"down, volumes and all", func() error { return st.Down(true, false) }, "",
+			[]string{"(nextcloud runs on nas, not here", "NOT deleted: the copy of vaultwarden's data kept on this server", "hsctl apps remove-old nextcloud"}, func() error {
+				if itest.ReadFile(volume(w.home, layout.VaultwardenVolume, "db.sqlite3")) != "vault db v1" {
+					return errors.New("--volumes deleted the copy the app left here")
+				}
+				if itest.ReadFile(volume(w.home, "stirling_stirling-config", "settings.yml")) != "" {
+					return errors.New("--volumes should still delete the data of what is here")
+				}
+				return touched("down")
+			}},
 	}
 	for _, s := range steps {
 		w.out.Reset()

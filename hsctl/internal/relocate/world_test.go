@@ -79,7 +79,11 @@ type world struct {
 	store  *config.Store
 	pub    []string // the Publisher's calls
 	pubErr error
-	vps    string // the host of the control plane's VPS, "" when it doesn't run on one
+	// readyErr is why an app's name couldn't follow it to another server.
+	readyErr error
+	// pubFail makes one call of the Publisher fail: "publish vaultwarden nas".
+	pubFail map[string]error
+	vps     string // the host of the control plane's VPS, "" when it doesn't run on one
 }
 
 // newWorld is a homeserver with its apps running and data in them, VPN mode on, a backup
@@ -143,6 +147,8 @@ func newWorld(t *testing.T) *world {
 	}
 	s.VPS = func() (relocate.Server, bool) { return relocate.Server{Host: w.vps, User: "admin"}, w.vps != "" }
 	w.svc = s
+	// As the real hsctl is wired: a backup fetches the data of an app that runs on a server.
+	w.backup.Fetch = s.Pull
 
 	for _, host := range []string{serverHost, otherHost, vpsHost} {
 		w.machine(host)
@@ -388,6 +394,7 @@ func (r *fakeRestic) Run(_ string, args ...string) error {
 		}
 		return r.restore(args[1:])
 	case "forget":
+		r.w.note("restic forget")
 		return nil
 	}
 	return fmt.Errorf("fake restic: %v", args)
@@ -500,13 +507,29 @@ func (w *world) stack() *stack.Service {
 // publisher records what the VPN names were pointed at.
 type publisher struct{ w *world }
 
+func (p publisher) Ready(place string) error {
+	if place == relocate.Home {
+		return nil
+	}
+	return p.w.readyErr
+}
+
 func (p publisher) Publish(app, place string) error {
-	p.w.pub = append(p.w.pub, "publish "+app+" "+place)
-	p.w.note("publish %s %s", app, place)
-	return p.w.pubErr
+	call := "publish " + app + " " + place
+	p.w.pub = append(p.w.pub, call)
+	p.w.note("%s", call)
+	if err := p.w.pubFail[call]; err != nil {
+		return err
+	}
+	if place != relocate.Home {
+		return p.w.pubErr
+	}
+	return nil
 }
 
 func (p publisher) Unpublish(app, place string) error {
-	p.w.pub = append(p.w.pub, "unpublish "+app+" "+place)
-	return nil
+	call := "unpublish " + app + " " + place
+	p.w.pub = append(p.w.pub, call)
+	p.w.note("%s", call)
+	return p.w.pubFail[call]
 }

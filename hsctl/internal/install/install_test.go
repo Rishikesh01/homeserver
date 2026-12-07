@@ -311,7 +311,21 @@ func TestUninstall(t *testing.T) {
 			}
 
 			s, out := newInstall(repo, tc.input)
+			// An app that was moved to another server, in the cases with something outside this machine.
+			if tc.outside {
+				s.Elsewhere = func() ([]string, []string) {
+					return []string{"vaultwarden runs on nas"}, []string{"the copy of vaultwarden's data kept on this server"}
+				}
+			}
 			err = s.Uninstall(tc.data, tc.all, tc.yes)
+			// Neither is an app on another server removed, and the copy of its data here isn't
+			// deleted with the rest without a word.
+			if said := strings.Contains(out.String(), "NOT removed: what is on other servers — vaultwarden runs on nas."); said != tc.outside {
+				t.Errorf("said what stays on other servers: %v, want %v\n%s", said, tc.outside, out.String())
+			}
+			if said := strings.Contains(out.String(), "Deleted with the app data: the copy of vaultwarden's data kept on this server."); said != (tc.outside && (tc.data || tc.all)) {
+				t.Errorf("said that an away app's copy here is deleted: %v\n%s", said, out.String())
+			}
 			// Said before anything is asked or removed, with the commands that tear it down, while
 			// hsctl and its tokens are still there to run them.
 			warned := strings.Contains(out.String(), "NOT removed: what remote access set up outside this machine")

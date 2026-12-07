@@ -126,7 +126,7 @@ func TestServerRegistry(t *testing.T) {
 			return s.RemoveServer("nas")
 		}, "the old copy of stirling is kept there", nil},
 		{"removed once nothing is on it", func() error {
-			if err := s.RemoveOld("stirling", "stirling"); err != nil {
+			if err := s.RemoveOld("stirling", "stirling", false); err != nil {
 				return err
 			}
 			return s.RemoveServer("nas")
@@ -276,14 +276,15 @@ func TestMoveRefusals(t *testing.T) {
 // the app's data, and that the data fits — still stops the move before the server is written to.
 func TestMoveRefusalsAfterTheBackup(t *testing.T) {
 	cases := []struct {
-		name    string
-		prep    func(w *world) relocate.MoveOptions
-		wantErr string
+		name      string
+		prep      func(w *world) relocate.MoveOptions
+		wantErr   string
+		wantWhere string // it was stopped for its own snapshot and started again, or never stopped
 	}{
 		{"no room on the server", func(w *world) relocate.MoveOptions {
 			itest.WriteFile(w.t, w.machines[serverHost].state, "free-kb", "1024")
 			return move("vaultwarden", "nas")
-		}, "doesn't have the room"},
+		}, "doesn't have the room", "is running"},
 		{"a snapshot from before the app had its data", func(w *world) relocate.MoveOptions {
 			// A snapshot taken while Vaultwarden's volume didn't exist yet.
 			vol := filepath.Dir(volume(w.home, layout.VaultwardenVolume))
@@ -297,14 +298,15 @@ func TestMoveRefusalsAfterTheBackup(t *testing.T) {
 				w.t.Fatal(err)
 			}
 			return relocate.MoveOptions{App: "vaultwarden", To: "nas", Snapshot: w.restic.snaps[0].ID}
-		}, "doesn't hold vaultwarden's volume vaultwarden_vw-data"},
+		}, "doesn't hold vaultwarden's volume vaultwarden_vw-data", "still runs"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newWorld(t)
 			err := w.svc.Move(tc.prep(w))
 			wantErr(t, err, tc.wantErr)
-			wantErr(t, err, "vaultwarden still runs on this server, as before; nothing was changed on nas")
+			wantErr(t, err, "; nothing was changed on nas")
+			wantErr(t, err, "vaultwarden "+tc.wantWhere+" on this server")
 			if found := w.machines[serverHost].has("vaultwarden"); len(found) > 0 {
 				t.Errorf("left on the server: %v", found)
 			}
@@ -318,10 +320,10 @@ func TestMoveRefusalsAfterTheBackup(t *testing.T) {
 	}
 }
 
-// TestMoveThereAndBack follows Vaultwarden to a server and home again: its data arrives as the
-// backup taken at the start holds it (the database from its staged copy), the app answers on the
-// server's loopback only, it's stopped where it was only once it does, the copy left behind is
-// kept until its name is typed, and coming back restores a snapshot the operator chose.
+// TestMoveThereAndBack follows Vaultwarden to a server and home again: it's stopped at home, its
+// data arrives as the backup taken right then holds it, the app answers on the server's loopback
+// only, the copy left behind is kept until its name is typed, and coming back can restore a
+// snapshot the operator chose (the newest there is, here) instead of the app as it is.
 func TestMoveThereAndBack(t *testing.T) {
 	w := newWorld(t)
 	s := w.svc
@@ -338,8 +340,8 @@ func TestMoveThereAndBack(t *testing.T) {
 		check   func() error
 	}{
 		{"to the server", func() error { return s.Move(move("vaultwarden", "nas")) }, "",
-			[]string{"a backup first", "staged the SQLite fileset", "restored vaultwarden_vw-data on " + serverHost,
-				"restored vaultwarden SQLite fileset", "ssh -L 8443:127.0.0.1:8443 ops@" + serverHost, "http://localhost:8443",
+			[]string{"stopping vaultwarden on this server", "a backup of vaultwarden as it is now", "restored vaultwarden_vw-data on " + serverHost,
+				"ssh -L 8443:127.0.0.1:8443 ops@" + serverHost, "http://localhost:8443", "The nightly backup fetches its data from nas",
 				"vault." + appDomain + ") doesn't lead there yet", "hsctl apps remove-old vaultwarden"},
 			func() error {
 				if got := onNas("db.sqlite3") + "|" + onNas("attachments", "a.txt"); got != "vault db v1|attachment v1" {
@@ -362,8 +364,8 @@ func TestMoveThereAndBack(t *testing.T) {
 				if a.On != "nas" || a.Previous != "homeserver" || a.Snapshot != w.restic.snaps[0].ID || a.MovedAt == "" {
 					return fmt.Errorf("recorded %+v", a)
 				}
-				// The order that keeps the app up: backup, data, start, answer — then stop at home.
-				order := []string{"restic backup", "restic restore", serverHost + "/vaultwarden: compose up", "home/vaultwarden: compose down"}
+				// The order that loses nothing: stop, backup, data, start.
+				order := []string{"home/vaultwarden: compose down", "restic backup", "restic restore", serverHost + "/vaultwarden: compose up"}
 				last := -1
 				for _, step := range order {
 					i := w.index(step)
@@ -400,8 +402,6 @@ func TestMoveThereAndBack(t *testing.T) {
 			}
 			return s.Move(relocate.MoveOptions{App: "vaultwarden", To: "box2", Latest: true})
 		}, "hsctl apps remove-old vaultwarden --confirm vaultwarden", nil, nil},
-		{"back without saying which snapshot", func() error { return s.Move(move("vaultwarden", "homeserver")) },
-			"whatever changed on nas after that snapshot is NOT in it", nil, nil},
 		{"back, as the newest snapshot has it", func() error {
 			// What happened on the server since the move isn't in any snapshot.
 			itest.WriteFile(t, volume(nas.state, layout.VaultwardenVolume), "db.sqlite3", "vault db changed on the server")
@@ -426,9 +426,9 @@ func TestMoveThereAndBack(t *testing.T) {
 			}
 			return nil
 		}},
-		{"the old copy isn't deleted unasked", func() error { return s.RemoveOld("vaultwarden", "") }, "type vaultwarden to confirm", nil, func() error {
+		{"the old copy isn't deleted unasked", func() error { return s.RemoveOld("vaultwarden", "", false) }, "type vaultwarden to confirm", nil, func() error {
 			var ce *infra.ConfirmError
-			if err := s.RemoveOld("vaultwarden", "nas"); !errors.As(err, &ce) || ce.Want != "vaultwarden" || !strings.Contains(ce.Losses[0], "on nas") {
+			if err := s.RemoveOld("vaultwarden", "nas", false); !errors.As(err, &ce) || ce.Want != "vaultwarden" || !strings.Contains(ce.Losses[0], "on nas") {
 				return fmt.Errorf("not a request for the app's name: %v", err)
 			}
 			if onNas("db.sqlite3") == "" {
@@ -436,7 +436,7 @@ func TestMoveThereAndBack(t *testing.T) {
 			}
 			return nil
 		}},
-		{"the old copy on the server is deleted by name", func() error { return s.RemoveOld("vaultwarden", "vaultwarden") }, "", []string{"Deleted"}, func() error {
+		{"the old copy on the server is deleted by name", func() error { return s.RemoveOld("vaultwarden", "vaultwarden", false) }, "", []string{"Deleted"}, func() error {
 			if found := nas.has("vaultwarden"); len(found) > 0 {
 				return fmt.Errorf("left on the server: %v", found)
 			}
@@ -445,13 +445,13 @@ func TestMoveThereAndBack(t *testing.T) {
 			}
 			return nil
 		}},
-		{"nothing left to delete", func() error { return s.RemoveOld("vaultwarden", "vaultwarden") }, "no old copy of vaultwarden", nil, nil},
+		{"nothing left to delete", func() error { return s.RemoveOld("vaultwarden", "vaultwarden", false) }, "no old copy of vaultwarden", nil, nil},
 		{"there again, and the copy at home deleted", func() error {
 			w.setData("v2")
 			if err := s.Move(move("vaultwarden", "nas")); err != nil {
 				return err
 			}
-			return s.RemoveOld("vaultwarden", "vaultwarden")
+			return s.RemoveOld("vaultwarden", "vaultwarden", false)
 		}, "", nil, func() error {
 			if atHome("db.sqlite3") != "" || onNas("db.sqlite3") != "vault db v2" || !running(nas.state, "vaultwarden") {
 				return errors.New("the copy at home should be gone, and the app untouched on the server")
@@ -625,16 +625,14 @@ func TestMoveFailures(t *testing.T) {
 		{"making the network", "vaultwarden", func(w *world) { w.failOn(serverHost + "/-: network create") }, "the daemon refused", gone},
 		{"creating a volume", "vaultwarden", func(w *world) { w.failOn(serverHost + "/-: volume create") }, "create volume", gone},
 		{"unpacking the data", "vaultwarden", func(w *world) { w.failOn(serverHost + "/-: run") }, "copy restored data", gone},
-		{"laying the database over it", "vaultwarden", func(w *world) {
-			// The volume's own unpack starts with find; the staged database's with tar.
-			w.failOn(serverHost + "/-: run --rm -i --network none -v vaultwarden_vw-data:/data --entrypoint sh " + itest.Image(w.t, "caddy", "caddy") + " -c tar")
-		}, "cannot overlay the Vaultwarden DB", gone},
 		{"starting it", "vaultwarden", func(w *world) { w.failOn(serverHost + "/vaultwarden: compose up") }, "the daemon refused", gone},
 		{"it never answers", "vaultwarden", func(w *world) { w.status = http.StatusServiceUnavailable },
 			"didn't answer within", gone},
 		{"pointing its name there", "vaultwarden", func(w *world) { w.svc.Publish, w.pubErr = publisher{w}, errors.New("no DNS") },
 			"no DNS", gone},
-		{"stopping it at home", "vaultwarden", func(w *world) { w.failOn("home/vaultwarden: compose down") }, "the daemon refused", gone},
+		{"stopping it at home", "vaultwarden", func(w *world) { w.failOn("home/vaultwarden: compose down") }, "the daemon refused", "nothing was changed on nas"},
+		{"nextcloud's backup, with its database kept up for the dump", "nextcloud", func(w *world) { w.restic.failBackup = errors.New("disk full") },
+			"the backup before the move failed", "nothing was changed on nas"},
 		{"nextcloud, with its database already there", "nextcloud", func(w *world) { w.failOn(serverHost + "/nextcloud: compose up -d --quiet-pull") },
 			"the daemon refused", gone},
 	}
@@ -644,8 +642,14 @@ func TestMoveFailures(t *testing.T) {
 			tc.prep(w)
 			err := w.svc.Move(move(tc.app, "nas"))
 			wantErr(t, err, tc.wantErr)
-			wantErr(t, err, tc.app+" still runs on this server, as before")
+			// It was stopped for its snapshot, and is started again whatever failed after that.
+			wantErr(t, err, tc.app+" is running on this server again, as before")
 			wantErr(t, err, tc.wantSay)
+			if w.svc.Publish != nil {
+				if got := strings.Join(w.pub, ", "); got != "publish "+tc.app+" nas, publish "+tc.app+" homeserver, unpublish "+tc.app+" nas" {
+					t.Errorf("the name wasn't pointed back and the server cleared: %s", got)
+				}
+			}
 			for _, c := range layout.AppContainers(tc.app) {
 				if !running(w.home, c) {
 					t.Errorf("%s isn't running at home any more", c)
@@ -661,5 +665,27 @@ func TestMoveFailures(t *testing.T) {
 				t.Error("the extracted copy of the app's data was left behind")
 			}
 		})
+	}
+}
+
+// TestMoveFailsLayingTheDatabaseOver: a snapshot taken while Vaultwarden ran has its database as a
+// staged copy that is laid over the volume. When that fails on the server, the app — which a move
+// with a chosen snapshot never stopped — still runs at home, and the server is left clean.
+func TestMoveFailsLayingTheDatabaseOver(t *testing.T) {
+	w := newWorld(t)
+	if err := w.backup.Run(); err != nil {
+		t.Fatal(err)
+	}
+	// The volume's own unpack starts with find; the staged database's with tar.
+	w.failOn(serverHost + "/-: run --rm -i --network none -v vaultwarden_vw-data:/data --entrypoint sh " + itest.Image(w.t, "caddy", "caddy") + " -c tar")
+	w.clearLog()
+	err := w.svc.Move(relocate.MoveOptions{App: "vaultwarden", To: "nas", Snapshot: w.restic.snaps[0].ID})
+	wantErr(t, err, "cannot overlay the Vaultwarden DB")
+	wantErr(t, err, "vaultwarden still runs on this server, as before. What was half-made on nas has been removed")
+	if w.index("home/vaultwarden: compose down") >= 0 || !running(w.home, "vaultwarden") {
+		t.Error("the app was stopped at home, for a move that restores an older snapshot")
+	}
+	if found := w.machines[serverHost].has("vaultwarden"); len(found) > 0 {
+		t.Errorf("left on the server: %v", found)
 	}
 }

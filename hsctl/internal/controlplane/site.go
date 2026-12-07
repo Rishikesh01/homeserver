@@ -94,6 +94,11 @@ func (s *Site) Deploy(o Options, setupToken bool) error {
 		}
 		files[name] = string(b)
 	}
+	// Only there when the public listener keeps to several named addresses. One left on the
+	// machine from before is harmless: .env no longer names it.
+	if b, err := os.ReadFile(filepath.Join(dir, BindOverlay)); err == nil {
+		files[BindOverlay] = string(b)
+	}
 	return s.Host.Write(Folder, files)
 }
 

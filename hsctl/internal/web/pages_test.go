@@ -89,6 +89,14 @@ func TestPages(t *testing.T) {
 			t.Errorf("home page %s: want %s, not %s", tc.name, tc.want, tc.not)
 		}
 	}
+	// An app that was moved to another server is reached at its VPN name only, so its tile leads
+	// there from the LAN too; the others keep their LAN addresses.
+	itest.WriteFile(t, repo.Root, "infra/state/apps.json", `{"apps":{"vaultwarden":{"on":"nas"}}}`)
+	_, body = d.get("/")
+	if !strings.Contains(body, "https://vault.home.example.com") || strings.Contains(body, "https://10.0.0.5:8443") ||
+		!strings.Contains(body, "https://10.0.0.5:8447") {
+		t.Error("on the LAN, the tile of an app on another server must lead to its VPN name, and only that one")
+	}
 }
 
 // TestFlash: an action's result is carried to the next page in a cookie and shown once; a crafted

@@ -111,6 +111,10 @@ func (s *Service) Setup(o SetupOptions) error {
 		if (was == config.OnCloud) == (c.ControlPlane == config.OnCloud) {
 			return fmt.Errorf("the control plane already runs on the %s — move it with: hsctl controlplane move --to %s", was, c.ControlPlane)
 		}
+		if names := s.LoadState().Names; len(names) > 0 {
+			return fmt.Errorf("%s runs on another server and is reached over the VPN that a rebuild replaces. "+
+				"Bring every app home first (hsctl apps where; sudo hsctl apps move <app> --to homeserver)", s.movedWords(names))
+		}
 		if !o.Rebuild {
 			return fmt.Errorf("switching between NetBird Cloud and your own control plane is a rebuild, not a move: " +
 				"NetBird Cloud has no export, so every person signs each device in again and this server gets a new " +
@@ -375,6 +379,8 @@ func (s *Service) options(c config.Settings) controlplane.Options {
 	from := []string{c.VPNRange, controlplane.Gateway + "/32"}
 	if c.ControlPlane == config.OnVPS {
 		o.HTTPSPort, o.AdminBind = 443, "0.0.0.0" // the provider's firewall never opens the admin port
+		// While an app runs on the VPS, its front door has 443 on the VPS's NetBird address.
+		o.HTTPSBind = s.LoadState().PublicBind
 		o.AdminFrom = append(from, "172.17.0.1/32")
 		return o
 	}
@@ -604,6 +610,9 @@ func (s *Service) applyNetBird(c config.Settings, t apiTarget, homeserverIP, con
 	}
 	vars := map[string]any{"app_domain": c.AppDomain, "hosts": c.VPNHosts(), "homeserver_ip": homeserverIP,
 		"control_plane_on_vps": c.ControlPlane == config.OnVPS, "owner_user_id": owner}
+	// The apps that run on another server, whatever this apply is for: their names keep leading
+	// there, and their servers keep their place on the VPN.
+	maps.Copy(vars, s.LoadState().hosting())
 	// hsctl's own token lasts a year: renew it in the month before it runs out.
 	if s.TF.Applied(infra.NetBird) {
 		if out, err := s.TF.Outputs(infra.NetBird); err == nil {
@@ -627,8 +636,11 @@ func (s *Service) applyNetBird(c config.Settings, t apiTarget, homeserverIP, con
 	expected := func(ch infra.Change) bool {
 		// What was asked to be made anew, and the VPS's group, policy and key going once the
 		// control plane has left it.
+		// And what follows an app from server to server: its name's record, and the group, key
+		// and policy of the servers that host apps.
 		return slices.Contains(replace, ch.Address) ||
-			(c.ControlPlane != config.OnVPS && strings.Contains(ch.Address, "controlplane"))
+			(c.ControlPlane != config.OnVPS && strings.Contains(ch.Address, "controlplane")) ||
+			strings.Contains(ch.Address, "app_server") || strings.HasPrefix(ch.Address, "netbird_dns_record.app[")
 	}
 	if err := s.apply(p, confirm, expected); err != nil {
 		return nil, err

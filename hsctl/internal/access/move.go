@@ -95,6 +95,9 @@ func (s *Service) Move(o MoveOptions) error {
 	if err := config.Validate(check); err != nil {
 		return err
 	}
+	if err := s.hostsApps(from); err != nil {
+		return err
+	}
 	// Either way a VPS is involved: the one to create, or the one to copy from.
 	if err := s.needTokens(Cloudflare, NetBird); err != nil {
 		return err
@@ -145,6 +148,9 @@ func (s *Service) Rollback(confirm string) error {
 	if st.Previous == config.OnVPS {
 		old := st.Old()
 		next.VPSProvider, next.VPSRegion, next.VPSPlan = st.PreviousProvider, old.Region, old.Plan
+	}
+	if err := s.hostsApps(c.ControlPlane); err != nil {
+		return err
 	}
 	if err := s.needTokens(Cloudflare, NetBird); err != nil {
 		return err

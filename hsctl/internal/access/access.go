@@ -64,9 +64,11 @@ type Docker interface {
 	ContainerState(name string) string
 }
 
-// VPNMode switches Caddy's VPN sites on (vpn.Service).
+// VPNMode switches Caddy's VPN sites on, and tells Caddy which apps run on another server
+// (vpn.Service).
 type VPNMode interface {
 	Enable(vpn.EnableOptions) error
+	Moved(away map[string]string) error
 }
 
 // Backup takes a snapshot before a move.
@@ -98,6 +100,12 @@ type Service struct {
 	// ServerBusy says why the VPS at ip can't be deleted yet (an app was moved onto it), nil when
 	// nothing but the control plane lives there.
 	ServerBusy func(ip string) error
+	// Servers opens the connection to a place an app can run on besides this box: "vps", or a
+	// machine the operator registered (relocate.Service.Open).
+	Servers func(place string) (AppServer, func(), error)
+	// CheckDoor verifies that the front door of a server serves host with a certificate from a
+	// public CA, on the server's VPN address addr.
+	CheckDoor func(srv AppServer, addr, host string) error
 	// JoinWait is how long a machine gets to come up on the VPN; Settle how long DNS and
 	// certificates get.
 	JoinWait, Settle time.Duration
@@ -112,6 +120,10 @@ func New(repo paths.Repo, store Store, tf Terraform, dk Docker, mode VPNMode) *S
 		Out: os.Stdout, Err: os.Stderr}
 	s.Local = remote.Local{Root: repo.Root, CLI: dk}
 	s.ServerBusy = func(string) error { return nil }
+	s.Servers = func(place string) (AppServer, func(), error) {
+		return nil, nil, fmt.Errorf("hsctl has no way to reach %s", place)
+	}
+	s.CheckDoor = checkDoor
 	s.ConnectVPS = s.connectVPS
 	s.Ask = func(ctx context.Context, l *provider.Listing, keys map[string]string) ([]provider.Option, error) {
 		return l.Fetch(ctx, keys)
@@ -145,6 +157,10 @@ type Token string
 const (
 	Cloudflare Token = "cloudflare" // DNS: the certificates' proof and the control plane's public record
 	NetBird    Token = "netbird"    // NetBird's API: made by hsctl when self-hosted, pasted for NetBird Cloud
+	// CloudflareServers is the DNS token the front door of another server proves the apps'
+	// certificate with (hsctl apps move). It is the one token that leaves this box, which is why
+	// it is its own: this box's Cloudflare token is never copied anywhere.
+	CloudflareServers Token = "cloudflare-servers"
 )
 
 // Tokens are the tokens every install has, in the order the dashboard lists them. A VPS
@@ -154,6 +170,7 @@ var Tokens = []Token{Cloudflare, NetBird}
 // The keys in infra/.env.
 const (
 	envCloudflare = "CLOUDFLARE_API_TOKEN"
+	envServers    = "CF_SERVERS_API_TOKEN"
 	envNetBird    = "NB_PAT"
 	envNetBirdURL = "NB_MANAGEMENT_URL"
 	caddyToken    = "CF_API_TOKEN"
@@ -206,10 +223,20 @@ func (s *Service) SetToken(t Token, value string) error {
 				"NetBird shows it once, when you create it under Team → Service Users or your own user)")
 		}
 		return s.setEnv(envNetBird, value)
+	case CloudflareServers:
+		if err := config.ValidDNSToken("cloudflare", value); err != nil {
+			return err
+		}
+		// The whole point of a second token is that it isn't this box's own.
+		if value == s.env()[envCloudflare] || value == s.caddyToken() {
+			return errors.New("that is this server's own Cloudflare token. Another server gets a token of its own, " +
+				"so that taking it away from that server takes nothing from this one: " + serversTokenHow)
+		}
+		return s.setEnv(envServers, value)
 	}
 	prov, err := provider.Load(s.providersDir(), string(t))
 	if err != nil {
-		return fmt.Errorf("unknown token %q — cloudflare, netbird, or a VPS provider (hsctl infra providers)", t)
+		return fmt.Errorf("unknown token %q — cloudflare, cloudflare-servers, netbird, or a VPS provider (hsctl infra providers)", t)
 	}
 	vals := map[string]string{}
 	// NAME=value lines when the text starts with one of the provider's names; else the values in order.
@@ -421,6 +448,8 @@ func (s *Service) HasToken(t Token) bool {
 		return kv[envCloudflare] != "" || s.caddyToken() != ""
 	case NetBird:
 		return kv[envNetBird] != ""
+	case CloudflareServers:
+		return kv[envServers] != ""
 	}
 	return false
 }
@@ -472,6 +501,16 @@ type State struct {
 	PreviousProvider string `json:"previous_provider,omitempty"`
 	// MovedAt is when the last move finished (RFC 3339).
 	MovedAt string `json:"moved_at,omitempty"`
+
+	// Names are the app names that lead somewhere other than this box: the name's first label
+	// (vault) to the place its app runs on ("vps", or a registered server's name).
+	Names map[string]string `json:"names,omitempty"`
+	// Doors are the places that have a front door for such names, with the VPN address it answers
+	// on ("" while the server is still joining).
+	Doors map[string]string `json:"doors,omitempty"`
+	// PublicBind are the addresses the control plane's public listener keeps to on its VPS while an
+	// app's front door has port 443 on the VPS's NetBird address. Empty: every address, as always.
+	PublicBind []string `json:"public_bind,omitempty"`
 }
 
 // Server is one VPS: where it is, and what it was made with.
@@ -498,6 +537,12 @@ func (s *Service) LoadState() State {
 	var st State
 	if b, err := os.ReadFile(s.statePath()); err == nil {
 		_ = json.Unmarshal(b, &st)
+	}
+	if st.Names == nil {
+		st.Names = map[string]string{}
+	}
+	if st.Doors == nil {
+		st.Doors = map[string]string{}
 	}
 	return st
 }

@@ -35,6 +35,7 @@ import (
 	"github.com/Rishikesh01/homeserver/hsctl/internal/provider"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/provision"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/registry"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/relocate"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/restic"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/stack"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/sysinfo"
@@ -85,6 +86,7 @@ func newDash(t *testing.T, repo paths.Repo, reg *registry.Client) *dash {
 	prov.Out, prov.Err = out, out
 	st := stack.New(repo, dk, store, prov)
 	st.Out, st.Err = out, out
+	st.Away = func() map[string]string { return relocate.Away(repo) } // as the real hsctl is wired
 	rs := restic.New(repo.Path(paths.ResticPassword), backup.CredentialsEnv(repo))
 	rs.Stdout, rs.Stderr = out, out
 	bk := backup.New(repo, dk, rs, st, &prompt.Terminal{Interactive: func() bool { return false }})

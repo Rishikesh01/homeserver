@@ -12,6 +12,7 @@ import (
 	"crypto/x509/pkix"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -96,6 +97,22 @@ func vpnImage(t *testing.T) string {
 	}
 	t.Fatal("no CADDY_DNS_IMAGE pin")
 	return ""
+}
+
+// lanPage asks Caddy for an app's LAN site (https://<server ip>:<port>) through the port it
+// publishes on this machine.
+func lanPage(serverIP, port string) (int, string, error) {
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{
+		TLSClientConfig: &tls.Config{ServerName: serverIP, InsecureSkipVerify: true}}}
+	req, _ := http.NewRequest("GET", "https://"+net.JoinHostPort("127.0.0.1", port)+"/", nil)
+	req.Host = net.JoinHostPort(serverIP, port)
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, "", err
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b), nil
 }
 
 // dropped reports whether a request failed because the server hung up on it (Caddy's abort), as
@@ -357,6 +374,63 @@ func TestEnableDisable(t *testing.T) {
 			}
 			return nil
 		}},
+		{"an app that was moved away: its LAN address says where it went, and its name isn't answered here", func() error {
+			out.Reset()
+			if err := v.Moved(map[string]string{layout.Vaultwarden: "nas"}); err != nil {
+				return fmt.Errorf("%v\n%s", err, out.String())
+			}
+			if err := ready(); err != nil {
+				return err
+			}
+			kv, _ := envfile.Read(repo.Path("caddy/.env"))
+			if kv["VAULT_PAGE"] != "app_moved nas https://vault."+domain || kv["MOVED_HOSTS"] != "vault."+domain || kv["CLOUD_PAGE"] != "" {
+				return fmt.Errorf("caddy/.env = %v", kv)
+			}
+			status, body, err := lanPage(c.ServerIP, kv["VAULT_HTTPS"])
+			if err != nil || status != http.StatusServiceUnavailable || !strings.Contains(body, "<b>nas</b>") ||
+				!strings.Contains(body, `href="https://vault.`+domain+`"`) {
+				return fmt.Errorf("the LAN address of the moved app answered %d %v:\n%s", status, err, body)
+			}
+			// Nothing changed: Caddy is left alone.
+			started := itest.Docker(t, "inspect", "-f", "{{.State.StartedAt}}", "caddy")
+			if err := v.Moved(map[string]string{layout.Vaultwarden: "nas"}); err != nil {
+				return err
+			}
+			if again := itest.Docker(t, "inspect", "-f", "{{.State.StartedAt}}", "caddy"); again != started {
+				return errors.New("Caddy was restarted though nothing changed")
+			}
+			return nil
+		}},
+		{"a configuration Caddy can't load leaves the moved apps as they were", func() error {
+			rules := itest.ReadFile(repo.Path("caddy/vpn.caddy"))
+			itest.WriteFile(t, repo.Root, "caddy/vpn.caddy", rules+"\nnot a site {\n")
+			defer itest.WriteFile(t, repo.Root, "caddy/vpn.caddy", rules)
+			before := itest.ReadFile(repo.Path("caddy/.env"))
+			err := v.Moved(map[string]string{layout.Vaultwarden: "nas", layout.NextcloudFolder: "nas"})
+			if err == nil || !strings.Contains(err.Error(), "Caddy can't load its configuration") {
+				return fmt.Errorf("Moved = %v", err)
+			}
+			if itest.ReadFile(repo.Path("caddy/.env")) != before {
+				return fmt.Errorf("caddy/.env changed:\n%s", itest.ReadFile(repo.Path("caddy/.env")))
+			}
+			return nil
+		}},
+		{"back home: the LAN address is the app's again", func() error {
+			if err := v.Moved(nil); err != nil {
+				return err
+			}
+			if err := ready(); err != nil {
+				return err
+			}
+			kv, _ := envfile.Read(repo.Path("caddy/.env"))
+			if kv["VAULT_PAGE"] != "" || kv["MOVED_HOSTS"] != "" {
+				return fmt.Errorf("caddy/.env = %v", kv)
+			}
+			if _, body, err := lanPage(c.ServerIP, kv["VAULT_HTTPS"]); err != nil || strings.Contains(body, "another server") {
+				return fmt.Errorf("the LAN address still says the app is away (%v):\n%s", err, body)
+			}
+			return nil
+		}},
 		{"status: no certificate here, and nothing in public DNS", func() error {
 			out.Reset()
 			err := v.Status()
@@ -395,5 +469,94 @@ func TestEnableDisable(t *testing.T) {
 		if err := s.check(); err != nil {
 			t.Fatalf("%s: %v", s.name, err)
 		}
+	}
+}
+
+// TestDoorBundle: the front door hsctl puts on a server an app was moved to. Its Caddyfile is this
+// box's VPN site cut down to the apps there — the same certificate and the same drop of whoever
+// isn't on NetBird, from caddy/vpn.caddy's own text — and its compose file publishes 443 on the
+// machine's NetBird address only, on the image VPN mode is pinned to. The real Caddy must load it,
+// and Compose must read the bundle the way it is written.
+func TestDoorBundle(t *testing.T) {
+	repo := paths.Repo{Root: itest.SourceRoot(t)}
+	rules, names, err := vpn.Rules(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, app := range layout.Apps() {
+		if layout.HomeOnly[app] != "" {
+			continue
+		}
+		if name := "vpn_" + layout.AppWeb[app].Host; !slices.Contains(names, name) {
+			t.Errorf("caddy/vpn.caddy has no (%s) snippet: %s couldn't be served on another server", name, app)
+		}
+	}
+	for _, shared := range []string{"vpn_tls", "vpn_only"} {
+		if !slices.Contains(names, shared) {
+			t.Fatalf("caddy/vpn.caddy has no (%s) snippet", shared)
+		}
+	}
+	apps := []string{layout.NextcloudFolder, layout.Vaultwarden}
+	caddyfile, err := vpn.DoorCaddyfile(repo, apps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(caddyfile, rules) {
+		t.Error("the front door's rules aren't caddy/vpn.caddy's own text")
+	}
+	for _, want := range []string{"*.{$APP_DOMAIN} {", "import vpn_tls", "import vpn_only", "import vpn_vault", "import vpn_cloud", "auto_https disable_redirects"} {
+		if !strings.Contains(caddyfile, want) {
+			t.Errorf("the front door's Caddyfile lacks %q:\n%s", want, caddyfile)
+		}
+	}
+	site := caddyfile[strings.Index(caddyfile, "*.{$APP_DOMAIN} {"):]
+	for _, not := range []string{"import vpn_pdf", "import vpn_tools", "import vpn_image", "dash.", "pihole", "netbird-admin"} {
+		if strings.Contains(site, not) {
+			t.Errorf("the front door serves %q, which isn't one of its apps:\n%s", not, site)
+		}
+	}
+	if strings.Index(site, "import vpn_only") > strings.Index(site, "import vpn_cloud") {
+		t.Error("the VPN-only rule must come before any app's route")
+	}
+	if _, err := vpn.DoorCaddyfile(repo, []string{"pihole"}); err == nil {
+		t.Error("a front door for Pi-hole, which never leaves, was written")
+	}
+
+	compose, err := vpn.DoorCompose(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	image := vpnImage(t)
+	for _, want := range []string{"image: " + image, `- "${VPN_ADDR:?hsctl sets it}:443:443"`, "container_name: " + layout.FrontDoorContainer,
+		"VAULT_UPSTREAM: vaultwarden:80", "CLOUD_UPSTREAM: nextcloud-app:80", "name: " + layout.EdgeNetwork} {
+		if !strings.Contains(compose, want) {
+			t.Errorf("the front door's compose file lacks %q:\n%s", want, compose)
+		}
+	}
+	if strings.Contains(compose, ":80:80") || strings.Contains(compose, "DASHBOARD") || strings.Contains(compose, "PIHOLE") {
+		t.Errorf("the front door publishes or routes more than the apps' names on 443:\n%s", compose)
+	}
+
+	itest.NeedDocker(t)
+	itest.Pull(t, image)
+	dir := t.TempDir()
+	itest.WriteFile(t, dir, "Caddyfile", caddyfile)
+	itest.WriteFile(t, dir, "docker-compose.yml", compose)
+	itest.WriteFile(t, dir, ".env", "VPN_ADDR=100.92.0.40\nAPP_DOMAIN=home.example.test\nVPN_RANGE=100.64.0.0/10\n"+
+		"CF_API_TOKEN=abcdefghijklmnopqrstuvwxyz0123456789ABCD\n")
+	dk := docker.New(dir)
+	if err := dk.EnsureNetwork(layout.EdgeNetwork); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := dk.Combined(dir, "compose", "config", "--format", "json")
+	if err != nil {
+		t.Fatalf("Compose can't read the front door's bundle: %v\n%s", err, cfg)
+	}
+	if !strings.Contains(cfg, `"host_ip": "100.92.0.40"`) || strings.Contains(cfg, `"host_ip": "0.0.0.0"`) {
+		t.Errorf("443 must be published on the NetBird address only:\n%s", cfg)
+	}
+	if out, err := dk.Combined(dir, "compose", "run", "--rm", "--no-deps", "-T", layout.FrontDoor,
+		"caddy", "validate", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"); err != nil {
+		t.Fatalf("Caddy can't load the front door's Caddyfile: %v\n%s", err, out)
 	}
 }

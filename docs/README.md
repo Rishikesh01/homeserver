@@ -37,6 +37,7 @@ New here? Start with the [project README](../README.md), then
 | [Remote access](remote-access.md) | You want the apps away from home and need to choose where the control plane runs |
 | [Set up remote access](remote-access-setup.md) | You have chosen and want the steps |
 | [Moving the control plane](remote-access-move.md) | You want to move it, undo a move, switch to or from NetBird Cloud, or tear it down |
+| [Moving an app to another server](moving-apps.md) | You want an app to run on another machine of yours or on the VPS, stay reachable when this server is off, or come back |
 | [VPS providers](../infra/providers/README.md) | You want the control plane at a cloud provider hsctl doesn't ship |
 
 ## Reference

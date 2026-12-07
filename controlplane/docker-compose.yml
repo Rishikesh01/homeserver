@@ -61,8 +61,10 @@ services:
       # network its Caddy connects from.
       ADMIN_FROM: ${ADMIN_FROM:-100.64.0.0/10}
     ports:
-      # Public: 443 on a VPS; on the homeserver, the port the router forwards 443 to.
-      - "${NB_HTTPS_PORT:-443}:443"
+      # Public: 443 on a VPS; on the homeserver, the port the router forwards 443 to. On every
+      # address unless hsctl names one: while an app runs on the VPS (hsctl apps move), its front
+      # door needs 443 on the VPS's NetBird address, so this listener keeps to the public side.
+      - "${NB_HTTPS_BIND:-0.0.0.0}:${NB_HTTPS_PORT:-443}:443"
       # Admin: on a VPS all interfaces, but the provider firewall never opens it, so it's reached
       # over the VPN only; on the homeserver, the Docker bridge gateway only.
       - "${NB_ADMIN_BIND:-127.0.0.1}:8450:8450"

@@ -633,13 +633,18 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 	// The tiles link the way this page was reached, which is the way that works from this device:
 	// to the apps' VPN names when it came over the VPN, to their LAN addresses otherwise.
 	overVPN := c.VPN && strings.EqualFold(hostOnly(r.Host), "dash."+c.AppDomain)
+	// An app that was moved to another server is only reached at its VPN name, from anywhere.
+	away := map[string]bool{}
+	for _, a := range s.Stack.Apps(false) {
+		away[a.Dir] = a.Away != ""
+	}
 	var links []serviceLink
 	for _, svc := range catalog.Load(s.Repo.Path(paths.Services)) {
 		if svc.Dir != "" && c.IsDisabled(svc.Dir) {
 			continue
 		}
 		u := svc.URL(c.ServerIP)
-		if overVPN {
+		if overVPN || (c.VPN && away[svc.Dir]) {
 			u = svc.DomainURL(c.AppDomain)
 		}
 		links = append(links, serviceLink{svc.Name, svc.Icon, svc.Desc, u})

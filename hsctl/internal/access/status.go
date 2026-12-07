@@ -203,6 +203,9 @@ func (s *Service) Status() error {
 			have = append(have, string(t))
 		}
 	}
+	if s.HasToken(CloudflareServers) {
+		have = append(have, string(CloudflareServers))
+	}
 	for _, p := range o.Providers {
 		if p.HasKeys {
 			have = append(have, p.ID)

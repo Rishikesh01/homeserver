@@ -1,0 +1,326 @@
+package relocate
+
+import (
+	"archive/tar"
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/Rishikesh01/homeserver/hsctl/internal/backup"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/envfile"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/fsutil"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/layout"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
+)
+
+// Backing up an app that runs on another server. The backup repository and its password stay on
+// this box, so the server can't back itself up: instead this box fetches the app's data over the
+// SSH connection, into the volumes the app has here — the copy it left, which so becomes a mirror
+// of the app as it is today — and the snapshot takes those like any other app's. A snapshot so
+// looks the same wherever the app ran when it was taken, and every restore works on it.
+//
+// The data comes as a tar stream of each whole volume, every time: nothing on the server tells
+// what changed since the last run. That is fine for an app of a few gigabytes, and slow for one
+// with hundreds.
+
+// pullScratch is where an app's data lands before it replaces the mirror (under backups/, which
+// git ignores): plaintext copies, deleted when the pull ends. The mirror is only replaced once
+// everything has arrived, so a connection that drops half-way leaves the last good copy whole.
+func (s *Service) pullScratch() string { return s.Repo.Path(paths.Backups, "pull") }
+
+// Pull fetches the current data of an app that runs on another server into this box's volumes
+// for it, with the care a backup takes at home: Vaultwarden is stopped there for the moment its
+// database files are copied, and Nextcloud's database is dumped there, the dump landing in
+// staging (the backup's staging folder). An app that is stopped on its server is at rest and is
+// copied as it lies. The app's .env and compose file aren't fetched: the ones here are what it
+// runs with there.
+//
+// It is the backup's Fetch. An error means nothing was changed on this box.
+func (s *Service) Pull(app, staging string) error {
+	st := s.LoadState()
+	place := st.Apps[app].place()
+	if place == Home {
+		return nil
+	}
+	srv, err := s.lookup(st, place)
+	if err != nil {
+		return err
+	}
+	x, done, err := s.open(place, srv, false)
+	if err != nil {
+		return err
+	}
+	defer done()
+	all, err := x.allVolumes(app)
+	if err != nil {
+		return err
+	}
+	vols := backup.AppVolumes(all, app)
+	if len(vols) == 0 {
+		return nil // an app that keeps no data
+	}
+	scratch := s.pullScratch()
+	defer os.RemoveAll(scratch)
+	if err := backup.PrepareTarget(scratch); err != nil {
+		return err
+	}
+	// The layout of an extracted snapshot, so that the same code checks it and puts it into the volumes.
+	data := func(vol string) string {
+		return filepath.Join(scratch, "var", "lib", "docker", "volumes", vol, "_data")
+	}
+	for _, vol := range vols {
+		if err := x.fetch(vol, "tar -C /data -cf - .", data(vol)); err != nil {
+			return fmt.Errorf("fetching %s from %s: %w", vol, place, err)
+		}
+		s.say("  fetched %s from %s", vol, place)
+	}
+	dump := ""
+	switch app {
+	case layout.Vaultwarden:
+		if err := x.fetchVaultwardenDB(data(layout.VaultwardenVolume)); err != nil {
+			return err
+		}
+	case layout.NextcloudFolder:
+		if dump, err = x.dumpNextcloud(scratch); err != nil {
+			return err
+		}
+	}
+	plan, err := backup.PlanApp(app, scratch, vols)
+	if err != nil {
+		return fmt.Errorf("what came from %s isn't %s's data: %w", place, app, err)
+	}
+	if _, err := s.Backup.Put(plan, s.Backup.Here()); err != nil {
+		return fmt.Errorf("putting %s's data from %s into this server's volumes: %w", app, place, err)
+	}
+	// The staged databases belong to the data just put in place: Vaultwarden's is inside its
+	// volume, Nextcloud's is the dump from its server — or none, when it's at rest there.
+	switch app {
+	case layout.Vaultwarden:
+		return os.RemoveAll(filepath.Join(staging, layout.Vaultwarden))
+	case layout.NextcloudFolder:
+		staged := filepath.Join(staging, backup.NextcloudDumpFile)
+		if dump == "" {
+			if err := os.Remove(staged); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			return nil
+		}
+		if err := os.Rename(dump, staged); err != nil {
+			return err
+		}
+		fsutil.InheritOwner(staged)
+	}
+	return nil
+}
+
+// running reports whether a container runs at the site.
+func (x *site) running(container string) bool {
+	out, err := x.docker("", "inspect", "-f", "{{.State.Status}}", container)
+	return err == nil && strings.TrimSpace(out) == "running"
+}
+
+// fetch runs script in a throwaway container on the server with the volume at /data (read-only)
+// and unpacks the tar archive it prints into dir on this box.
+func (x *site) fetch(volume, script, dir string) error {
+	image, err := x.s.helperImage()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	pr, pw := io.Pipe()
+	unpacked := make(chan error, 1)
+	go func() {
+		err := untar(pr, dir)
+		if err == nil {
+			// tar pads its archive past the end marker: let it finish writing.
+			_, _ = io.Copy(io.Discard, pr)
+		}
+		// A reader that gave up must not leave the server's side blocked on the pipe.
+		_ = pr.CloseWithError(errors.New("unpacking on this server stopped"))
+		unpacked <- err
+	}()
+	var errb bytes.Buffer
+	err = x.m.Docker("", nil, pw, &errb, "run", "--rm", "--network", "none", "-v", volume+":/data:ro", "--entrypoint", "sh", image, "-c", script, "sh")
+	_ = pw.Close()
+	// What went wrong on this side comes first: the server's side then only failed for it.
+	if uerr := <-unpacked; uerr != nil {
+		return uerr
+	}
+	if err != nil {
+		return fmt.Errorf("%w %s", err, strings.TrimSpace(errb.String()))
+	}
+	return nil
+}
+
+// vaultwardenDB prints Vaultwarden's SQLite fileset (db.sqlite3 with its -wal and -shm) as a tar
+// archive, or nothing when there's no database yet.
+const vaultwardenDB = `cd /data && set -- db.sqlite3*; [ -e "$1" ] || exit 0; tar -cf - "$@"`
+
+// fetchVaultwardenDB replaces the database files in dir — fetched with the rest of the volume
+// while Vaultwarden ran, so possibly torn — with a consistent set, copied while Vaultwarden is
+// stopped on the server for that moment. Stopped already, the files that came are at rest.
+func (x *site) fetchVaultwardenDB(dir string) error {
+	if !x.running(layout.Vaultwarden) {
+		return nil
+	}
+	restart := func() error {
+		_, err := x.docker("", "start", layout.Vaultwarden)
+		return err
+	}
+	// As at home: an interrupt during the stop restarts the password manager before hsctl exits.
+	closeWindow := backup.StopWindow(x.s.Err, layout.Vaultwarden+" on "+x.name, restart)
+	defer closeWindow()
+	if _, err := x.docker("", "stop", layout.Vaultwarden); err != nil {
+		_ = restart()
+		return err
+	}
+	fresh := dir + ".db"
+	defer os.RemoveAll(fresh)
+	ferr := x.fetch(layout.VaultwardenVolume, vaultwardenDB, fresh)
+	// Always, even if the copy failed: the password manager is never left down.
+	if err := restart(); err != nil {
+		fmt.Fprintf(x.s.Err, "vaultwarden: WARNING — it couldn't be started again on %s after the backup's brief stop (%v): start it there: %s\n",
+			x.name, err, startHint(x.name, layout.Vaultwarden))
+	}
+	if ferr != nil {
+		return fmt.Errorf("copying Vaultwarden's database from %s: %w", x.name, ferr)
+	}
+	// The whole set is replaced: a -wal that was there while it ran and is gone now must not stay.
+	torn, _ := filepath.Glob(filepath.Join(dir, "db.sqlite3*"))
+	for _, f := range torn {
+		if err := os.Remove(f); err != nil {
+			return err
+		}
+	}
+	set, _ := filepath.Glob(filepath.Join(fresh, "db.sqlite3*"))
+	for _, f := range set {
+		if err := os.Rename(f, filepath.Join(dir, filepath.Base(f))); err != nil {
+			return err
+		}
+	}
+	x.s.say("  vaultwarden: copied its database while it was stopped on %s for a moment", x.name)
+	return nil
+}
+
+// dumpNextcloud writes a consistent dump of Nextcloud's database on the server into dir and
+// returns its path: the copy a restore rebuilds the database from, as at home (the volume was
+// fetched while Postgres ran). With the database stopped there's nothing to dump — its volume is
+// at rest — and it returns "".
+func (x *site) dumpNextcloud(dir string) (string, error) {
+	if !x.running(layout.NextcloudDB) {
+		return "", nil
+	}
+	user, db := "nextcloud", "nextcloud"
+	if kv, err := envfile.Read(x.s.Repo.Path(layout.NextcloudFolder, ".env")); err == nil {
+		if v := kv["POSTGRES_USER"]; v != "" {
+			user = v
+		}
+		if v := kv["POSTGRES_DB"]; v != "" {
+			db = v
+		}
+	}
+	path := filepath.Join(dir, backup.NextcloudDumpFile)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return "", err
+	}
+	var errb bytes.Buffer
+	err = x.m.Docker("", nil, f, &errb, "exec", layout.NextcloudDB, "pg_dump", "-U", user, db)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return "", fmt.Errorf("dumping Nextcloud's database on %s: %w %s", x.name, err, strings.TrimSpace(errb.String()))
+	}
+	if !backup.DumpComplete(path) {
+		return "", fmt.Errorf("the dump of Nextcloud's database came from %s incomplete", x.name)
+	}
+	x.s.say("  nextcloud: dumped its database on %s", x.name)
+	return path, nil
+}
+
+// untar unpacks a tar archive into dir: files, folders, symlinks and hard links, with their modes,
+// times and numeric owners — the top folder's too (the entry "./"), which becomes the volume's.
+// The owners only take when this process is root, as a backup is. An entry that would land
+// outside dir is refused.
+func untar(r io.Reader, dir string) error {
+	tr := tar.NewReader(r)
+	type stamp struct {
+		path string
+		at   time.Time
+	}
+	var dirs []stamp // their times are set last: writing into a folder changes its time
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("reading the archive: %w", err)
+		}
+		path := filepath.Join(dir, filepath.FromSlash(hdr.Name))
+		if !fsutil.Within(path, dir) {
+			return fmt.Errorf("the archive holds %q, which is outside the volume", hdr.Name)
+		}
+		mode := os.FileMode(hdr.Mode).Perm() | os.FileMode(hdr.Mode)&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky)
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(path, 0700); err != nil {
+				return err
+			}
+			dirs = append(dirs, stamp{path, hdr.ModTime})
+		case tar.TypeReg:
+			f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+			if err != nil {
+				return err
+			}
+			_, err = io.Copy(f, tr)
+			if cerr := f.Close(); err == nil {
+				err = cerr
+			}
+			if err != nil {
+				return fmt.Errorf("writing %s: %w", path, err)
+			}
+		case tar.TypeSymlink:
+			_ = os.Remove(path)
+			if err := os.Symlink(hdr.Linkname, path); err != nil {
+				return err
+			}
+		case tar.TypeLink:
+			target := filepath.Join(dir, filepath.FromSlash(hdr.Linkname))
+			if !fsutil.Within(target, dir) {
+				return fmt.Errorf("the archive links %q to %q, which is outside the volume", hdr.Name, hdr.Linkname)
+			}
+			_ = os.Remove(path)
+			if err := os.Link(target, path); err != nil {
+				return err
+			}
+			continue // it shares the owner, mode and time of the file it links to
+		default:
+			continue // sockets and device files aren't data
+		}
+		if err := os.Lchown(path, hdr.Uid, hdr.Gid); err != nil && os.Geteuid() == 0 {
+			return err
+		}
+		if hdr.Typeflag == tar.TypeSymlink {
+			continue
+		}
+		if err := os.Chmod(path, mode); err != nil {
+			return err
+		}
+		if hdr.Typeflag == tar.TypeReg {
+			_ = os.Chtimes(path, hdr.ModTime, hdr.ModTime)
+		}
+	}
+	for i := len(dirs) - 1; i >= 0; i-- {
+		_ = os.Chtimes(dirs[i].path, dirs[i].at, dirs[i].at)
+	}
+	return nil
+}

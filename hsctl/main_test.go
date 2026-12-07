@@ -117,7 +117,7 @@ output "name" { value = var.name }
 			want: []string{"--file:", "no such file"}},
 		{name: "a token of the wrong shape", args: []string{"infra", "token", "cloudflare", "--file", "-"}, stdin: "short", wantErr: true, want: []string{"Cloudflare"}},
 		{name: "a token nobody knows", args: []string{"infra", "token", "github", "--file", "-"}, stdin: "x", wantErr: true,
-			want: []string{`unknown token "github" — cloudflare, netbird, or a VPS provider`}},
+			want: []string{`unknown token "github" — cloudflare, cloudflare-servers, netbird, or a VPS provider`}},
 		{name: "the Cloudflare token from a file", args: []string{"infra", "token", "cloudflare", "--file", tokenFile},
 			want: []string{"Stored the cloudflare token. It isn't shown again."}, check: func() string {
 				kv, _ := envfile.Read(repo.Path("infra", ".env"))

@@ -85,6 +85,13 @@ func newApp(repo paths.Repo) *app {
 	}
 	// A VPS isn't deleted from under an app that was moved onto it.
 	a.access.ServerBusy = a.move.Busy
+	// An app's VPN name follows it: remote access gives the server its front door and its place on
+	// the VPN, over the connection a move has to that server anyway.
+	a.move.Publish = a.access
+	a.access.Servers = func(place string) (access.AppServer, func(), error) { return a.move.Open(place) }
+	// A backup fetches the data of an app that runs elsewhere, so the snapshots keep holding it.
+	a.backup.Fetch = a.move.Pull
+	a.install.Elsewhere = a.move.Elsewhere
 	// The stack and the backup leave an app alone that runs on another server.
 	away := func() map[string]string { return relocate.Away(repo) }
 	a.stack.Away, a.backup.Away = away, away
