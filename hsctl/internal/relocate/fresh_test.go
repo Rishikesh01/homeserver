@@ -475,6 +475,17 @@ func TestUntar(t *testing.T) {
 			{Name: "./sub/hard", Typeflag: tar.TypeLink, Linkname: "./sub/file"},
 			{Name: "./sym", Typeflag: tar.TypeSymlink, Linkname: "sub/file"},
 		}, ""},
+		// Not an escape, and not called one: a name that was a folder with files and is a file now.
+		{"a file where a folder with files was", []tar.Header{
+			{Name: "./", Typeflag: tar.TypeDir, Mode: 0750, Uid: me, Gid: os.Getgid()},
+			{Name: "./sub/", Typeflag: tar.TypeDir, Mode: 0700, Uid: me, Gid: os.Getgid()},
+			{Name: "./sub/file/", Typeflag: tar.TypeDir, Mode: 0700, Uid: me, Gid: os.Getgid()},
+			{Name: "./sub/file/inner", Typeflag: tar.TypeReg, Mode: 0600, Uid: me, Gid: os.Getgid()},
+			{Name: "./sub/file", Typeflag: tar.TypeReg, Mode: 0640, Uid: me, Gid: os.Getgid()},
+			{Name: "./sub/hard", Typeflag: tar.TypeLink, Linkname: "./sub/file"},
+			{Name: "./sym", Typeflag: tar.TypeSymlink, Linkname: "sub/file"},
+			{Name: "./tmp/", Typeflag: tar.TypeDir, Mode: 01777, Uid: me, Gid: os.Getgid()},
+		}, ""},
 		{"files, folders and links", []tar.Header{
 			{Name: "./", Typeflag: tar.TypeDir, Mode: 0750, Uid: me, Gid: os.Getgid()},
 			{Name: "./sub/", Typeflag: tar.TypeDir, Mode: 0700, Uid: me, Gid: os.Getgid()},
@@ -502,6 +513,10 @@ func TestUntar(t *testing.T) {
 			}
 			if fi, err := os.Stat(filepath.Join(dir, "sub", "file")); err != nil || fi.Mode().Perm() != 0640 || itest.ReadFile(filepath.Join(dir, "sub", "hard")) != "data" {
 				t.Errorf("the file or its hard link: %v %v", fi, err)
+			}
+			// The sticky bit of a folder like /tmp comes along (a tar header keeps it as Unix's 01000).
+			if fi, err := os.Stat(filepath.Join(dir, "tmp")); err == nil && (fi.Mode()&os.ModeSticky == 0 || fi.Mode().Perm() != 0777) {
+				t.Errorf("a 1777 folder arrived as %v", fi.Mode())
 			}
 			if target, _ := os.Readlink(filepath.Join(dir, "sym")); target != "sub/file" {
 				t.Errorf("the symlink leads to %q", target)

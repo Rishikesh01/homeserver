@@ -149,8 +149,12 @@ func (x *site) fetch(volume, script, dir string) error {
 	var errb bytes.Buffer
 	err = x.m.Docker("", nil, pw, &errb, "run", "--rm", "--network", "none", "-v", volume+":/data:ro", "--entrypoint", "sh", image, "-c", script, "sh")
 	_ = pw.Close()
-	// What went wrong on this side comes first: the server's side then only failed for it.
+	// What went wrong on this side comes first: the server's side then only failed for it. Unless
+	// the archive just stopped short: then the server's side ended first, and it says why.
 	if uerr := <-unpacked; uerr != nil {
+		if err != nil && errors.Is(uerr, io.ErrUnexpectedEOF) {
+			return fmt.Errorf("the archive stopped part-way: %w %s", err, strings.TrimSpace(errb.String()))
+		}
 		return uerr
 	}
 	if err != nil {
@@ -260,8 +264,12 @@ func untar(r io.Reader, dir string) error {
 		return err
 	}
 	defer root.Close()
-	outside := func(hdr *tar.Header, err error) error {
-		return fmt.Errorf("the archive holds %q, which is outside the volume (%v)", hdr.Name, err)
+	// Only a path that leaves dir is called that: anything else that fails is said as it is.
+	failed := func(hdr *tar.Header, err error) error {
+		if strings.Contains(err.Error(), "path escapes") {
+			return fmt.Errorf("the archive holds %q, which is outside the volume (%v)", hdr.Name, err)
+		}
+		return fmt.Errorf("unpacking %q: %w", hdr.Name, err)
 	}
 	tr := tar.NewReader(r)
 	type stamp struct {
@@ -281,30 +289,37 @@ func untar(r io.Reader, dir string) error {
 		if !filepath.IsLocal(name) {
 			return fmt.Errorf("the archive holds %q, which is outside the volume", hdr.Name)
 		}
-		mode := os.FileMode(hdr.Mode).Perm() | os.FileMode(hdr.Mode)&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky)
-		// What an earlier entry left under this name goes first, so that nothing is written
-		// through it: a file is never opened over a symlink, a folder never made behind one.
-		replace := func() {
-			if name != "." {
-				_ = root.Remove(name)
+		// The header's mode is Unix's bits (01777); FileInfo turns setuid, setgid and sticky into Go's.
+		mode := hdr.FileInfo().Mode() & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
+		// What an earlier entry left under this name goes first, whatever it is, so that nothing
+		// is written through it: a file is never opened over a symlink, a folder never made
+		// behind one.
+		replace := func() error {
+			if name == "." {
+				return nil
 			}
+			return root.RemoveAll(name)
 		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
 			if fi, err := root.Lstat(name); err == nil && !fi.IsDir() {
-				replace()
+				if err := replace(); err != nil {
+					return failed(hdr, err)
+				}
 			}
 			if name != "." {
 				if err := root.MkdirAll(name, 0700); err != nil {
-					return outside(hdr, err)
+					return failed(hdr, err)
 				}
 			}
 			dirs = append(dirs, stamp{name, hdr.ModTime})
 		case tar.TypeReg:
-			replace()
+			if err := replace(); err != nil {
+				return failed(hdr, err)
+			}
 			f, err := root.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
 			if err != nil {
-				return outside(hdr, err)
+				return failed(hdr, err)
 			}
 			_, err = io.Copy(f, tr)
 			if cerr := f.Close(); err == nil {
@@ -314,18 +329,25 @@ func untar(r io.Reader, dir string) error {
 				return fmt.Errorf("writing %s: %w", filepath.Join(dir, name), err)
 			}
 		case tar.TypeSymlink:
-			replace()
+			if err := replace(); err != nil {
+				return failed(hdr, err)
+			}
 			if err := root.Symlink(hdr.Linkname, name); err != nil {
-				return outside(hdr, err)
+				return failed(hdr, err)
 			}
 		case tar.TypeLink:
 			target := filepath.Clean(filepath.FromSlash(hdr.Linkname))
 			if !filepath.IsLocal(target) {
 				return fmt.Errorf("the archive links %q to %q, which is outside the volume", hdr.Name, hdr.Linkname)
 			}
-			replace()
+			if err := replace(); err != nil {
+				return failed(hdr, err)
+			}
 			if err := root.Link(target, name); err != nil {
-				return fmt.Errorf("the archive links %q to %q, which is outside the volume (%v)", hdr.Name, hdr.Linkname, err)
+				if strings.Contains(err.Error(), "path escapes") {
+					return fmt.Errorf("the archive links %q to %q, which is outside the volume (%v)", hdr.Name, hdr.Linkname, err)
+				}
+				return fmt.Errorf("unpacking the link %q to %q: %w", hdr.Name, hdr.Linkname, err)
 			}
 			continue // it shares the owner, mode and time of the file it links to
 		default:
