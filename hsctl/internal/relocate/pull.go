@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/backup"
@@ -74,9 +76,19 @@ func (s *Service) pull(app, staging string) (warning string, err error) {
 	}
 	vols := backup.AppVolumes(all, app)
 	if len(vols) == 0 {
-		return warning, nil // an app that keeps no data
+		// An app that keeps no data — unless it has some here: then its volumes are gone from its
+		// server, and the copy on this box must not pass for the app as it is today.
+		if here, herr := s.home().allVolumes(app); herr == nil && len(backup.AppVolumes(here, app)) > 0 {
+			return warning, fmt.Errorf("%s has no data volumes on %s any more, though it has some on this server: nothing could be fetched. "+
+				"Look at it there (docker volume ls)", app, place)
+		}
+		return warning, nil
 	}
+
 	scratch := s.pullScratch()
+	// A run that is interrupted leaves no plaintext copy behind. (While Vaultwarden is stopped
+	// for its database, the interrupt is that window's: it starts Vaultwarden again first.)
+	defer x.clearOnInterrupt(scratch)()
 	defer os.RemoveAll(scratch)
 	if err := backup.PrepareTarget(scratch); err != nil {
 		return warning, err
@@ -150,6 +162,42 @@ func (s *Service) pull(app, staging string) (warning string, err error) {
 	return warning, whole()
 }
 
+// clearOnInterrupt removes dir and exits when the process is told to stop, until the function it
+// returns is called.
+func (x *site) clearOnInterrupt(dir string) (stop func()) {
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-sigs:
+			if x.inWindow.Load() {
+				return // the stop window's own handler restarts Vaultwarden, clears and exits
+			}
+			fmt.Fprintln(x.s.Err, "\ninterrupted while fetching from "+x.name+" — removing what was fetched so far")
+			removeFor(dir)
+			os.Exit(130)
+		case <-done:
+		}
+	}()
+	return func() {
+		signal.Stop(sigs)
+		close(done)
+	}
+}
+
+// removeFor removes dir on the way out of the process, while an unpack may still be writing into
+// it: again until nothing is left, for a moment at most.
+func removeFor(dir string) {
+	for i := 0; i < 20; i++ {
+		_ = os.RemoveAll(dir)
+		if _, err := os.Lstat(dir); os.IsNotExist(err) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // running reports whether a container runs at the site.
 func (x *site) running(container string) bool {
 	out, err := x.docker("", "inspect", "-f", "{{.State.Status}}", container)
@@ -213,7 +261,15 @@ func (x *site) fetchVaultwardenDB(dir string) (warning string, err error) {
 		return err
 	}
 	// As at home: an interrupt during the stop restarts the password manager before hsctl exits.
-	closeWindow := backup.StopWindow(x.s.Err, layout.Vaultwarden+" on "+x.name, restart)
+	// It exits the process, so nothing deferred runs: the plaintext copy of the app's data that
+	// was fetched so far goes here.
+	x.inWindow.Store(true)
+	defer x.inWindow.Store(false)
+	closeWindow := backup.StopWindow(x.s.Err, layout.Vaultwarden+" on "+x.name, func() error {
+		err := restart()
+		removeFor(x.s.pullScratch())
+		return err
+	})
 	defer closeWindow()
 	down := func(err error) string {
 		msg := fmt.Sprintf("vaultwarden is DOWN on %s: it couldn't be started again after the backup's brief stop (%v) — start it there: %s",

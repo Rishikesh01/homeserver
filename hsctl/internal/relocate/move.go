@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/backup"
@@ -154,11 +155,12 @@ func (s *Service) Move(o MoveOptions) error {
 			return err
 		}
 		want = backup.AppVolumes(all, app)
-	} else if to == Home {
-		// Its server is gone, so it can't say which volumes it has. The copy on this box can: a
-		// snapshot that lacks them — one taken while that copy was incomplete leaves the app out
-		// — must be refused, not "restored" into an app that starts on whatever is here.
-		if all, err := dst.allVolumes(app); err == nil {
+	} else {
+		// Its server is gone, so it can't say which volumes it has. The copy on this box can,
+		// wherever the app goes: a snapshot that lacks them — one taken while that copy was
+		// incomplete leaves the app out — must be refused, not "restored" into an app that starts
+		// with nothing.
+		if all, err := s.home().allVolumes(app); err == nil {
 			want = backup.AppVolumes(all, app)
 		}
 	}
@@ -196,12 +198,18 @@ func (s *Service) Move(o MoveOptions) error {
 			return nothing(err)
 		}
 		s.say("\n== a backup of %s as it is now ==", app)
+		// The snapshot to restore is the one this backup writes: the one that wasn't there
+		// before. (The newest by its time is the same one, unless the clock went back.)
+		before, err := s.Backup.SnapshotList()
+		if err != nil {
+			return nothing(fmt.Errorf("listing the snapshots before the backup: %w", err))
+		}
 		if err := s.backUp(app); err != nil {
 			return nothing(fmt.Errorf("the backup before the move failed, so nothing was moved: %w", err))
 		}
 		snaps, err := s.Backup.SnapshotList()
 		if err == nil {
-			snap, err = backup.FindSnapshot(snaps, "")
+			snap, err = justTaken(before, snaps)
 		}
 		if err != nil {
 			return nothing(fmt.Errorf("finding the snapshot just taken: %w", err))
@@ -240,6 +248,13 @@ func (s *Service) Move(o MoveOptions) error {
 		}
 		return nothing(fmt.Errorf("snapshot %s can't be used for %s: %w", snap.Short, app, err))
 	}
+	// Nextcloud's database ran while the backup copied its volume, so that it could be dumped. The
+	// dump is the copy to move; without it only that raw, live copy is left, and a database
+	// restored from one of those may not open.
+	if fresh && rest && app == layout.NextcloudFolder && plan.NCDump == "" {
+		return nothing(errors.New("the backup has no dump of Nextcloud's database (see its output above for why the dump failed), " +
+			"and the database isn't moved as a copy of its files taken while it ran"))
+	}
 	size, err := plan.Size()
 	if err != nil {
 		return nothing(err)
@@ -248,7 +263,12 @@ func (s *Service) Move(o MoveOptions) error {
 	if err != nil {
 		return nothing(err)
 	}
-	if free < size+diskHeadroom {
+	fits := free >= size+diskHeadroom
+	if dst.m == nil {
+		// Brought home, the data replaces the copy that's here: what that copy takes is room too.
+		fits = s.fitsAtHome(free, plan, size)
+	}
+	if !fits {
 		return nothing(fmt.Errorf("%s doesn't have the room: %s's data in the snapshot is %s and its images need about %s more, "+
 			"but only %s is free there", placeWords(to), app, Bytes(size), Bytes(diskHeadroom), Bytes(free)))
 	}
@@ -390,6 +410,68 @@ func (s *Service) Move(o MoveOptions) error {
 		s.say("Once you're sure, delete it: hsctl apps remove-old %s", app)
 	}
 	return nil
+}
+
+// justTaken is the snapshot that is in after and wasn't in before.
+func justTaken(before, after []backup.Snapshot) (backup.Snapshot, error) {
+	var fresh []backup.Snapshot
+	for _, sn := range after {
+		if !slices.ContainsFunc(before, func(b backup.Snapshot) bool { return b.ID == sn.ID }) {
+			fresh = append(fresh, sn)
+		}
+	}
+	if len(fresh) == 0 {
+		return backup.Snapshot{}, errors.New("the backup left no new snapshot")
+	}
+	return fresh[len(fresh)-1], nil
+}
+
+// fitsAtHome reports whether a plan's data fits on this box, where it replaces the copy that is
+// here volume by volume: each is emptied, then filled. So the room is checked along that order —
+// what a volume takes now is only free once it's that volume's turn — and has to stay above the
+// headroom throughout. What a volume takes is its blocks on disk, a hard-linked file counted once.
+func (s *Service) fitsAtHome(free int64, plan backup.Plan, total int64) bool {
+	avail, rest := free, total
+	for _, v := range plan.Volumes {
+		if out, err := s.home().docker("", "volume", "inspect", "-f", "{{.Mountpoint}}", v); err == nil {
+			avail += onDisk(strings.TrimSpace(out))
+		}
+		var need int64
+		_ = filepath.Walk(filepath.Join(plan.VolsRoot, v), func(_ string, fi os.FileInfo, err error) error {
+			if err == nil && fi.Mode().IsRegular() {
+				need += fi.Size()
+			}
+			return nil
+		})
+		avail, rest = avail-need, rest-need
+		if avail < diskHeadroom {
+			return false
+		}
+	}
+	// What isn't in a volume: the staged databases.
+	return avail-max(rest, 0) >= diskHeadroom
+}
+
+// onDisk is how many bytes the files under dir take on disk, 0 for what can't be read.
+func onDisk(dir string) int64 {
+	var total int64
+	seen := map[[2]uint64]bool{}
+	_ = filepath.Walk(dir, func(_ string, fi os.FileInfo, err error) error {
+		if err != nil || !fi.Mode().IsRegular() {
+			return nil
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok {
+			return nil
+		}
+		id := [2]uint64{uint64(st.Dev), uint64(st.Ino)}
+		if !seen[id] {
+			seen[id] = true
+			total += st.Blocks * 512
+		}
+		return nil
+	})
+	return total
 }
 
 // backUp takes the backup a move starts with. A backup that saved its snapshot but had problems

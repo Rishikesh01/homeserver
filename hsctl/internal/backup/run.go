@@ -419,7 +419,13 @@ func (s *Service) fetchAway(away map[string]string, staging string, problems *[]
 			continue
 		}
 		fmt.Fprintf(s.Out, "== %s runs on %s: fetching its data ==\n", app, place)
-		if err := s.Fetch(app, staging); err != nil {
+		err := s.Fetch(app, staging)
+		if err == nil && fsutil.Exists(IncompleteMark(s.Repo, app)) {
+			// Nothing was fetched (the app has no volumes left on its server), and the copy here
+			// is still the one a fetch broke off in.
+			err = fmt.Errorf("nothing of it was fetched from %s", place)
+		}
+		if err != nil {
 			var warn *FetchWarning
 			if errors.As(err, &warn) {
 				// (Fetch has said it once already, when it happened.)
@@ -432,7 +438,7 @@ func (s *Service) fetchAway(away map[string]string, staging string, problems *[]
 				msg := fmt.Sprintf("%s (on %s) is NOT in this snapshot: the copy of its data on this server is incomplete — replacing it "+
 					"with the data from %s broke off part-way, now or in an earlier backup — and this time: %s. An incomplete copy is "+
 					"left out rather than saved as the app's data; the earlier snapshots hold it. Fix what stopped it (a full disk?); "+
-					"the next backup that reaches %s fills the copy again", app, place, place, FirstLine(err.Error()), place)
+					"the next backup that fetches its data from %s whole fills the copy again", app, place, place, FirstLine(err.Error()), place)
 				fmt.Fprintln(s.Err, msg)
 				*problems = append(*problems, msg)
 				stale, incomplete = append(stale, app), append(incomplete, app)

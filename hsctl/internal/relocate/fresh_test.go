@@ -300,6 +300,36 @@ func TestBackupSaysVaultwardenStayedDown(t *testing.T) {
 	wantErr(t, err, "vaultwarden (on nas) is NOT in this snapshot")
 }
 
+// TestMoveNeedsNextcloudsDump: Nextcloud's database runs while the move's backup copies it, to be
+// dumped. With no dump, what's left is a copy of a running database's files: that isn't moved.
+func TestMoveNeedsNextcloudsDump(t *testing.T) {
+	w := newWorld(t)
+	w.failOn("home/-: exec nextcloud-db pg_dump")
+	err := w.svc.Move(move("nextcloud", "nas"))
+	wantErr(t, err, "no dump of Nextcloud's database")
+	wantErr(t, err, "nextcloud is running on this server again")
+	if _, away := w.state().Apps["nextcloud"]; away {
+		t.Error("nextcloud was recorded as moved")
+	}
+}
+
+// TestBackupWhenTheVolumesAreGoneThere: an away app whose volumes are no longer on its server
+// isn't "an app that keeps no data" while this box has data of it: the copy here is not the app as
+// it is today, and the backup says the app is stale.
+func TestBackupWhenTheVolumesAreGoneThere(t *testing.T) {
+	w := newWorld(t)
+	w.mustMove(move("vaultwarden", "nas"))
+	if err := os.RemoveAll(filepath.Dir(volume(w.machines[serverHost].state, layout.VaultwardenVolume))); err != nil {
+		t.Fatal(err)
+	}
+	err := w.backup.Run()
+	var partial *backup.ProblemsError
+	if !errors.As(err, &partial) || !slices.Equal(partial.Stale, []string{"vaultwarden"}) {
+		t.Fatalf("backup = %v, want vaultwarden stale", err)
+	}
+	wantErr(t, err, "no data volumes on nas any more")
+}
+
 // TestSnapshotMoveLeavesNoStagedDatabase: a move with an older snapshot backs the app up while it
 // runs, which stages its database. Once the app has left, that staged copy is older than the
 // database in the copy kept here, and a restore would lay it over it: it goes with the move.

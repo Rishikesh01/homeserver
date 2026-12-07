@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/access"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/backup"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/config"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/envfile"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/fsutil"
@@ -97,6 +98,8 @@ type world struct {
 	certErr  error
 	vpnOn    []vpn.EnableOptions
 	backups  int
+	// backupErr is what the backup before a move ends with.
+	backupErr error
 }
 
 func (w *world) note(format string, a ...any) {
@@ -389,7 +392,7 @@ func (v vpnMode) Moved(away map[string]string) error {
 
 type backupRun struct{ w *world }
 
-func (b backupRun) Run() error { b.w.backups++; b.w.note("backup"); return nil }
+func (b backupRun) Run() error { b.w.backups++; b.w.note("backup"); return b.w.backupErr }
 
 type fakeDocker struct{}
 
@@ -986,9 +989,18 @@ func TestMoveBetweenProviders(t *testing.T) {
 
 	t.Run("there", func(t *testing.T) {
 		w.dnsIP = doIP
+		// A backup that failed stops the move. One that saved its snapshot with problems that
+		// aren't the control plane's (the off-site copy) doesn't.
+		w.backupErr = errors.New("the repository is locked")
+		if err := s.Move(to); err == nil || !strings.Contains(err.Error(), "so nothing was moved") {
+			t.Fatalf("Move after a failed backup = %v", err)
+		}
+		w.backups = 0
+		w.backupErr = &backup.ProblemsError{Problems: []string{"copying it off-site failed"}}
 		if err := s.Move(to); err != nil {
 			t.Fatalf("%v\n%s", err, strings.Join(w.log, "\n"))
 		}
+		w.backupErr = nil
 		if w.backups != 1 {
 			t.Errorf("backups = %d", w.backups)
 		}
