@@ -207,6 +207,12 @@ func (s *Service) Move(o MoveOptions) error {
 		if err := s.backUp(app); err != nil {
 			return nothing(fmt.Errorf("the backup before the move failed, so nothing was moved: %w", err))
 		}
+		// Nextcloud's database ran while the backup copied its volume, so that it could be dumped.
+		// The dump is the copy to move; without it only that raw, live copy is left, and a
+		// database restored from one of those may not open. Said now, before anything is extracted.
+		if rest && from == Home && app == layout.NextcloudFolder && !backup.DumpComplete(s.Repo.Path(paths.Staging, backup.NextcloudDumpFile)) {
+			return nothing(errNoDump)
+		}
 		snaps, err := s.Backup.SnapshotList()
 		if err == nil {
 			snap, err = justTaken(before, snaps)
@@ -217,13 +223,14 @@ func (s *Service) Move(o MoveOptions) error {
 	case from == Home:
 		// The data that moves is older than the app: what it holds now is at least in a backup.
 		s.say("== a backup first ==")
+		before, _ := s.Backup.SnapshotList()
 		if err := s.backUp(app); err != nil {
 			return nothing(fmt.Errorf("the backup before the move failed, so nothing was moved: %w", err))
 		}
 		s.say("%s moves as it was in snapshot %s (%s): anything written to it since then is NOT part of this move.", app, snap.Short, when(snap))
 		kept := "the backup just taken"
 		if snaps, err := s.Backup.SnapshotList(); err == nil {
-			if last, err := backup.FindSnapshot(snaps, ""); err == nil {
+			if last, err := justTaken(before, snaps); err == nil {
 				kept = "the backup just taken, snapshot " + last.Short
 			}
 		}
@@ -248,12 +255,9 @@ func (s *Service) Move(o MoveOptions) error {
 		}
 		return nothing(fmt.Errorf("snapshot %s can't be used for %s: %w", snap.Short, app, err))
 	}
-	// Nextcloud's database ran while the backup copied its volume, so that it could be dumped. The
-	// dump is the copy to move; without it only that raw, live copy is left, and a database
-	// restored from one of those may not open.
+	// (Checked after the backup already, for a move from here; this is the snapshot itself.)
 	if fresh && rest && app == layout.NextcloudFolder && plan.NCDump == "" {
-		return nothing(errors.New("the backup has no dump of Nextcloud's database (see its output above for why the dump failed), " +
-			"and the database isn't moved as a copy of its files taken while it ran"))
+		return nothing(errNoDump)
 	}
 	size, err := plan.Size()
 	if err != nil {
@@ -263,14 +267,16 @@ func (s *Service) Move(o MoveOptions) error {
 	if err != nil {
 		return nothing(err)
 	}
-	fits := free >= size+diskHeadroom
-	if dst.m == nil {
+	fits, even := free >= size+diskHeadroom, ""
+	if !fits && dst.m == nil {
 		// Brought home, the data replaces the copy that's here: what that copy takes is room too.
+		// (Only looked at when it matters: it means reading through every volume here.)
 		fits = s.fitsAtHome(free, plan, size)
+		even = ". The copy of it that is here makes room as it's replaced, one volume at a time, and that isn't enough either"
 	}
 	if !fits {
 		return nothing(fmt.Errorf("%s doesn't have the room: %s's data in the snapshot is %s and its images need about %s more, "+
-			"but only %s is free there", placeWords(to), app, Bytes(size), Bytes(diskHeadroom), Bytes(free)))
+			"but only %s is free there%s", placeWords(to), app, Bytes(size), Bytes(diskHeadroom), Bytes(free), even))
 	}
 
 	// From here the destination is written to. If anything fails, it's cleared again, and the app
@@ -411,6 +417,10 @@ func (s *Service) Move(o MoveOptions) error {
 	}
 	return nil
 }
+
+// errNoDump refuses to move Nextcloud on the raw copy of a database that was running.
+var errNoDump = errors.New("the backup has no dump of Nextcloud's database (see its output above for why the dump failed), " +
+	"and the database isn't moved as a copy of its files taken while it ran")
 
 // justTaken is the snapshot that is in after and wasn't in before.
 func justTaken(before, after []backup.Snapshot) (backup.Snapshot, error) {

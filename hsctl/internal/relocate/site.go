@@ -15,7 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"syscall"
 	"time"
 
@@ -38,8 +38,9 @@ type site struct {
 	// place is where a snapshot's data is put back there.
 	place  backup.Place
 	report Report // what a server said about itself (open, with check)
-	// inWindow: Vaultwarden is stopped there for the copy of its database (pull).
-	inWindow atomic.Bool
+	// restart starts again what a fetch has stopped there at this moment (pull), nil for nothing.
+	restartMu sync.Mutex
+	restart   func() error
 }
 
 // words names the site in a sentence.
