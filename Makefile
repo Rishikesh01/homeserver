@@ -10,6 +10,20 @@
 #   make sandbox-logs      follow the sandbox logs
 #   make sandbox-down      stop + clean up everything
 #
+# End-to-end rig — a pretend world on this machine (a homeserver, two other servers, a phone,
+# stand-ins for Cloudflare, Let's Encrypt and AWS) in which hsctl's remote access and app moves
+# run for real. Only Docker containers, networks and volumes named e2e-*; see e2e/README.md.
+#
+#   make e2e               build the rig from nothing, run every scenario, print what passed;
+#                          exits non-zero at the first failed check. The rig is left up.
+#   make e2e SCENARIO=move-app   one scenario (e2e/scenarios/<name>.sh); KEEP=1 runs it on the
+#                          rig that is already up instead of building it again; SLOW=1 adds
+#                          the waits that take minutes (e2e/README.md)
+#   make e2e-up            the rig only, nothing configured, left running to poke around;
+#                          on a rig that is up it changes nothing
+#   make e2e-down          remove its containers and networks; the downloaded images are kept
+#   make e2e-purge         remove everything it made: also the image volumes and e2e/_run
+#
 #   make uninstall        remove the whole homeserver install from this machine, KEEPING
 #                         all user data by default: dashboard service + timer, hsctl,
 #                         every app's containers and images, the shared docker network,
@@ -32,6 +46,8 @@
 #             sandbox's /mnt with BACKUP_DISK (e.g. /mnt/restic_v2), else a local folder on the
 #             host, mounted read-write. Point it at a COPY of your repo, not the live one.
 #   SNAPSHOT  snapshot id to restore            (default latest)
+#   E2E_LAN_SUBNET  the e2e rig's pretend home network, a /24   (default 10.77.0.0/24)
+#   E2E_DASH_PORT   the e2e homeserver's dashboard on localhost; "none" for no port (default 18089)
 
 SANDBOX_IMAGE ?= hsctl-sandbox
 SANDBOX_NAME  ?= hsctl-sandbox
@@ -55,10 +71,10 @@ REPO          ?= $(shell sed -n 's/^RESTIC_REPO=//p' backup.conf 2>/dev/null)
 REPO_MOUNT := $(if $(BACKUP_DISK),,$(if $(wildcard $(REPO)),-v $(abspath $(REPO)):$(abspath $(REPO))))
 PASS_MOUNT := $(if $(wildcard $(PASSFILE)),-v $(abspath $(PASSFILE)):/backup-pass:ro)
 
-.PHONY: sandbox sandbox-restore sandbox-shell sandbox-logs sandbox-down sandbox-purge uninstall uninstall-all help
+.PHONY: sandbox sandbox-restore sandbox-shell sandbox-logs sandbox-down sandbox-purge e2e e2e-up e2e-down e2e-purge uninstall uninstall-all help
 
 help:
-	@sed -n 's/^#\( \|$$\)//p' Makefile | sed -n '1,31p'
+	@sed -n 's/^#\( \|$$\)//p' Makefile | sed -n '1,50p'
 
 sandbox: ## build the sandbox image (with your current hsctl) and start it
 	@mkdir -p sandbox/_build
@@ -109,6 +125,22 @@ sandbox-down: ## stop the sandbox and sweep its loopback device off the host
 sandbox-purge: sandbox-down ## also delete the cached nested images/data volume
 	-docker volume rm $(DATA_VOL) >/dev/null 2>&1
 	@echo "purged $(DATA_VOL)."
+
+# ---- end-to-end rig ---------------------------------------------------------------------
+# The scripts are in e2e/ and read these from the environment.
+export E2E_LAN_SUBNET E2E_DASH_PORT
+
+e2e: ## build the e2e rig from nothing and run every scenario (or SCENARIO=<name>; KEEP=1 reuses the rig that is up)
+	@E2E_KEEP=$(KEEP) E2E_SLOW=$(SLOW) ./e2e/run.sh $(SCENARIO)
+
+e2e-up: ## the e2e rig only: its machines, with nothing configured
+	@./e2e/up.sh
+
+e2e-down: ## remove the e2e rig's containers and networks (its downloaded images are kept)
+	@./e2e/down.sh
+
+e2e-purge: ## remove everything the e2e rig made, the cached images included
+	@./e2e/down.sh --purge
 
 # ---- uninstall -------------------------------------------------------------------------
 # Single implementation: `sudo hsctl uninstall` (hsctl/internal/install/uninstall.go). These targets are

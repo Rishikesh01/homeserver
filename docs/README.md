@@ -59,5 +59,6 @@ New here? Start with the [project README](../README.md), then
 |---|---|
 | [Adding an app](adding-an-app.md) | You want your own service in the stack and on the dashboard |
 | [The test sandbox](../sandbox/README.md) | You want to try an update, a change or a restore without touching the live stack |
+| [The end-to-end rig](../e2e/README.md) | You changed remote access or moving apps and want to see them work, with a pretend VPS, second server and phone on your own machine |
 | [hsctl](../hsctl/README.md) | You are building `hsctl` from source or reading its code |
 | [CONTRIBUTING.md](../CONTRIBUTING.md) | You are sending a change |

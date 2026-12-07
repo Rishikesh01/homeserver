@@ -1,0 +1,8 @@
+# Laid over caddy's compose file inside the rig (e2e/README.md): hands its containers the rig's test CA.
+services:
+  caddy:
+    environment:
+      SSL_CERT_FILE: /e2e-ca.crt
+    volumes:
+      - /e2e/ca-bundle.crt:/e2e-ca.crt:ro
+      - /e2e/ca-bundle.crt:/etc/ssl/certs/ca-certificates.crt:ro

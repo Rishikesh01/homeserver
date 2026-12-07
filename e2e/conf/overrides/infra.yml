@@ -1,0 +1,10 @@
+# Laid over infra's compose file inside the rig (e2e/README.md): the test CA for the DNS root, and the pretend AWS for the VPS root.
+services:
+  dns:
+    environment:
+      SSL_CERT_FILE: /e2e-ca.crt
+    volumes:
+      - /e2e/ca-bundle.crt:/e2e-ca.crt:ro
+  vps:
+    environment:
+      AWS_ENDPOINT_URL: http://203.0.113.66:4566
