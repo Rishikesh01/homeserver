@@ -248,12 +248,24 @@ func (x *site) dumpNextcloud(dir string) (string, error) {
 
 // untar unpacks a tar archive into dir: files, folders, symlinks and hard links, with their modes,
 // times and numeric owners — the top folder's too (the entry "./"), which becomes the volume's.
-// The owners only take when this process is root, as a backup is. An entry that would land
-// outside dir is refused.
+// The owners only take when this process is root, as a backup is.
+//
+// The archive comes from another machine, and this runs as root: nothing in it may make a write
+// land outside dir. A name is checked as text, and every write goes through an os.Root on dir, so
+// a symlink the archive itself brought ("a" -> "/etc", then "a/cron.d/job") isn't followed out of
+// it. A symlink may still point anywhere — a volume's own do — it just isn't walked through here.
 func untar(r io.Reader, dir string) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	outside := func(hdr *tar.Header, err error) error {
+		return fmt.Errorf("the archive holds %q, which is outside the volume (%v)", hdr.Name, err)
+	}
 	tr := tar.NewReader(r)
 	type stamp struct {
-		path string
+		name string
 		at   time.Time
 	}
 	var dirs []stamp // their times are set last: writing into a folder changes its time
@@ -265,62 +277,75 @@ func untar(r io.Reader, dir string) error {
 		if err != nil {
 			return fmt.Errorf("reading the archive: %w", err)
 		}
-		path := filepath.Join(dir, filepath.FromSlash(hdr.Name))
-		if !fsutil.Within(path, dir) {
+		name := filepath.Clean(filepath.FromSlash(hdr.Name))
+		if !filepath.IsLocal(name) {
 			return fmt.Errorf("the archive holds %q, which is outside the volume", hdr.Name)
 		}
 		mode := os.FileMode(hdr.Mode).Perm() | os.FileMode(hdr.Mode)&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky)
+		// What an earlier entry left under this name goes first, so that nothing is written
+		// through it: a file is never opened over a symlink, a folder never made behind one.
+		replace := func() {
+			if name != "." {
+				_ = root.Remove(name)
+			}
+		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(path, 0700); err != nil {
-				return err
+			if fi, err := root.Lstat(name); err == nil && !fi.IsDir() {
+				replace()
 			}
-			dirs = append(dirs, stamp{path, hdr.ModTime})
+			if name != "." {
+				if err := root.MkdirAll(name, 0700); err != nil {
+					return outside(hdr, err)
+				}
+			}
+			dirs = append(dirs, stamp{name, hdr.ModTime})
 		case tar.TypeReg:
-			f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+			replace()
+			f, err := root.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
 			if err != nil {
-				return err
+				return outside(hdr, err)
 			}
 			_, err = io.Copy(f, tr)
 			if cerr := f.Close(); err == nil {
 				err = cerr
 			}
 			if err != nil {
-				return fmt.Errorf("writing %s: %w", path, err)
+				return fmt.Errorf("writing %s: %w", filepath.Join(dir, name), err)
 			}
 		case tar.TypeSymlink:
-			_ = os.Remove(path)
-			if err := os.Symlink(hdr.Linkname, path); err != nil {
-				return err
+			replace()
+			if err := root.Symlink(hdr.Linkname, name); err != nil {
+				return outside(hdr, err)
 			}
 		case tar.TypeLink:
-			target := filepath.Join(dir, filepath.FromSlash(hdr.Linkname))
-			if !fsutil.Within(target, dir) {
+			target := filepath.Clean(filepath.FromSlash(hdr.Linkname))
+			if !filepath.IsLocal(target) {
 				return fmt.Errorf("the archive links %q to %q, which is outside the volume", hdr.Name, hdr.Linkname)
 			}
-			_ = os.Remove(path)
-			if err := os.Link(target, path); err != nil {
-				return err
+			replace()
+			if err := root.Link(target, name); err != nil {
+				return fmt.Errorf("the archive links %q to %q, which is outside the volume (%v)", hdr.Name, hdr.Linkname, err)
 			}
 			continue // it shares the owner, mode and time of the file it links to
 		default:
 			continue // sockets and device files aren't data
 		}
-		if err := os.Lchown(path, hdr.Uid, hdr.Gid); err != nil && os.Geteuid() == 0 {
+		if err := root.Lchown(name, hdr.Uid, hdr.Gid); err != nil && os.Geteuid() == 0 {
 			return err
 		}
 		if hdr.Typeflag == tar.TypeSymlink {
 			continue
 		}
-		if err := os.Chmod(path, mode); err != nil {
+		if err := root.Chmod(name, mode); err != nil {
 			return err
 		}
 		if hdr.Typeflag == tar.TypeReg {
-			_ = os.Chtimes(path, hdr.ModTime, hdr.ModTime)
+			_ = root.Chtimes(name, hdr.ModTime, hdr.ModTime)
 		}
 	}
 	for i := len(dirs) - 1; i >= 0; i-- {
-		_ = os.Chtimes(dirs[i].path, dirs[i].at, dirs[i].at)
+		_ = root.Chtimes(dirs[i].name, dirs[i].at, dirs[i].at)
 	}
 	return nil
 }

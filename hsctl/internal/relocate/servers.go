@@ -93,7 +93,7 @@ func (s *Service) AddServer(name, target string, port int) error {
 	}
 	// The host key is taken on trust at this first contact, like the VPS's: say which key that
 	// was, so it can be compared with the machine's own.
-	if fp, kind := s.Keys.Pinned(srv.Host); fp != "" {
+	if fp, kind := s.Keys.Pinned(srv.addr()); fp != "" {
 		s.say("Its SSH host key is now pinned: %s", fp)
 		// A machine has a key of each kind; the one to compare is the kind that was pinned.
 		file := "/etc/ssh/ssh_host_" + kind + "_key.pub"
@@ -151,13 +151,13 @@ func (s *Service) RemoveServer(name string) error {
 	// The pinned key goes with the last name that reaches the machine.
 	shared := false
 	for _, other := range st.Servers {
-		shared = shared || other.Host == srv.Host
+		shared = shared || other.addr() == srv.addr()
 	}
-	if vps, ok := s.VPS(); ok && vps.Host == srv.Host {
+	if vps, ok := s.VPS(); ok && vps.addr() == srv.addr() {
 		shared = true
 	}
 	if !shared {
-		s.Keys.Forget(srv.Host)
+		s.Keys.Forget(srv.addr())
 	}
 	return nil
 }
