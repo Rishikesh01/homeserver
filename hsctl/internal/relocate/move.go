@@ -7,11 +7,13 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/backup"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/infra"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/interrupt"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/layout"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
 )
@@ -143,6 +145,14 @@ func (s *Service) Move(o MoveOptions) error {
 		return err
 	}
 	defer done()
+	// Two names for one machine (it was added again, after its SSH port changed, say): the app
+	// that runs there would look like what an interrupted move left, and be cleared away.
+	if from != Home && to != Home {
+		if fromSrv, lerr := s.lookup(st, from); lerr == nil && s.sameMachine(fromSrv, dstSrv) {
+			return fmt.Errorf("%s and %s are the same machine (%s), and %s already runs on it: there's nothing to move. "+
+				"To use the other name, remove one of the two: hsctl server remove <name>", from, to, dstSrv.Host, app)
+		}
+	}
 	oldCopy := cur.Previous == to
 	leftover, err := dst.claim(app, oldCopy)
 	if err != nil {
@@ -160,9 +170,10 @@ func (s *Service) Move(o MoveOptions) error {
 		// wherever the app goes: a snapshot that lacks them — one taken while that copy was
 		// incomplete leaves the app out — must be refused, not "restored" into an app that starts
 		// with nothing.
-		if all, err := s.home().allVolumes(app); err == nil {
-			want = backup.AppVolumes(all, app)
-		}
+		// And where no copy is left here either (it was deleted with remove-old), the app's
+		// compose file names the volumes it keeps.
+		all, _ := s.home().allVolumes(app)
+		want = backup.AppVolumes(append(all, s.declaredVolumes(app)...), app)
 	}
 	// The app's name has to be able to follow it: a token or a place on the VPN that's missing
 	// is said now, not after the app has been stopped and copied.
@@ -176,17 +187,40 @@ func (s *Service) Move(o MoveOptions) error {
 	// there again; where says where the app is after a failure.
 	// rest: its database was left running for the backup to dump, and stops once the move is through.
 	stopped, rest := false, false
+	// (said once: whoever asks again is told the same, and the app isn't started twice.)
+	said := ""
 	where := func() string {
+		if said != "" {
+			return said
+		}
 		if !stopped {
-			return fmt.Sprintf("%s still runs on %s, as before", app, placeWords(from))
-		}
-		if err := src.up(app); err != nil {
-			return fmt.Sprintf("%s was stopped on %s for the move and could NOT be started there again (%v) — start it: %s",
+			said = fmt.Sprintf("%s still runs on %s, as before", app, placeWords(from))
+		} else if err := src.up(app); err != nil {
+			said = fmt.Sprintf("%s was stopped on %s for the move and could NOT be started there again (%v) — start it: %s",
 				app, placeWords(from), err, startHint(from, app))
+		} else {
+			stopped = false
+			said = fmt.Sprintf("%s is running on %s again, as before", app, placeWords(from))
 		}
-		stopped = false
-		return fmt.Sprintf("%s is running on %s again, as before", app, placeWords(from))
+		return said
 	}
+	// Told to stop (Ctrl-C, the terminal closing) the move doesn't just end where it is: the app
+	// it has stopped is started again where it runs, and the plaintext copy of its data out of
+	// the snapshot goes. given: the place the app leaves has been given up — then it isn't.
+	var down, given atomic.Bool
+	defer interrupt.On(func(sig os.Signal) {
+		fmt.Fprintf(s.Err, "\nthe move of %s was interrupted (%v)\n", app, sig)
+		if src != nil && down.Load() && !given.Load() {
+			if err := src.up(app); err != nil {
+				fmt.Fprintf(s.Err, "%s was stopped on %s for the move and could NOT be started there again (%v) — start it: %s\n",
+					app, placeWords(from), err, startHint(from, app))
+			} else {
+				fmt.Fprintf(s.Err, "%s is running on %s again. What the move began on %s is cleared by the next move there.\n",
+					app, placeWords(from), placeWords(to))
+			}
+		}
+		_ = os.RemoveAll(s.scratch())
+	})()
 	nothing := func(err error) error {
 		return fmt.Errorf("%w\n\n%s; nothing was changed on %s", err, where(), placeWords(to))
 	}
@@ -194,6 +228,7 @@ func (s *Service) Move(o MoveOptions) error {
 	case fresh:
 		s.say("== stopping %s on %s, so that nothing is written to it while it moves ==", app, placeWords(from))
 		stopped = true // also when the stop fails half-way: it's started again
+		down.Store(true)
 		if rest, err = src.quiesce(app); err != nil {
 			return nothing(err)
 		}
@@ -345,7 +380,18 @@ func (s *Service) Move(o MoveOptions) error {
 	if s.Publish != nil {
 		s.say("\n== %s's name follows it to %s ==", app, placeWords(to))
 		if err := s.Publish.Publish(app, to); err != nil {
-			return undo(s.nameBack(fmt.Errorf("pointing %s's name at %s: %w", app, placeWords(to), err), app, from, to))
+			err = fmt.Errorf("pointing %s's name at %s: %w", app, placeWords(to), err)
+			if src == nil {
+				// There's no "where it was" to go back to: its server is gone. What was just
+				// restored is the app, and stays.
+				return fmt.Errorf("%w\n\n%s was restored on %s from snapshot %s and runs there, with its data; only its name doesn't lead "+
+					"there yet, and it is still recorded as on %s. Once what stopped the name is fixed, run the same move again: "+
+					"it restores the snapshot once more and finishes", err, app, placeWords(to), snap.Short, from)
+			}
+			// The app is started where it was before its name is pointed back there: for
+			// Nextcloud that step talks to the running app.
+			where()
+			return undo(s.nameBack(err, app, from, to))
 		}
 	}
 
@@ -355,7 +401,9 @@ func (s *Service) Move(o MoveOptions) error {
 			s.say("\n== stopping %s on %s (its data there is kept) ==", app, placeWords(from))
 		}
 		stopped = true // a half-stopped app is started again: it stays where it was
+		down.Store(true)
 		if err := src.down(app); err != nil {
+			where()
 			return undo(s.nameBack(err, app, from, to))
 		}
 	}
@@ -371,6 +419,7 @@ func (s *Service) Move(o MoveOptions) error {
 			_ = os.Remove(filepath.Join(staging, backup.NextcloudDumpFile))
 		}
 	}
+	given.Store(true)
 	moved := App{On: to, Previous: from, MovedAt: s.Now().Format(time.RFC3339), Snapshot: snap.ID}
 	if src == nil {
 		moved.Previous = "" // the server is gone, and the copy on it with it
@@ -416,6 +465,31 @@ func (s *Service) Move(o MoveOptions) error {
 		s.say("Once you're sure, delete it: hsctl apps remove-old %s", app)
 	}
 	return nil
+}
+
+// sameMachine reports whether two servers are one: the same address and port, or the same SSH
+// host key (no two machines share one).
+func (s *Service) sameMachine(a, b Server) bool {
+	if a.addr() == b.addr() {
+		return true
+	}
+	fa, _ := s.Keys.Pinned(a.addr())
+	fb, _ := s.Keys.Pinned(b.addr())
+	return fa != "" && fa == fb
+}
+
+// declaredVolumes are the volumes an app's compose file on this box names, as Docker calls them
+// (<app>_<name>); none when the file can't be read.
+func (s *Service) declaredVolumes(app string) []string {
+	out, err := s.home().docker(app, "compose", "config", "--volumes")
+	if err != nil {
+		return nil
+	}
+	var vols []string
+	for _, name := range strings.Fields(out) {
+		vols = append(vols, app+"_"+name)
+	}
+	return vols
 }
 
 // errNoDump refuses to move Nextcloud on the raw copy of a database that was running.

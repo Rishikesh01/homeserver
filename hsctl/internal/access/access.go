@@ -491,6 +491,8 @@ var tokenHelp = map[Token]string{
 // lives beside Terraform's state and, like it, isn't in backups; everything in it can be found
 // again from the providers.
 type State struct {
+	// unreadable is why the file couldn't be parsed: such a state is never saved (Check).
+	unreadable error
 	// Servers are the VPSs hsctl made, by provider (a folder under infra/providers/): the one the
 	// control plane runs on, and during and after a move the one it left.
 	Servers map[string]Server `json:"servers,omitempty"`
@@ -532,11 +534,33 @@ func (st State) Old() Server {
 
 func (s *Service) statePath() string { return s.Repo.Path(infra.Folder, "state", "access.json") }
 
+// Check refuses a state file that is there and can't be read. Read as empty it would say no app's
+// name was ever pointed anywhere and no server is on the VPN: the next change would point the
+// moved apps' names back at this box and delete their servers' places on the VPN.
+func Check(repo paths.Repo) error {
+	path := repo.Path(infra.Folder, "state", "access.json")
+	b, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	var st State
+	if err == nil {
+		err = json.Unmarshal(b, &st)
+	}
+	if err != nil {
+		return fmt.Errorf("%s, the record of what remote access has set up, can't be read (%v). "+
+			"Nothing is done until it can: repair it or put it back from a copy", path, err)
+	}
+	return nil
+}
+
 // LoadState reads the state; a missing file is an empty state.
 func (s *Service) LoadState() State {
 	var st State
 	if b, err := os.ReadFile(s.statePath()); err == nil {
-		_ = json.Unmarshal(b, &st)
+		if err := json.Unmarshal(b, &st); err != nil {
+			st = State{unreadable: err}
+		}
 	}
 	if st.Names == nil {
 		st.Names = map[string]string{}
@@ -548,6 +572,10 @@ func (s *Service) LoadState() State {
 }
 
 func (s *Service) saveState(st State) error {
+	// Written over an unreadable file, what it recorded would be gone.
+	if st.unreadable != nil {
+		return Check(s.Repo)
+	}
 	if err := fsutil.MkdirAllOwned(s.Repo.Path(infra.Folder, "state"), 0700); err != nil {
 		return err
 	}

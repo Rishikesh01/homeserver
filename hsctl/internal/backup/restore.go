@@ -273,6 +273,11 @@ func (s *Service) IntoVolumes(target string) (err error) {
 		return err
 	}
 	restoredAll = true
+	// Nextcloud on another server: its database was rebuilt in the copy here, and that started
+	// Postgres. Nothing of an away app runs on this box — the next fetch empties that volume.
+	if s.Away()[layout.NextcloudFolder] != "" {
+		_, _ = combined(s.Here(), layout.NextcloudFolder, "compose", "stop", layout.NextcloudDBSvc)
+	}
 	// An away app's copy here that a fetch had left incomplete is whole again, if the snapshot
 	// held it.
 	for _, app := range layout.Apps() {

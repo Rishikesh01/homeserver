@@ -55,11 +55,11 @@ From now on a backup runs every night ([below](#the-nightly-backup)).
 | Every data volume | Copied live. Only Nextcloud's Redis cache is skipped |
 | Vaultwarden's database | Vaultwarden is stopped for about a second while its SQLite files (`db.sqlite3`, `-wal`, `-shm`) are copied to `backups/staging/vaultwarden/`, then started again. Attachments and keys are copied live with the volume |
 | Nextcloud's database | Dumped with `pg_dump` while Nextcloud runs. The dump is only kept once `pg_dump` finished, so a snapshot never carries a truncated one |
-| Configuration | Each app's `.env`, `setup.conf`, `backup.conf`, `.backup-env`, `.ui-password`, `pihole/custom.list`, `services.json` |
+| Configuration | Each app's `.env`, `setup.conf`, `backup.conf`, `.backup-env`, `.ui-password`, `pihole/custom.list`, `services.json`, and `infra/state/apps.json`, the record of which apps run on another server |
 | Remote access, if set up | This server's identity on the VPN, and the control plane's settings and databases while it runs on this server. The control plane is stopped for a second or two while its SQLite files (`store.db`, `idp.db`, `events.db`, `access_logs.db`) are copied to `backups/staging/netbird/`, then started again: devices connected to each other stay connected |
 
 Not in a snapshot: `.restic-password`, and remote access's tokens, provider keys and
-Terraform state (`infra/.env`, `infra/state/`). The full list is in
+Terraform state (`infra/.env`, and `infra/state/` apart from `apps.json`). The full list is in
 [Configuration](configuration.md#files).
 
 `backup run` needs `sudo` because Docker's volume files belong to root. Without it, it

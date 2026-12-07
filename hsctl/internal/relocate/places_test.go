@@ -330,3 +330,48 @@ func TestAway(t *testing.T) {
 		}
 	}
 }
+
+// TestSameMachineUnderTwoNames: a machine that was registered a second time isn't a place to move
+// an app to from its other name — the app running there would be cleared as a leftover.
+func TestSameMachineUnderTwoNames(t *testing.T) {
+	w := newWorld(t)
+	w.mustMove(move("stirling", "nas"))
+	if err := w.svc.RemoveOld("stirling", "stirling", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.svc.AddServer("twin", "ops@"+serverHost, 22); err != nil {
+		t.Fatal(err)
+	}
+	w.clearLog()
+	wantErr(t, w.svc.Move(move("stirling", "twin")), "nas and twin are the same machine")
+	if !running(w.machines[serverHost].state, "stirling-pdf") || w.index(serverHost+"/stirling: compose down") >= 0 {
+		t.Errorf("the app was touched on the machine it runs on:\n%s", strings.Join(w.log(), "\n"))
+	}
+}
+
+// TestSourceGoneKeepsWhatItRestored: with the app's server gone there's nowhere to go back to. If
+// the name can't be pointed at the restored app, the app stays, and the move run again finishes.
+func TestSourceGoneKeepsWhatItRestored(t *testing.T) {
+	w := newWorld(t)
+	w.svc.Publish = publisher{w}
+	w.mustMove(move("vaultwarden", "nas"))
+	if err := w.backup.Run(); err != nil {
+		t.Fatal(err)
+	}
+	w.machines[serverHost].off = true
+	home := relocate.MoveOptions{App: "vaultwarden", To: "homeserver", SourceGone: true, Latest: true}
+	w.pubFail = map[string]error{"publish vaultwarden homeserver": errors.New("the DNS zone refused")}
+	err := w.svc.Move(home)
+	wantErr(t, err, "runs there, with its data")
+	if !running(w.home, "vaultwarden") || itest.ReadFile(volume(w.home, layout.VaultwardenVolume, "db.sqlite3")) == "" {
+		t.Errorf("the restored app was removed again: %v", err)
+	}
+	if w.state().Apps["vaultwarden"].On != "nas" {
+		t.Errorf("recorded %+v, want it still on nas until the name leads home", w.state().Apps["vaultwarden"])
+	}
+	w.pubFail = nil
+	w.mustMove(home)
+	if _, away := w.state().Apps["vaultwarden"]; away || !running(w.home, "vaultwarden") {
+		t.Errorf("after the move was run again: %+v", w.state().Apps["vaultwarden"])
+	}
+}

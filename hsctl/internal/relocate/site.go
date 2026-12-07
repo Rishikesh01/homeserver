@@ -15,7 +15,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -38,9 +37,6 @@ type site struct {
 	// place is where a snapshot's data is put back there.
 	place  backup.Place
 	report Report // what a server said about itself (open, with check)
-	// restart starts again what a fetch has stopped there at this moment (pull), nil for nothing.
-	restartMu sync.Mutex
-	restart   func() error
 }
 
 // words names the site in a sentence.

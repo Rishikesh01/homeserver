@@ -181,7 +181,7 @@ func (a App) place() string {
 }
 
 // StatePath is the state file of a repo.
-func StatePath(repo paths.Repo) string { return repo.Path(infra.Folder, "state", "apps.json") }
+func StatePath(repo paths.Repo) string { return repo.Path(paths.AppsState) }
 
 // Load reads a repo's state; a missing file is the state of a box no app ever left.
 func Load(repo paths.Repo) State {
@@ -234,7 +234,7 @@ func Check(repo paths.Repo) error {
 	}
 	if err != nil {
 		return fmt.Errorf("%s, the record of which apps were moved to another server, can't be read (%v). "+
-			"Nothing is done until it can: repair it or put it back from a copy. "+
+			"Nothing is done until it can: repair it, or put it back from a backup (every snapshot holds it). "+
 			"Only if no app was ever moved, delete it", StatePath(repo), err)
 	}
 	return nil

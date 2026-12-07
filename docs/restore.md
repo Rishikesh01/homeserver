@@ -66,7 +66,9 @@ but not put back for you, and the stack needs them to start.
 3. Extract the snapshot to look at it: `sudo hsctl backup restore latest --target ~/restore`.
 4. Copy the configuration into the new checkout: each app's `.env`, `setup.conf` and the
    other files listed under [what a snapshot looks like](#what-a-snapshot-looks-like). They
-   are under the old repo's path inside `~/restore`.
+   are under the old repo's path inside `~/restore`. If an app runs on another server, copy
+   `infra/state/apps.json` too, before anything is started: without it the new homeserver
+   takes every app for one that runs here.
 5. Put the data back and start the stack: `sudo hsctl backup restore latest --into-volumes`.
    Vaultwarden's staged database is found wherever the repo lived when the backup was
    taken, so a different folder or machine works the same.
