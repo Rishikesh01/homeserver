@@ -166,6 +166,11 @@ func TestBackupFetchesFromTheServer(t *testing.T) {
 	}) {
 		t.Error("the backup stopped more on the server than Vaultwarden for its database")
 	}
+	// The record of where the apps run is in the snapshot: a box rebuilt from it must not take
+	// them for apps that run here.
+	if got := itest.ReadFile(filepath.Join(w.restic.snaps[len(w.restic.snaps)-1].dir, relocate.StatePath(w.repo))); !strings.Contains(got, `"nas"`) {
+		t.Errorf("the snapshot's record of where the apps run: %q", got)
+	}
 	if _, err := os.Stat(w.repo.Path("backups", "pull")); err == nil {
 		t.Error("the fetched copy of the apps' data was left beside the backups")
 	}

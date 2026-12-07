@@ -76,6 +76,7 @@ commands. The work is in `hsctl/internal/`, one package per service, each a stru
 | `layout`, `catalog`, `stack` | the stack's shape; the home page's tiles; starting, stopping and switching apps |
 | `images`, `updates` | platform checks of the pins; checking for and applying newer images |
 | `oplock`, `jobs` | the operation lock every state-changing command takes; the dashboard's background jobs |
+| `interrupt` | what is put right before hsctl exits on Ctrl-C or a closed terminal: an app it stopped on purpose, a plaintext copy in a scratch folder |
 | `backup` | backups, restores, the off-site replica and the self-test |
 | `devices`, `sysinfo` | the Drives page; system health |
 | `install`, `secrets` | the systemd units and uninstall; the logins |

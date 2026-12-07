@@ -19,7 +19,9 @@ const (
 	CACert         = "caddy-root-ca.crt"
 	PiholeList     = "pihole/custom.list"
 	Services       = "services.json"
-	Onboarding     = "ONBOARDING.md"
+	// AppsState records which apps were moved to another server, and the servers.
+	AppsState  = "infra/state/apps.json"
+	Onboarding = "ONBOARDING.md"
 
 	Backups     = "backups"
 	Staging     = "backups/staging"

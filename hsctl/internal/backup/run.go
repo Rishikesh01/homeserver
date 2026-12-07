@@ -7,15 +7,14 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
-	"syscall"
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/envfile"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/fsutil"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/interrupt"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/layout"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/restic"
@@ -492,7 +491,7 @@ func (s *Service) stageNetBirdDB(staging string) (exclude []string) {
 		_, err := s.Docker.Output(s.Repo.Root, "start", svc)
 		return err
 	}
-	closeWindow := StopWindow(s.Err, svc, restart)
+	closeWindow := StopWindow(s.Err, svc, restart, func() bool { return s.Docker.ContainerState(svc) == "running" })
 	if _, err := s.Docker.Output(s.Repo.Root, "stop", svc); err != nil {
 		closeWindow()
 		_ = os.RemoveAll(dest)
@@ -636,7 +635,7 @@ func (s *Service) stageVaultwardenDB(staging string) (excludePath string) {
 		_, err := s.Docker.Output(s.Repo.Root, "start", svc)
 		return err
 	}
-	closeWindow := StopWindow(s.Err, svc, restart)
+	closeWindow := StopWindow(s.Err, svc, restart, func() bool { return s.Docker.ContainerState(svc) == "running" })
 	if _, err := s.Docker.Output(s.Repo.Root, "stop", svc); err != nil {
 		closeWindow()
 		_ = os.RemoveAll(dest)
@@ -677,39 +676,17 @@ func (s *Service) stageVaultwardenDB(staging string) (excludePath string) {
 }
 
 // StopWindow guards the stretch during which a backup has an app stopped on purpose, here or on
-// the server it runs on: an interrupt meanwhile restarts the app before the process exits (130).
+// the server it runs on: an interrupt meanwhile restarts the app before the process exits (130) —
+// and keeps it started, should the stop still have been under way (running says whether it runs).
 // The caller stops the app after this and, when its copy is done, restarts it and calls the
 // function StopWindow returned.
-func StopWindow(errw io.Writer, what string, restart func() error) (closeWindow func()) {
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, StopSignals()...)
-	done := make(chan struct{})
-	go func() {
-		select {
-		case sig := <-sigs:
-			fmt.Fprintf(errw, "\n%s: interrupted (%v) during the backup's brief stop — restarting it before exiting\n", what, sig)
-			_ = restart()
-			os.Exit(130)
-		case <-done:
+func StopWindow(errw io.Writer, what string, restart func() error, running func() bool) (closeWindow func()) {
+	return interrupt.On(func(sig os.Signal) {
+		fmt.Fprintf(errw, "\n%s: interrupted (%v) during the backup's brief stop — restarting it before exiting\n", what, sig)
+		if err := interrupt.StartAgain(restart, running); err != nil {
+			fmt.Fprintf(errw, "%s could NOT be started again (%v) — start it by hand\n", what, err)
 		}
-	}()
-	return func() {
-		signal.Stop(sigs)
-		close(done)
-	}
-}
-
-// StopSignals are the signals that end a run and that this process doesn't ignore. Asking to be
-// notified of one switches it back on: a run started under nohup, which has the hangup ignored,
-// must go on past its terminal closing, as it would without a handler.
-func StopSignals() []os.Signal {
-	var out []os.Signal
-	for _, sig := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
-		if !signal.Ignored(sig) {
-			out = append(out, sig)
-		}
-	}
-	return out
+	})
 }
 
 // NextcloudDumpFile is the consistent Postgres dump inside the staging dir.

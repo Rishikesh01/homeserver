@@ -31,6 +31,9 @@ var ConfigFiles = []string{paths.BackupConf, paths.ResticPassword, paths.BackupE
 // one — a snapshot is useless without it, so it must live elsewhere.)
 var SnapshotConfigFiles = []string{
 	paths.SetupConf, paths.PiholeList, paths.UIPassword, paths.Services, paths.BackupConf, paths.BackupEnv,
+	// Without it a rebuilt box takes every app for one that runs here: it would start a second
+	// copy of each moved app on the data left here, and stop fetching the real one's.
+	paths.AppsState,
 }
 
 // Settings loads backup.conf, with defaults for anything unset.

@@ -220,6 +220,13 @@ func (s *Service) relocate(c, next config.Settings, copyData bool, confirm strin
 		}
 	}
 
+	// Counted again as the last thing before it stops: a device that joined while the images were
+	// downloaded is in the data that's copied, and must not make a whole copy look incomplete.
+	if copyData {
+		if n, err := old.API().Peers(token); err == nil {
+			peers = n
+		}
+	}
 	s.say("== stopping the control plane on %s (devices keep the tunnels they have) ==", old.Host.Name())
 	if err := old.Stop(); err != nil {
 		return err

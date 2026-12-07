@@ -1361,3 +1361,25 @@ func TestLink(t *testing.T) {
 		}
 	}
 }
+
+// TestUnreadableState: a state file that can't be read isn't taken for "nothing was ever set up" —
+// the next change would point the moved apps' names home and delete their servers' places on the
+// VPN — and is never written over.
+func TestUnreadableState(t *testing.T) {
+	s, _, _ := setup(t)
+	path := s.Repo.Path("infra", "state", "access.json")
+	if err := access.Check(s.Repo); err != nil {
+		t.Fatalf("no state file: %v", err)
+	}
+	itest.WriteFile(t, s.Repo.Path("infra", "state"), "access.json", `{"names": {"vault": "nas"`)
+	if err := access.Check(s.Repo); err == nil || !strings.Contains(err.Error(), "can't be read") {
+		t.Errorf("Check = %v", err)
+	}
+	// Whatever a call does with such a state, it doesn't save it. (Every command refuses to
+	// start on it: Check.)
+	_ = s.Publish("vaultwarden", "homeserver")
+	_ = s.Unpublish("vaultwarden", "nas")
+	if got := itest.ReadFile(path); got != `{"names": {"vault": "nas"` {
+		t.Errorf("the unreadable state file was written over: %s", got)
+	}
+}
