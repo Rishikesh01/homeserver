@@ -144,7 +144,8 @@ func LoopDisk(t *testing.T, label string) string {
 		if err != nil {
 			t.Skipf("no loop devices here: %v", err)
 		}
-		free := strings.TrimSpace(string(out))
+		// The first word: for a device without a node here, losetup adds " (lost)" to the name.
+		free, _, _ := strings.Cut(strings.TrimSpace(string(out)), " ")
 		if _, err := os.Stat(free); os.IsNotExist(err) {
 			var n int
 			if _, err := fmt.Sscanf(free, "/dev/loop%d", &n); err != nil {

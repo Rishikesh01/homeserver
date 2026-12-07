@@ -58,8 +58,10 @@ Skip this for the control plane's VPS: it is called `vps`.
 hsctl server add nas ops@nas.example.net
 ```
 
-This prints a public key. Put it in `~/.ssh/authorized_keys` of that user on the machine,
-then check the machine is fit:
+This prints a public key. Put it in `~/.ssh/authorized_keys` of that user on the machine.
+It also prints the fingerprint of the machine's SSH host key, which hsctl pins from then on,
+and the command that shows the same fingerprint on the machine itself. Then check the
+machine is fit:
 
 ```
 hsctl server check nas
@@ -83,8 +85,12 @@ What hsctl puts on the other machine, all under `~/homeserver-apps`:
 | Folder | What it is |
 |---|---|
 | `<app>` | The app's compose folder. Its port is published on `127.0.0.1` only |
-| `front-door` | A Caddy that serves the VPN names of the apps on that machine, on the machine's NetBird address, port 443, to NetBird addresses only |
+| `front-door` | A Caddy that serves the VPN names of the apps on that machine, on the machine's NetBird address, port 443, to NetBird addresses only. It runs on the machine's own network and listens on nothing else |
 | `netbird-client` | The NetBird client that puts the machine on the VPN. Not on the VPS, which is on it already |
+
+After the machine restarts, the app, the NetBird client and the front door start again by
+themselves. The front door waits for the NetBird client, so the name answers a few seconds
+after the rest.
 
 Nothing is opened to the internet. To reach the app without the VPN, forward its port:
 

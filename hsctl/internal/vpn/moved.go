@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/envfile"
@@ -143,9 +144,10 @@ func DoorCaddyfile(repo paths.Repo, apps []string) (string, error) {
 	var b strings.Builder
 	b.WriteString("# Written by hsctl (hsctl apps move), and rewritten whenever an app comes to this server or leaves\n")
 	b.WriteString("# it: the VPN names of the apps that run here. The rules are caddy/vpn.caddy's own.\n")
-	b.WriteString("{\n\temail {$ACME_EMAIL}\n\t# Only 443 is published, and only on this machine's NetBird address.\n\tauto_https disable_redirects\n}\n\n")
+	b.WriteString("{\n\temail {$ACME_EMAIL}\n\t# Only 443 is served, and only on this machine's NetBird address (the site's bind).\n\tauto_https disable_redirects\n" +
+		"\t# This Caddy is on the machine's own network: its admin port would be the machine's localhost:2019.\n\tadmin off\n}\n\n")
 	b.WriteString(rules)
-	b.WriteString("*.{$APP_DOMAIN} {\n\timport vpn_tls\n\timport vpn_only\n")
+	b.WriteString("*.{$APP_DOMAIN} {\n\tbind {$VPN_ADDR}\n\timport vpn_tls\n\timport vpn_only\n")
 	for _, app := range apps {
 		name := "vpn_" + layout.AppWeb[app].Host
 		if layout.AppWeb[app].Host == "" || !slices.Contains(names, name) {
@@ -157,15 +159,34 @@ func DoorCaddyfile(repo paths.Repo, apps []string) (string, error) {
 	return b.String(), nil
 }
 
-// upstream is a line of caddy/docker-compose.yml that says where an app answers on the edge
-// network: `VAULT_UPSTREAM: ${VAULT_UPSTREAM:-vaultwarden:80}`.
-var upstream = regexp.MustCompile(`^\s+([A-Z]+_UPSTREAM): \$\{[A-Z_]+:-([^}]+)\}\s*$`)
+// Port is an app's HTTPS port at this box's LAN address (caddy/.env, else the default). On another
+// server the app's own port is published on that machine's loopback under the same number: that
+// is where the front door there finds the app, and what `ssh -L` forwards.
+func Port(repo paths.Repo, app string) int {
+	web := layout.AppWeb[app]
+	kv, _ := envfile.Read(repo.Path(layout.Proxy, ".env"))
+	if p, err := strconv.Atoi(kv[web.PortKey]); err == nil && p > 0 && p < 65536 {
+		return p
+	}
+	return web.LANPort
+}
+
+// upstreamKey is the setting caddy/vpn.caddy routes an app's name to: VAULT_UPSTREAM for the app
+// whose port is VAULT_HTTPS.
+func upstreamKey(app string) string {
+	return strings.TrimSuffix(layout.AppWeb[app].PortKey, "_HTTPS") + "_UPSTREAM"
+}
 
 // DoorCompose is the compose file of a server's front door: Caddy on the image this box's VPN
-// mode runs (the pinned build with the Cloudflare DNS module), publishing 443 on the server's
-// NetBird address and nowhere else, and reaching the apps over the edge network there — by the
-// container names caddy/docker-compose.yml gives them here. Its settings are the .env beside it:
-// VPN_ADDR, APP_DOMAIN, VPN_RANGE, ACME_EMAIL and CF_API_TOKEN.
+// mode runs (the pinned build with the Cloudflare DNS module), on the server's own network, where
+// its Caddyfile binds 443 on the server's NetBird address and nowhere else. It reaches each app at
+// the port the app publishes on that machine's loopback (Port). Its settings are the .env beside
+// it: VPN_ADDR, APP_DOMAIN, VPN_RANGE, ACME_EMAIL and CF_API_TOKEN.
+//
+// Not a port Docker publishes on the NetBird address: Docker binds a published port when it starts
+// the container and gives up for good when the address isn't there — as after every reboot, when
+// NetBird's client hasn't brought its interface up yet. A Caddy that can't bind exits instead, and
+// Docker starts it again until it can.
 func DoorCompose(repo paths.Repo) (string, error) {
 	image, err := composeImage(repo.Path(layout.Proxy, layout.VPNOverlay), repo.Path(layout.Proxy, ".env"))
 	if err != nil {
@@ -175,15 +196,11 @@ func DoorCompose(repo paths.Repo) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	b, err := os.ReadFile(repo.Path(layout.Proxy, "docker-compose.yml"))
-	if err != nil {
-		return "", err
-	}
 	var ups []string
-	for _, line := range strings.Split(string(b), "\n") {
+	for _, app := range layout.Apps() {
 		// Only what the rules route to: the dashboard and Pi-hole never leave this box.
-		if m := upstream.FindStringSubmatch(line); m != nil && strings.Contains(rules, "{$"+m[1]+"}") {
-			ups = append(ups, fmt.Sprintf("      %s: %s\n", m[1], m[2]))
+		if key := upstreamKey(app); strings.Contains(rules, "{$"+key+"}") {
+			ups = append(ups, fmt.Sprintf("      %s: 127.0.0.1:%d\n", key, Port(repo, app)))
 		}
 	}
 	return "# Written by hsctl (hsctl apps move): the front door for the apps that run on this server. It serves\n" +
@@ -194,23 +211,23 @@ func DoorCompose(repo paths.Repo) (string, error) {
 		"    image: " + image + "\n" +
 		"    container_name: " + layout.FrontDoorContainer + "\n" +
 		"    restart: unless-stopped\n" +
-		"    ports:\n" +
-		"      # This machine's NetBird address only: never an address the internet or its own network reaches.\n" +
-		"      - \"${VPN_ADDR:?hsctl sets it}:443:443\"\n" +
+		"    # This machine's own network: Caddy binds 443 on the NetBird address itself (the Caddyfile's\n" +
+		"    # bind), never on an address the internet or the machine's own network reaches. After a reboot\n" +
+		"    # it exits until NetBird's client has brought that address up, and Docker starts it again.\n" +
+		"    network_mode: host\n" +
 		"    environment:\n" +
+		"      VPN_ADDR: ${VPN_ADDR:?hsctl sets it}\n" +
 		"      APP_DOMAIN: ${APP_DOMAIN:?hsctl sets it}\n" +
 		"      CF_API_TOKEN: ${CF_API_TOKEN:?hsctl sets it}\n" +
 		"      VPN_RANGE: ${VPN_RANGE:-100.64.0.0/10}\n" +
 		"      ACME_EMAIL: ${ACME_EMAIL:-you@example.com}\n" + // as caddy/docker-compose.yml: Caddy refuses an empty one
+		"      # The apps, at the ports they publish on this machine's loopback.\n" +
 		strings.Join(ups, "") +
 		"    volumes:\n" +
 		"      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n" +
 		"      - data:/data       # the certificate\n" +
-		"      - config:/config\n" +
-		"    networks:\n" +
-		"      - edge\n\n" +
-		"volumes:\n  data:\n  config:\n\n" +
-		"networks:\n  edge:\n    external: true\n    name: " + layout.EdgeNetwork + "\n", nil
+		"      - config:/config\n\n" +
+		"volumes:\n  data:\n  config:\n", nil
 }
 
 // composeImage is the image a compose file pins, with what the .env beside it overrides.

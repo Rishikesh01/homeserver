@@ -86,9 +86,14 @@ func (s *Service) AddServer(name, target string, port int) error {
 	}
 	// The host key is taken on trust at this first contact, like the VPS's: say which key that
 	// was, so it can be compared with the machine's own.
-	if fp := s.Keys.Pinned(srv.Host); fp != "" {
+	if fp, kind := s.Keys.Pinned(srv.Host); fp != "" {
 		s.say("Its SSH host key is now pinned: %s", fp)
-		s.say("(compare it on the machine: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub — hsctl refuses any other key from now on)")
+		// A machine has a key of each kind; the one to compare is the kind that was pinned.
+		file := "/etc/ssh/ssh_host_" + kind + "_key.pub"
+		if kind == "" {
+			file = "each of /etc/ssh/ssh_host_*_key.pub"
+		}
+		s.say("(compare it on the machine: ssh-keygen -lf %s — hsctl refuses any other key from now on)", file)
 	}
 	if cerr != nil {
 		s.say("\nIt doesn't let hsctl in yet (%s).", firstLine(cerr.Error()))

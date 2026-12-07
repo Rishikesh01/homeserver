@@ -250,7 +250,8 @@ func TestPublishOnAServer(t *testing.T) {
 		t.Error("this server's own Cloudflare token was copied to another machine")
 	}
 	if !strings.Contains(door["Caddyfile"], "import vpn_vault") || strings.Contains(door["Caddyfile"], "import vpn_cloud") ||
-		!strings.Contains(door["docker-compose.yml"], `:443:443"`) || door[".moved-by-hsctl"] == "" {
+		!strings.Contains(door["Caddyfile"], "bind {$VPN_ADDR}") || !strings.Contains(door["docker-compose.yml"], "network_mode: host") ||
+		strings.Contains(door["docker-compose.yml"], "ports:") || door[".moved-by-hsctl"] == "" {
 		t.Errorf("the front door's bundle: %v", door)
 	}
 	if records(w) != "map[vault:"+nasVPN+"]" || appServers(w) != "[nas]" || w.applied[infra.NetBird]["apps_on_vps"] != false ||

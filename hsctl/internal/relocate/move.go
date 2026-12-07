@@ -250,6 +250,9 @@ func (s *Service) Move(o MoveOptions) error {
 			// the app left, so it isn't kept as that.
 			cur.Previous = ""
 			st.Apps[app] = cur
+			if cur.On == Home {
+				delete(st.Apps, app) // at home with no copy anywhere: as if it had never moved
+			}
 			if serr := s.saveState(st); serr != nil {
 				msg += fmt.Sprintf(" (recording that failed: %v)", serr)
 			}
@@ -286,6 +289,11 @@ func (s *Service) Move(o MoveOptions) error {
 	s.say("waiting for %s to answer there...", app)
 	if err := dst.wait(app); err != nil {
 		return undo(err)
+	}
+	if dst.m != nil && app == layout.NextcloudFolder {
+		if err := dst.plainHTTP(); err != nil {
+			return undo(err)
+		}
 	}
 	if s.Publish != nil {
 		s.say("\n== %s's name follows it to %s ==", app, placeWords(to))
