@@ -258,8 +258,11 @@ func (h host) Docker(dir string, stdin io.Reader, stdout, _ io.Writer, args ...s
 			return errors.New("no such file or directory")
 		}
 	case strings.Contains(line, "occ config:system:get trusted_domains"):
-		_, err := io.WriteString(stdout, strings.Join(h.w.trusted, "\n")+"\n")
-		return err
+		if h.w.trusted == nil {
+			_, err := io.WriteString(stdout, "[]\n")
+			return err
+		}
+		return json.NewEncoder(stdout).Encode(h.w.trusted)
 	case strings.Contains(line, "occ config:system:set trusted_domains"):
 		h.w.trusted = append(h.w.trusted, line[strings.Index(line, "--value=")+len("--value="):])
 	case strings.Contains(line, "tar -C /data -cf"):

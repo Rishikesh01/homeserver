@@ -5,6 +5,7 @@
 package provision
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -392,20 +393,46 @@ func TrustNextcloud(docker func(args ...string) (string, error), ip string) (boo
 	occ := func(args ...string) (string, error) {
 		return docker(append([]string{"exec", "-u", "www-data", layout.NextcloudApp, "php", "occ"}, args...)...)
 	}
-	out, err := occ("config:system:get", "trusted_domains")
+	// As JSON, so that a read that isn't the whole list (a warning on the first line, a Nextcloud
+	// still starting) fails here instead of looking like a short list: the new entry goes in at
+	// the first free index, and a short list would put it on top of an existing address.
+	out, err := occ("config:system:get", "trusted_domains", "--output=json")
 	if err != nil {
 		return false, fmt.Errorf("occ: %s", strings.TrimSpace(out))
 	}
-	domains := strings.Fields(out)
-	for _, d := range domains {
-		if d == ip {
-			return false, nil
-		}
+	next, has, err := trustedDomains(out, ip)
+	if err != nil {
+		return false, err
 	}
-	if out, err := occ("config:system:set", "trusted_domains", strconv.Itoa(len(domains)), "--value="+ip); err != nil {
+	if has {
+		return false, nil
+	}
+	if out, err := occ("config:system:set", "trusted_domains", strconv.Itoa(next), "--value="+ip); err != nil {
 		return false, fmt.Errorf("occ: %s", strings.TrimSpace(out))
 	}
 	return true, nil
+}
+
+// trustedDomains reads occ's JSON for trusted_domains: whether name is in it, and the first index
+// after every used one. Nextcloud prints a list, or an object keyed by index once an entry in the
+// middle was deleted, so counting the entries isn't enough.
+func trustedDomains(out, name string) (next int, has bool, err error) {
+	out = strings.TrimSpace(out)
+	var list []string
+	if json.Unmarshal([]byte(out), &list) == nil {
+		return len(list), slices.Contains(list, name), nil
+	}
+	var byIndex map[string]string
+	if err := json.Unmarshal([]byte(out), &byIndex); err != nil {
+		return 0, false, fmt.Errorf("Nextcloud's trusted domains can't be read yet: %.200s", out)
+	}
+	for k, v := range byIndex {
+		if i, err := strconv.Atoi(k); err == nil && i >= next {
+			next = i + 1
+		}
+		has = has || v == name
+	}
+	return next, has, nil
 }
 
 // MissingEnv lists what `up` needs but setup hasn't generated: the .env of every ENABLED core app,

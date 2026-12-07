@@ -402,3 +402,36 @@ func TestVPNKeepsOverride(t *testing.T) {
 		})
 	}
 }
+
+// TestTrustNextcloudKeepsWhatIsThere: a new name goes in at a free index whatever shape occ prints
+// the list in, and a read that isn't the list changes nothing.
+func TestTrustNextcloudKeepsWhatIsThere(t *testing.T) {
+	for _, c := range []struct {
+		name, read, add string
+		wantSet         string // the index written, "" for none
+		wantErr         bool
+	}{
+		{"a list", `["localhost","10.0.0.5"]`, "cloud.home.example.com", "2", false},
+		{"already there", `["localhost","cloud.home.example.com"]`, "cloud.home.example.com", "", false},
+		{"a hole in the middle", `{"0":"localhost","2":"10.0.0.5"}`, "cloud.home.example.com", "3", false},
+		{"there, after a hole", `{"0":"localhost","2":"cloud.home.example.com"}`, "cloud.home.example.com", "", false},
+		{"empty", `[]`, "10.0.0.5", "0", false},
+		{"not the list", "Nextcloud is not installed\nlocalhost", "10.0.0.5", "", true},
+		{"half a list", "localhost", "10.0.0.5", "", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			set := ""
+			docker := func(args ...string) (string, error) {
+				if slices.Contains(args, "config:system:set") {
+					set = args[slices.Index(args, "trusted_domains")+1]
+					return "", nil
+				}
+				return c.read + "\n", nil
+			}
+			added, err := provision.TrustNextcloud(docker, c.add)
+			if (err != nil) != c.wantErr || set != c.wantSet || added != (c.wantSet != "") {
+				t.Errorf("added %v, wrote index %q, err %v; want index %q, error %v", added, set, err, c.wantSet, c.wantErr)
+			}
+		})
+	}
+}
