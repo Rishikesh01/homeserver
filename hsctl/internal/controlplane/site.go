@@ -157,7 +157,9 @@ func (s *Site) CopyTo(to *Site) error {
 	done := make(chan error, 1)
 	go func() {
 		err := to.Import(pr)
-		_ = pr.CloseWithError(err)
+		// An import that gave up must not leave the export blocked on a pipe nobody reads: over
+		// SSH that command would never return.
+		_, _ = io.Copy(io.Discard, pr)
 		done <- err
 	}()
 	err := s.Export(pw)

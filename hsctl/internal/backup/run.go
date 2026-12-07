@@ -208,7 +208,17 @@ func (s *Service) Check(subset string) error {
 
 // Run takes a snapshot: a fresh Nextcloud database dump, Vaultwarden's database fileset, every data
 // volume and the config, then applies the retention policy and copies to the off-site replica.
-func (s *Service) Run() error {
+func (s *Service) Run() error { return s.run(true) }
+
+// RunKeepingAll is Run without the retention policy, here and on the replica: every older
+// snapshot stays. For a backup taken on the way to restoring one of them (an app's move).
+func (s *Service) RunKeepingAll() error { return s.run(false) }
+
+// ErrCopyBroken is in a Fetch error when the app's volumes on this box were being replaced and
+// that failed part-way: they hold neither the old data nor the new.
+var ErrCopyBroken = errors.New("the copy on this server is incomplete")
+
+func (s *Service) run(prune bool) error {
 	cfg, err := s.preflight()
 	if err != nil {
 		return err
@@ -235,7 +245,10 @@ func (s *Service) Run() error {
 	// the snapshot then takes like any other.
 	away := s.Away()
 	var problems []string // things that went wrong but still left a usable snapshot
-	stale := s.fetchAway(away, staging, &problems)
+	stale, err := s.fetchAway(away, staging, &problems)
+	if err != nil {
+		return err
+	}
 	// (Away, Nextcloud's dump is the one fetched from its server — or none, when it's stopped there.)
 	if away[layout.NextcloudFolder] == "" {
 		if err := s.dumpNextcloudDB(staging); err != nil {
@@ -250,6 +263,9 @@ func (s *Service) Run() error {
 	if away[layout.Vaultwarden] == "" {
 		vwExclude = s.stageVaultwardenDB(staging)
 	}
+
+	// The same for NetBird's databases, when the control plane runs on this box.
+	nbExclude := s.stageNetBirdDB(staging)
 
 	vols, err := s.Volumes()
 	if err != nil {
@@ -290,6 +306,9 @@ func (s *Service) Run() error {
 		// Exclude the live (torn) DB from the volume backup; the consistent copy is in staging.
 		args = append(args, "--exclude", vwExclude)
 	}
+	if nbExclude != "" {
+		args = append(args, "--exclude", nbExclude)
+	}
 	if err := s.Restic.Run(cfg.Repo, append(args, targets...)...); err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) && ee.ExitCode() == 3 {
@@ -306,7 +325,7 @@ func (s *Service) Run() error {
 	if len(stale) > 0 {
 		// Whatever older snapshot holds such an app's last good data must not be the one that goes.
 		problems = append(problems, fmt.Sprintf("old snapshots were NOT pruned, so the last backup that reached %s stays", strings.Join(stale, ", ")))
-	} else if cfg.Retention != "" {
+	} else if prune && cfg.Retention != "" {
 		args, err := ForgetArgs(cfg.Retention)
 		if err != nil {
 			return fmt.Errorf("the snapshot was saved, but old ones were NOT pruned: %w\n"+
@@ -319,7 +338,7 @@ func (s *Service) Run() error {
 	// The off-site copy goes with every backup — nightly included — so it never quietly falls behind.
 	if cfg.ReplicaRepo != "" {
 		fmt.Fprintln(s.Out, "\n== off-site replica ==")
-		if err := s.replicate(cfg, len(stale) == 0); err != nil {
+		if err := s.replicate(cfg, prune && len(stale) == 0); err != nil {
 			problems = append(problems, "copying it off-site failed: "+FirstLine(err.Error()))
 		}
 	}
@@ -345,7 +364,11 @@ func (e *ProblemsError) Error() string {
 // apps it couldn't reach, each with a line in problems. Such an app is NOT freshly backed up: the
 // snapshot still takes the volumes it has on this box — its data as of the last backup that
 // reached it — and whatever of it is in staging from then stays there with them.
-func (s *Service) fetchAway(away map[string]string, staging string, problems *[]string) (stale []string) {
+//
+// One failure is not survivable: a fetch that broke off while it replaced those volumes
+// (ErrCopyBroken). They are then part old, part new, and a snapshot of them would pass for the
+// app's last good data. No snapshot is taken; the next run that reaches the app fills them again.
+func (s *Service) fetchAway(away map[string]string, staging string, problems *[]string) (stale []string, err error) {
 	for _, app := range layout.Apps() {
 		place := away[app]
 		if place == "" {
@@ -365,6 +388,11 @@ func (s *Service) fetchAway(away map[string]string, staging string, problems *[]
 		}
 		fmt.Fprintf(s.Out, "== %s runs on %s: fetching its data ==\n", app, place)
 		if err := s.Fetch(app, staging); err != nil {
+			if errors.Is(err, ErrCopyBroken) {
+				return nil, fmt.Errorf("NO snapshot was taken: %s's data came from %s, but putting it into this server's volumes "+
+					"failed part-way, so they hold neither the old copy nor the new one (%w). The earlier snapshots are "+
+					"untouched. Fix what stopped it (a full disk?) and run the backup again", app, place, err)
+			}
 			msg := fmt.Sprintf("%s (on %s) is NOT freshly backed up: its data couldn't be fetched (%s). This snapshot has it as of the "+
 				"last backup that reached it. If %s is gone for good: sudo hsctl apps move %s --to homeserver --source-gone --latest",
 				app, place, FirstLine(err.Error()), place, app)
@@ -373,8 +401,80 @@ func (s *Service) fetchAway(away map[string]string, staging string, problems *[]
 			stale = append(stale, app)
 		}
 	}
-	return stale
+	return stale, nil
 }
+
+// NetBirdStaging is the folder in staging that holds the control plane's databases.
+const NetBirdStaging = "netbird"
+
+// stageNetBirdDB copies the control plane's SQLite databases (the devices, the logins, the
+// events) into staging/netbird/ while netbird-server is stopped for that moment, and returns the
+// glob of the live ones to EXCLUDE from the volume backup. Read while the server writes them, a
+// database and its journal can be torn, and the restore would bring back a control plane that
+// doesn't open — every device joining again is what this backup is there to prevent. The files
+// are small, so the stop is a second or two: devices that are connected to each other stay so,
+// and the server's own connections come back by themselves.
+//
+// Best-effort, like stageVaultwardenDB: with the control plane elsewhere or stopped (its volume is
+// then at rest), or when a step fails, nothing is staged and it returns "" — the backup takes the
+// live volume whole. Put lays the staged files over the volume.
+func (s *Service) stageNetBirdDB(staging string) (exclude string) {
+	// Last run's copy goes first, whatever happens next: laid over a newer volume it would undo it.
+	dest := filepath.Join(staging, NetBirdStaging)
+	if err := os.RemoveAll(dest); err != nil {
+		fmt.Fprintln(s.Err, "netbird: clearing staging dir:", err)
+		return ""
+	}
+	svc := layout.NetBirdServer
+	if s.Docker.ContainerState(svc) != "running" {
+		return ""
+	}
+	mp, err := s.Docker.VolumeMountpoint(layout.NetBirdVolume)
+	if err != nil {
+		return "" // a container of that name that isn't the bundle's
+	}
+	if err := fsutil.MkdirAllOwned(dest, 0700); err != nil {
+		fmt.Fprintln(s.Err, "netbird: staging mkdir:", err)
+		return ""
+	}
+	restart := func() error {
+		_, err := s.Docker.Output(s.Repo.Root, "start", svc)
+		return err
+	}
+	closeWindow := StopWindow(s.Err, svc, restart)
+	if _, err := s.Docker.Output(s.Repo.Root, "stop", svc); err != nil {
+		closeWindow()
+		_ = os.RemoveAll(dest)
+		fmt.Fprintf(s.Err, "netbird: stop failed, backing up its live volume as-is: %v\n", err)
+		return ""
+	}
+	// Always, even if the copy fails: the VPN's control plane is never left down.
+	defer func() {
+		if err := restart(); err != nil {
+			fmt.Fprintln(s.Err, "netbird: WARNING — failed to restart the control plane after the backup, start it: docker start "+svc+":", err)
+		}
+		closeWindow()
+	}()
+	glob := filepath.Join(mp, netBirdDBGlob)
+	files, _ := filepath.Glob(glob)
+	if len(files) == 0 {
+		_ = os.RemoveAll(dest)
+		return ""
+	}
+	for _, f := range files {
+		if err := fsutil.CopyFile(f, filepath.Join(dest, filepath.Base(f)), s.Err); err != nil {
+			_ = os.RemoveAll(dest)
+			fmt.Fprintln(s.Err, "netbird: copying its databases to staging failed, backing up its live volume as-is:", err)
+			return ""
+		}
+	}
+	fmt.Fprintf(s.Out, "netbird: copied its %d database file(s) while the control plane was stopped for a moment\n", len(files))
+	return glob
+}
+
+// netBirdDBGlob matches the SQLite files in the control plane's volume, journals included
+// (store.db, store.db-wal, idp.db, …). What else is there is downloaded reference data.
+const netBirdDBGlob = "*.db*"
 
 // Replicate copies every snapshot the off-site replica doesn't have yet.
 func (s *Service) Replicate() error {

@@ -357,7 +357,7 @@ func (s *Service) Move(o MoveOptions) error {
 // elsewhere (the off-site copy, another app's server out of reach) doesn't stop the move, unless
 // it is this app's data that couldn't be fetched.
 func (s *Service) backUp(app string) error {
-	err := s.Backup.Run()
+	err := s.Backup.RunKeepingAll()
 	var partial *backup.ProblemsError
 	if !errors.As(err, &partial) {
 		return err
