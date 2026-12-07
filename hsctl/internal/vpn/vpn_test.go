@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -355,6 +357,38 @@ func TestEnableDisable(t *testing.T) {
 			return nil
 		}},
 		{"the LAN sites carry on", ready},
+		{"one server holds port 443", func() error {
+			// The dashboard's LAN site and the VPN names are both on 443. Were they two servers (one
+			// per way of binding it), each would get every other connection, whatever name it's for.
+			out, err := exec.Command("docker", "exec", "caddy", "caddy", "adapt", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile").Output()
+			if err != nil {
+				return fmt.Errorf("caddy adapt: %w", err)
+			}
+			var cfg struct {
+				Apps struct {
+					HTTP struct {
+						Servers map[string]struct {
+							Listen []string `json:"listen"`
+						} `json:"servers"`
+					} `json:"http"`
+				} `json:"apps"`
+			}
+			if err := json.Unmarshal(out, &cfg); err != nil {
+				return fmt.Errorf("caddy adapt: %w\n%s", err, out)
+			}
+			var on443 []string
+			for name, srv := range cfg.Apps.HTTP.Servers {
+				for _, l := range srv.Listen {
+					if strings.HasSuffix(l, ":443") {
+						on443 = append(on443, name+" "+l)
+					}
+				}
+			}
+			if len(on443) != 1 {
+				return fmt.Errorf("%d servers listen on 443, so connections are split between them: %v", len(on443), on443)
+			}
+			return nil
+		}},
 		{"the VPN names drop whoever isn't on NetBird", func() error {
 			if status, _, err := get("vault." + domain); err == nil || !dropped(err) {
 				return fmt.Errorf("a request from outside NetBird's range got %d %v", status, err)
@@ -474,9 +508,11 @@ func TestEnableDisable(t *testing.T) {
 
 // TestDoorBundle: the front door hsctl puts on a server an app was moved to. Its Caddyfile is this
 // box's VPN site cut down to the apps there — the same certificate and the same drop of whoever
-// isn't on NetBird, from caddy/vpn.caddy's own text — and its compose file publishes 443 on the
-// machine's NetBird address only, on the image VPN mode is pinned to. The real Caddy must load it,
-// and Compose must read the bundle the way it is written.
+// isn't on NetBird, from caddy/vpn.caddy's own text — bound to the machine's NetBird address only,
+// on the image VPN mode is pinned to. It is on the machine's own network and publishes no port:
+// Docker would bind a published port when the machine boots, before NetBird's client has brought
+// the address up, and never try again. The real Caddy must load it, and Compose must read the
+// bundle the way it is written.
 func TestDoorBundle(t *testing.T) {
 	repo := paths.Repo{Root: itest.SourceRoot(t)}
 	rules, names, err := vpn.Rules(repo)
@@ -504,7 +540,8 @@ func TestDoorBundle(t *testing.T) {
 	if !strings.Contains(caddyfile, rules) {
 		t.Error("the front door's rules aren't caddy/vpn.caddy's own text")
 	}
-	for _, want := range []string{"*.{$APP_DOMAIN} {", "import vpn_tls", "import vpn_only", "import vpn_vault", "import vpn_cloud", "auto_https disable_redirects"} {
+	for _, want := range []string{"*.{$APP_DOMAIN} {", "import vpn_tls", "import vpn_only", "import vpn_vault", "import vpn_cloud", "auto_https disable_redirects",
+		"bind {$VPN_ADDR}", "admin off"} {
 		if !strings.Contains(caddyfile, want) {
 			t.Errorf("the front door's Caddyfile lacks %q:\n%s", want, caddyfile)
 		}
@@ -527,14 +564,21 @@ func TestDoorBundle(t *testing.T) {
 		t.Fatal(err)
 	}
 	image := vpnImage(t)
-	for _, want := range []string{"image: " + image, `- "${VPN_ADDR:?hsctl sets it}:443:443"`, "container_name: " + layout.FrontDoorContainer,
-		"VAULT_UPSTREAM: vaultwarden:80", "CLOUD_UPSTREAM: nextcloud-app:80", "name: " + layout.EdgeNetwork} {
+	// The apps answer on the machine's loopback, at the ports they have on the LAN here.
+	for _, want := range []string{"image: " + image, "network_mode: host", "restart: unless-stopped", "VPN_ADDR: ${VPN_ADDR:?hsctl sets it}",
+		"container_name: " + layout.FrontDoorContainer, "VAULT_UPSTREAM: 127.0.0.1:8443", "CLOUD_UPSTREAM: 127.0.0.1:8444"} {
 		if !strings.Contains(compose, want) {
 			t.Errorf("the front door's compose file lacks %q:\n%s", want, compose)
 		}
 	}
-	if strings.Contains(compose, ":80:80") || strings.Contains(compose, "DASHBOARD") || strings.Contains(compose, "PIHOLE") {
-		t.Errorf("the front door publishes or routes more than the apps' names on 443:\n%s", compose)
+	if strings.Contains(compose, "ports:") || strings.Contains(compose, "DASHBOARD") || strings.Contains(compose, "PIHOLE") {
+		t.Errorf("the front door publishes a port, or routes more than the apps' names:\n%s", compose)
+	}
+	// A port changed on the LAN is the port the app publishes on a server's loopback too (relocate).
+	moved := itest.CheckoutFolders(t, "caddy")
+	itest.WriteFile(t, moved.Root, "caddy/.env", "VAULT_HTTPS=9443\n")
+	if c, err := vpn.DoorCompose(moved); err != nil || !strings.Contains(c, "VAULT_UPSTREAM: 127.0.0.1:9443") || vpn.Port(moved, layout.Vaultwarden) != 9443 {
+		t.Errorf("the front door must follow the app's port in caddy/.env: %v\n%s", err, c)
 	}
 
 	itest.NeedDocker(t)
@@ -545,15 +589,12 @@ func TestDoorBundle(t *testing.T) {
 	itest.WriteFile(t, dir, ".env", "VPN_ADDR=100.92.0.40\nAPP_DOMAIN=home.example.test\nVPN_RANGE=100.64.0.0/10\n"+
 		"CF_API_TOKEN=abcdefghijklmnopqrstuvwxyz0123456789ABCD\n")
 	dk := docker.New(dir)
-	if err := dk.EnsureNetwork(layout.EdgeNetwork); err != nil {
-		t.Fatal(err)
-	}
 	cfg, err := dk.Combined(dir, "compose", "config", "--format", "json")
 	if err != nil {
 		t.Fatalf("Compose can't read the front door's bundle: %v\n%s", err, cfg)
 	}
-	if !strings.Contains(cfg, `"host_ip": "100.92.0.40"`) || strings.Contains(cfg, `"host_ip": "0.0.0.0"`) {
-		t.Errorf("443 must be published on the NetBird address only:\n%s", cfg)
+	if !strings.Contains(cfg, `"network_mode": "host"`) || strings.Contains(cfg, `"host_ip"`) || !strings.Contains(cfg, `"VPN_ADDR": "100.92.0.40"`) {
+		t.Errorf("the front door must be on the machine's own network, with its NetBird address to bind:\n%s", cfg)
 	}
 	if out, err := dk.Combined(dir, "compose", "run", "--rm", "--no-deps", "-T", layout.FrontDoor,
 		"caddy", "validate", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"); err != nil {

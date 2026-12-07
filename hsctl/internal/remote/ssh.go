@@ -85,18 +85,28 @@ func (k Keys) hostKey(addr string) ssh.HostKeyCallback {
 	}
 }
 
-// Pinned returns the fingerprint (SHA256:…) of the host key pinned for host, "" when none is: what
-// the operator compares with the machine's own, since the first connection takes the key on trust.
-func (k Keys) Pinned(host string) string {
+// Pinned returns the fingerprint (SHA256:…) of the host key pinned for host and which of the
+// machine's keys it is, as sshd names its key files (ecdsa, ed25519, rsa); both "" when none is
+// pinned. It's what the operator compares with the machine's own, since the first connection takes
+// the key on trust — and a machine has one key of each kind, with a fingerprint each.
+func (k Keys) Pinned(host string) (fingerprint, kind string) {
 	b, err := os.ReadFile(k.hostKeyPath(host))
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	key, _, _, _, err := ssh.ParseAuthorizedKey(b)
 	if err != nil {
-		return ""
+		return "", ""
 	}
-	return ssh.FingerprintSHA256(key)
+	switch t := key.Type(); {
+	case t == ssh.KeyAlgoED25519:
+		kind = "ed25519"
+	case strings.HasPrefix(t, "ecdsa-"):
+		kind = "ecdsa"
+	case t == ssh.KeyAlgoRSA:
+		kind = "rsa"
+	}
+	return ssh.FingerprintSHA256(key), kind
 }
 
 // Forget drops the pinned host key for host: the server there is gone, and a new one may get the
@@ -134,6 +144,7 @@ func (s *SSH) Connect(timeout time.Duration) error {
 			s.mu.Lock()
 			s.client = c
 			s.mu.Unlock()
+			go s.forgetWhenCut(c)
 			return nil
 		}
 		// A changed host key never gets better by waiting.
@@ -141,6 +152,18 @@ func (s *SSH) Connect(timeout time.Duration) error {
 			return fmt.Errorf("SSH to %s@%s: %w", s.User, s.Addr, err)
 		}
 		time.Sleep(3 * time.Second)
+	}
+}
+
+// forgetWhenCut drops a connection once it has ended — sshd restarted, the machine rebooted, the
+// line dropped — so that the next call makes a new one (conn). Kept, it would fail everything that
+// follows with a bare "EOF", the cleanup after a failed move included, even with the server back.
+func (s *SSH) forgetWhenCut(c *ssh.Client) {
+	_ = c.Wait()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.client == c {
+		s.client = nil
 	}
 }
 
@@ -163,6 +186,11 @@ func (s *SSH) conn() (*ssh.Client, error) {
 	}
 	if err := s.Connect(30 * time.Second); err != nil {
 		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.client == nil {
+		return nil, fmt.Errorf("SSH to %s@%s: the connection was cut as soon as it was made", s.User, s.Addr)
 	}
 	return s.client, nil
 }

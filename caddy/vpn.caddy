@@ -83,6 +83,11 @@
 # certificate per name, and every certificate is published in the Certificate Transparency logs:
 # this way the logs show *.APP_DOMAIN, never the apps behind it.
 *.{$APP_DOMAIN} {
+	# The same bind as the Caddyfile's dashboard site, which is on 443 too. Sites on one port that
+	# bind differently become two servers with a listener each, and the kernel hands every other
+	# connection to the wrong one: a VPN name then gets an empty page, the dashboard a dropped
+	# connection.
+	bind 0.0.0.0
 	import vpn_tls
 	import vpn_only
 

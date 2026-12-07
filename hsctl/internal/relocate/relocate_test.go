@@ -73,6 +73,17 @@ func TestServerRegistry(t *testing.T) {
 			}
 			return nil
 		}},
+		{"the key to compare is the kind that was pinned", func() error {
+			// Go's SSH prefers a machine's ECDSA key, so that is usually the one pinned — not the ed25519 one.
+			itest.WriteFile(t, s.Keys.Dir, "host-ecdsa.example.net.pub",
+				"ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=\n")
+			return s.AddServer("ecdsa", "ops@ecdsa.example.net", 22)
+		}, "", func() error {
+			if out := w.out.String(); !strings.Contains(out, "pinned: SHA256:") || !strings.Contains(out, "ssh-keygen -lf /etc/ssh/ssh_host_ecdsa_key.pub") {
+				return fmt.Errorf("output:\n%s", out)
+			}
+			return nil
+		}},
 		{"added while it's still off", func() error {
 			w.machine("late.example.net").off = true
 			return s.AddServer("late", "ops@late.example.net", 22)
@@ -87,7 +98,7 @@ func TestServerRegistry(t *testing.T) {
 			for _, srv := range s.Servers() {
 				names = append(names, srv.Name)
 			}
-			if got := strings.Join(names, ","); got != "box2,late,nas" {
+			if got := strings.Join(names, ","); got != "box2,ecdsa,late,nas" {
 				return fmt.Errorf("servers: %s", got)
 			}
 			return nil
@@ -521,6 +532,10 @@ func TestMoveEachApp(t *testing.T) {
 			if !strings.Contains(over, `OVERWRITEPROTOCOL: ""`) || !strings.Contains(over, "  app:\n") {
 				return fmt.Errorf("override:\n%s", over)
 			}
+			// The https its settings file forces on every link is taken out there: the loopback port is plain http.
+			if w.index(serverHost+"/-: exec -u www-data nextcloud-app php occ config:system:delete overwriteprotocol") < 0 {
+				return fmt.Errorf("Nextcloud still forces https links on the server's loopback port:\n%s", strings.Join(w.log(), "\n"))
+			}
 			for _, c := range []string{"nextcloud-app", "nextcloud-db", "nextcloud-redis"} {
 				if !running(m.state, c) || running(w.home, c) {
 					return fmt.Errorf("%s isn't running on the server only", c)
@@ -665,6 +680,28 @@ func TestMoveFailures(t *testing.T) {
 				t.Error("the extracted copy of the app's data was left behind")
 			}
 		})
+	}
+}
+
+// TestFailedMoveOverAnOldCopy: an app that came home left a stopped copy on the server. A move
+// back there that fails after writing to it takes that copy away, and with it the last trace of
+// the app ever having moved: `apps where` must not go on showing a move and a snapshot for an app
+// that is at home with nothing kept anywhere.
+func TestFailedMoveOverAnOldCopy(t *testing.T) {
+	w := newWorld(t)
+	w.mustMove(move("vaultwarden", "nas"))
+	w.mustMove(move("vaultwarden", "homeserver"))
+	if got := w.state().Apps["vaultwarden"]; got.On != relocate.Home || got.Previous != "nas" {
+		t.Fatalf("before: %+v", got)
+	}
+	w.failOn(serverHost + "/vaultwarden: compose up")
+	err := w.svc.Move(move("vaultwarden", "nas"))
+	wantErr(t, err, "The old copy that was kept there went with it")
+	if !running(w.home, "vaultwarden") {
+		t.Error("vaultwarden isn't running at home any more")
+	}
+	if len(w.state().Apps) != 0 {
+		t.Errorf("still recorded as moved, with nothing left of the move: %+v", w.state().Apps)
 	}
 }
 

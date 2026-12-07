@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,6 +27,19 @@ import (
 type server struct {
 	addr string
 	home string
+
+	mu    sync.Mutex
+	conns []net.Conn
+}
+
+// drop cuts every connection the server holds, the way a restarted sshd or a rebooting machine does.
+func (s *server) drop() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range s.conns {
+		c.Close()
+	}
+	s.conns = nil
 }
 
 func startServer(t *testing.T, authorized string) *server {
@@ -76,6 +90,9 @@ func startServer(t *testing.T, authorized string) *server {
 }
 
 func (s *server) serve(c net.Conn, cfg *ssh.ServerConfig) {
+	s.mu.Lock()
+	s.conns = append(s.conns, c)
+	s.mu.Unlock()
 	conn, chans, reqs, err := ssh.NewServerConn(c, cfg)
 	if err != nil {
 		return
@@ -151,6 +168,11 @@ func TestSSH(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer h.Close()
+
+	// The pinned key says which of the machine's keys it is: that's the one to compare there.
+	if fp, kind := keys.Pinned("127.0.0.1"); !strings.HasPrefix(fp, "SHA256:") || kind != "ed25519" {
+		t.Errorf("the pinned host key = %q, a %q key; the server's is an ed25519 one", fp, kind)
+	}
 
 	t.Run("files", func(t *testing.T) {
 		if err := h.Write("controlplane", map[string]string{".env": "SECRET=it's \"quoted\"\n", "config.yaml": "a: b\n"}); err != nil {
@@ -231,6 +253,21 @@ func TestSSH(t *testing.T) {
 		}
 		if a, err := h.VPNAddr(); err != nil || a != "100.92.1.7" {
 			t.Errorf("after joining: %q, %v", a, err)
+		}
+	})
+
+	t.Run("a connection that was cut is made again", func(t *testing.T) {
+		// sshd restarted, the machine rebooted, the line dropped: what comes next must not keep
+		// failing on the dead connection for the rest of a move — not least the cleanup after it.
+		srv.drop()
+		var out string
+		var err error
+		for i := 0; i < 50 && (err != nil || i == 0); i++ { // the first call may be the one that finds it cut
+			out, err = h.Output("echo back")
+			time.Sleep(20 * time.Millisecond)
+		}
+		if err != nil || strings.TrimSpace(out) != "back" {
+			t.Fatalf("after the connection was cut: %q %v", out, err)
 		}
 	})
 

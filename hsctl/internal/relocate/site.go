@@ -23,6 +23,7 @@ import (
 	"github.com/Rishikesh01/homeserver/hsctl/internal/images"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/layout"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/remote"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/vpn"
 )
 
 // site is a place an app's compose project lives: this box, or a server. A move drives its two
@@ -305,24 +306,32 @@ func (x *site) answers(app string) error {
 	return nil
 }
 
+// plainHTTP lets the Nextcloud on a server answer plain http://localhost:<port> with links that
+// stay there. Its settings file, which is part of its data, says every link is https whatever the
+// request was: at home Nextcloud saved the container's OVERWRITEPROTOCOL into it. The override
+// unsets that variable on a server (override), but the saved value still wins, and the login page
+// at the forwarded port would lead to an https address nothing answers. Taken out, Nextcloud goes
+// by the request: https at its VPN name, where the front door says so (X-Forwarded-Proto), http on
+// the loopback. Back home the container's own setting rules again, saved or not.
+func (x *site) plainHTTP() error {
+	_, err := x.docker("", "exec", "-u", "www-data", layout.NextcloudApp, "php", "occ", "config:system:delete", "overwriteprotocol")
+	if err != nil {
+		return fmt.Errorf("letting Nextcloud answer plain http on %s's loopback: %w", x.name, err)
+	}
+	return nil
+}
+
 // ---- the app's folder on a server ---------------------------------------------
 
 // port is the app's HTTPS port at this box's LAN address (caddy/.env, else the default). On a
 // server the app's own port is published on the loopback under the same number.
-func (s *Service) port(app string) int {
-	web := layout.AppWeb[app]
-	kv, _ := envfile.Read(s.Repo.Path(layout.Proxy, ".env"))
-	if p, err := strconv.Atoi(kv[web.PortKey]); err == nil && p > 0 && p < 65536 {
-		return p
-	}
-	return web.LANPort
-}
+func (s *Service) port(app string) int { return vpn.Port(s.Repo, app) }
 
 // override is the compose override an app runs with on a server. At home the app publishes no
 // port: Caddy reaches it over the edge network. A server has no Caddy of ours, so the app's port
 // is published — on the loopback only, never on an address anyone else can reach — under the
-// number it has on the LAN, for a forward made by hand (ssh -L) and for whatever is put in front
-// of it there.
+// number it has on the LAN, for the front door there (vpn.DoorCompose) and for a forward made by
+// hand (ssh -L).
 func (s *Service) override(app string) string {
 	web := layout.AppWeb[app]
 	var b strings.Builder

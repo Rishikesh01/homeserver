@@ -125,6 +125,13 @@ resource "netbird_group" "controlplane" {
 resource "netbird_group" "app_servers" {
   count = length(var.app_servers) > 0 ? 1 : 0
   name  = "app-servers"
+
+  lifecycle {
+    # When the last machine leaves while an app is still on the control plane's VPS, the policy
+    # below stays and only loses this group. NetBird refuses to delete a group a policy still
+    # names, so the policy has to be changed first: this makes Terraform delete the group last.
+    create_before_destroy = true
+  }
 }
 
 locals {
