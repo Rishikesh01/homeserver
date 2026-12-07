@@ -9,7 +9,8 @@
 	# Expiry notices for the public certificate.
 	email {$ACME_EMAIL}
 	# The certificate comes from Let's Encrypt through the TLS-ALPN challenge on :443 itself: no
-	# port 80 and no DNS token on this internet-facing box. Only the tests set the two variables
+	# port 80, and this proxy holds no DNS token. (An app moved to this VPS brings a front door of
+	# its own, with the servers' token: docs/moving-apps.md.) Only the tests set the two variables
 	# (no public CA reaches a test network); compose leaves them unset everywhere else.
 	auto_https disable_redirects
 	cert_issuer {$NB_CERT_ISSUER:acme} {
