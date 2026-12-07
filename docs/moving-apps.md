@@ -12,6 +12,8 @@ and delete an old copy. Each button runs the command shown on this page. Only
 [a server that is gone](#when-the-other-server-is-gone) needs the terminal (`--source-gone`,
 `--latest`, `--unreachable`).
 
+![The Apps page: Passwords runs on another machine, and its row says where](screenshots/apps-moved.png)
+
 ## What a move does
 
 1. Stops the app where it runs, so nothing is written to it on the way.

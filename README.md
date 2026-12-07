@@ -97,6 +97,9 @@ nothing.
   server, on a small VPS that hsctl creates, or at NetBird Cloud. It can **move later with
   its data**, so no device signs in again.
 - VPS providers are plug-ins. AWS Lightsail and DigitalOcean ship; you can add your own.
+- An app can **move to another server**: a machine of your own, or the control plane's VPS.
+  It keeps its name and certificate, stays in the nightly backup, and works while the
+  homeserver is off. It comes back the same way.
 
 It needs a domain whose DNS is at Cloudflare. What each choice needs and costs:
 **[docs/remote-access.md](docs/remote-access.md)**.
@@ -133,7 +136,7 @@ The full index, by task: **[docs/README.md](docs/README.md)**.
 | Add a family member or a device | [ONBOARDING.md](ONBOARDING.md) |
 | Start, stop, update, switch apps off | [Everyday use](docs/everyday-use.md) · [The dashboard](docs/dashboard.md) |
 | Back up, and get data back | [Backups](docs/backups.md) · [Restore](docs/restore.md) |
-| Use the apps away from home | [Remote access](docs/remote-access.md) · [Set it up](docs/remote-access-setup.md) · [Move the control plane](docs/remote-access-move.md) · [VPS providers](infra/providers/README.md) |
+| Use the apps away from home | [Remote access](docs/remote-access.md) · [Set it up](docs/remote-access-setup.md) · [Move the control plane](docs/remote-access-move.md) · [Move an app](docs/moving-apps.md) · [VPS providers](infra/providers/README.md) |
 | Understand and harden it | [How it works](docs/how-it-works.md) · [Security](docs/security.md) |
 | Look something up | [Commands](docs/commands.md) · [Configuration](docs/configuration.md) |
 | Fix a problem | [Troubleshooting](docs/troubleshooting.md) |
@@ -157,6 +160,7 @@ make -C hsctl build     # build
 make -C hsctl vet       # go vet, the integration tests included
 make -C hsctl test      # integration tests, in a throwaway Docker-in-Docker container
 make sandbox            # an isolated copy of the whole stack to try changes in
+make e2e                # remote access and app moves end to end, against a pretend VPS and phone
 ```
 
 ---

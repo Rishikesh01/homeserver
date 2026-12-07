@@ -61,6 +61,8 @@ in the panel **Move an app to another server**, closed until you open it:
   fingerprint of its SSH host key.
 - **Cloudflare token for the other servers**: stored here, never shown again.
 
+![The Apps page with an app on another server, its old copy, and the move panel](screenshots/apps-move.png)
+
 While an app's old copy is kept, the page has an **Old copies** panel. Deleting a copy asks
 you to type a word first. See [Moving an app to another server](moving-apps.md).
 
