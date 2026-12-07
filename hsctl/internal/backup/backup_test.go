@@ -152,6 +152,17 @@ func TestBackupAndRestore(t *testing.T) {
 			itest.WriteFile(t, f.volume(layout.VaultwardenVolume), "attachments/itest.txt", "before")
 			f.psql("CREATE TABLE itest(v text); INSERT INTO itest VALUES ('before')")
 			itest.WriteFile(t, f.volume("nextcloud_nc-data"), "itest.txt", "before")
+			// The VPN's control plane on this box: a container of its name on its volume.
+			t.Cleanup(func() {
+				_ = exec.Command("docker", "rm", "-f", layout.NetBirdServer).Run()
+				_ = exec.Command("docker", "volume", "rm", layout.NetBirdVolume).Run()
+			})
+			if out, err := exec.Command("docker", "run", "-d", "--name", layout.NetBirdServer, "-v", layout.NetBirdVolume+":/var/lib/netbird",
+				itest.Busybox, "sleep", "86400").CombinedOutput(); err != nil {
+				return fmt.Errorf("starting a stand-in for the control plane: %v\n%s", err, out)
+			}
+			itest.WriteFile(t, f.volume(layout.NetBirdVolume), "store.db", "devices before")
+			itest.WriteFile(t, f.volume(layout.NetBirdVolume), "geo.mmdb", "reference data")
 			return nil
 		}, nil, func() error {
 			if got := f.markers(); got != before {
@@ -185,9 +196,16 @@ func TestBackupAndRestore(t *testing.T) {
 			}
 			return nil
 		}},
-		{"back up", s.Run, []string{"staged the SQLite fileset", "volumes to back up"}, func() error {
+		{"back up", s.Run, []string{"staged the SQLite fileset", "netbird: copied its 1 database file(s)", "volumes to back up"}, func() error {
 			if f.dk.ContainerState(layout.Vaultwarden) != "running" {
 				return fmt.Errorf("Vaultwarden was left stopped")
+			}
+			// The control plane's databases are copied while it's stopped, and it runs again.
+			if f.dk.ContainerState(layout.NetBirdServer) != "running" {
+				return fmt.Errorf("the control plane was left stopped")
+			}
+			if got := itest.ReadFile(f.repo.Path(paths.Staging, backup.NetBirdStaging, "store.db")); got != "devices before" {
+				return fmt.Errorf("the control plane's staged database: %q", got)
 			}
 			if !backup.DumpComplete(f.repo.Path(paths.Staging, backup.NextcloudDumpFile)) {
 				return fmt.Errorf("no complete Nextcloud dump in staging")
@@ -211,6 +229,8 @@ func TestBackupAndRestore(t *testing.T) {
 			f.psql("UPDATE itest SET v='after'")
 			itest.WriteFile(t, f.volume("nextcloud_nc-data"), "itest.txt", "after")
 			itest.WriteFile(t, f.volume("nextcloud_nc-data"), "extra.txt", "added since")
+			itest.WriteFile(t, f.volume(layout.NetBirdVolume), "store.db", "devices after")
+			itest.WriteFile(t, f.volume(layout.NetBirdVolume), "store.db-wal", "written since")
 			return nil
 		}, nil, func() error {
 			if got := f.markers(); got != "vw-db=after vw-file= nc-db=after nc-file=after nc-extra=true" {
@@ -235,6 +255,14 @@ func TestBackupAndRestore(t *testing.T) {
 				}
 				if fileExists(f.repo.Path(paths.RestoreDir)) {
 					return fmt.Errorf("the plaintext extraction was left behind")
+				}
+				// The control plane's volume has the database as it was copied at rest, and
+				// nothing of a newer one beside it.
+				if got := itest.ReadFile(f.volume(layout.NetBirdVolume, "store.db")); got != "devices before" {
+					return fmt.Errorf("the control plane's database after the restore: %q", got)
+				}
+				if fileExists(f.volume(layout.NetBirdVolume, "store.db-wal")) || itest.ReadFile(f.volume(layout.NetBirdVolume, "geo.mmdb")) != "reference data" {
+					return fmt.Errorf("the control plane's volume wasn't put back as it was")
 				}
 				return nil
 			}},

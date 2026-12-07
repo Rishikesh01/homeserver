@@ -40,7 +40,9 @@ func (s *Service) pullScratch() string { return s.Repo.Path(paths.Backups, "pull
 // copied as it lies. The app's .env and compose file aren't fetched: the ones here are what it
 // runs with there.
 //
-// It is the backup's Fetch. An error means nothing was changed on this box.
+// It is the backup's Fetch. An error from before the data replaces the copy here means nothing was
+// changed on this box. One from then on wraps backup.ErrCopyBroken: the volumes here are part old,
+// part new, and must not go into a snapshot as the app's last good data.
 func (s *Service) Pull(app, staging string) error {
 	st := s.LoadState()
 	place := st.Apps[app].place()
@@ -94,24 +96,29 @@ func (s *Service) Pull(app, staging string) error {
 	if err != nil {
 		return fmt.Errorf("what came from %s isn't %s's data: %w", place, app, err)
 	}
+	broken := func(err error) error {
+		return fmt.Errorf("replacing the copy of %s on this server with its data from %s: %w: %w", app, place, backup.ErrCopyBroken, err)
+	}
 	if _, err := s.Backup.Put(plan, s.Backup.Here()); err != nil {
-		return fmt.Errorf("putting %s's data from %s into this server's volumes: %w", app, place, err)
+		return broken(err)
 	}
 	// The staged databases belong to the data just put in place: Vaultwarden's is inside its
 	// volume, Nextcloud's is the dump from its server — or none, when it's at rest there.
 	switch app {
 	case layout.Vaultwarden:
-		return os.RemoveAll(filepath.Join(staging, layout.Vaultwarden))
+		if err := os.RemoveAll(filepath.Join(staging, layout.Vaultwarden)); err != nil {
+			return broken(err)
+		}
 	case layout.NextcloudFolder:
 		staged := filepath.Join(staging, backup.NextcloudDumpFile)
 		if dump == "" {
 			if err := os.Remove(staged); err != nil && !os.IsNotExist(err) {
-				return err
+				return broken(err)
 			}
 			return nil
 		}
 		if err := os.Rename(dump, staged); err != nil {
-			return err
+			return broken(err)
 		}
 		fsutil.InheritOwner(staged)
 	}
@@ -138,12 +145,12 @@ func (x *site) fetch(volume, script, dir string) error {
 	unpacked := make(chan error, 1)
 	go func() {
 		err := untar(pr, dir)
-		if err == nil {
-			// tar pads its archive past the end marker: let it finish writing.
-			_, _ = io.Copy(io.Discard, pr)
-		}
-		// A reader that gave up must not leave the server's side blocked on the pipe.
-		_ = pr.CloseWithError(errors.New("unpacking on this server stopped"))
+		// The rest is read to its end either way. Done well, tar pads its archive past the end
+		// marker. Given up on (this box's disk is full, say), the server's side must still be able
+		// to finish: with nothing reading, its tar blocks, the command over SSH never returns, and
+		// the backup would hang with its lock held — and with Vaultwarden stopped there, when this
+		// was the copy of its database.
+		_, _ = io.Copy(io.Discard, pr)
 		unpacked <- err
 	}()
 	var errb bytes.Buffer

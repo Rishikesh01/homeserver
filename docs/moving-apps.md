@@ -141,6 +141,9 @@ and every [restore](restore.md) works on it.
 - **If the server can't be reached**, the backup still saves everything else, but ends with
   an error that says the app is NOT freshly backed up. The snapshot then holds that app as
   of the last backup that reached it, and no old snapshot is pruned.
+- **If the data arrives but can't be put into the copy at home** (a full disk, say), no
+  snapshot is taken at all: that copy is then part old, part new. The earlier snapshots
+  stay, and the next backup fills the copy again.
 - Deleting the copy at home with `apps remove-old` frees the space only until the next
   backup, which fetches the data again.
 
@@ -149,6 +152,9 @@ and every [restore](restore.md) works on it.
 `--snapshot ID` restores an older snapshot instead of the app as it is now. The app then
 keeps running until it answers at the new place, and whatever changed since that snapshot
 is not moved. It stays in the old copy.
+
+The backup a move takes never prunes old snapshots, so the one you chose can't be dropped
+by the retention policy on the way. The nightly backup prunes as usual.
 
 ## When the other server is gone
 

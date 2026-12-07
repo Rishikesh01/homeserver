@@ -67,8 +67,10 @@ var InfraFiles = []string{"controlplane/.env", "controlplane/config.yaml", "netb
 
 // The apps whose data needs special care in a backup.
 const (
-	Vaultwarden       = "vaultwarden"         // container
-	VaultwardenVolume = "vaultwarden_vw-data" // its data volume
+	NetBirdServer     = "netbird-server"            // the control plane's container
+	NetBirdVolume     = "controlplane_netbird-data" // its databases
+	Vaultwarden       = "vaultwarden"               // container
+	VaultwardenVolume = "vaultwarden_vw-data"       // its data volume
 	NextcloudApp      = "nextcloud-app"
 	NextcloudDB       = "nextcloud-db" // the Postgres container
 	NextcloudFolder   = "nextcloud"    // its compose project (holds nextcloud/.env)

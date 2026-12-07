@@ -63,7 +63,9 @@ type Store interface {
 
 // Backup is what a move needs of the backups (backup.Service).
 type Backup interface {
-	Run() error
+	// RunKeepingAll is a backup that prunes nothing: the snapshot a move is about to restore must
+	// not be the one the retention policy drops for the snapshot just taken.
+	RunKeepingAll() error
 	SnapshotList() ([]backup.Snapshot, error)
 	ExtractApp(app, snapshot, target string) error
 	Put(plan backup.Plan, to backup.Place) ([]string, error)
@@ -134,6 +136,8 @@ func (s *Service) connect(srv Server) (Machine, func(), error) {
 // State is where the apps run and the servers they can run on. It lives beside the control
 // plane's state (infra/state/access.json), readable by the repo's owner only.
 type State struct {
+	// unreadable is why the file couldn't be parsed: such a state is never saved (Check).
+	unreadable error
 	// Servers are the machines apps can be moved to, by name: the ones the operator registered,
 	// and under "vps" the control plane's VPS from the moment an app is moved onto it.
 	Servers map[string]Server `json:"servers,omitempty"`
@@ -183,7 +187,9 @@ func StatePath(repo paths.Repo) string { return repo.Path(infra.Folder, "state",
 func Load(repo paths.Repo) State {
 	var st State
 	if b, err := os.ReadFile(StatePath(repo)); err == nil {
-		_ = json.Unmarshal(b, &st)
+		if err := json.Unmarshal(b, &st); err != nil {
+			st = State{unreadable: err}
+		}
 	}
 	if st.Servers == nil {
 		st.Servers = map[string]Server{}
@@ -198,6 +204,10 @@ func Load(repo paths.Repo) State {
 func (s *Service) LoadState() State { return Load(s.Repo) }
 
 func (s *Service) saveState(st State) error {
+	// Written over an unreadable file, the record of where the moved apps run would be gone.
+	if st.unreadable != nil {
+		return Check(s.Repo)
+	}
 	// "vps" only means something while an app is on that server or left a copy there: once none
 	// is, the name is free to follow the control plane to its next VPS.
 	if len(st.uses(VPS)) == 0 {
@@ -208,6 +218,26 @@ func (s *Service) saveState(st State) error {
 	}
 	b, _ := json.MarshalIndent(st, "", "  ")
 	return fsutil.WritePrivate(StatePath(s.Repo), string(b)+"\n")
+}
+
+// Check refuses a state file that is there and can't be read. Read as empty it would say every
+// app runs here: the stack would start a second copy of each moved app on the data it left, and
+// the next change would write the record of where they run away.
+func Check(repo paths.Repo) error {
+	b, err := os.ReadFile(StatePath(repo))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	var st State
+	if err == nil {
+		err = json.Unmarshal(b, &st)
+	}
+	if err != nil {
+		return fmt.Errorf("%s, the record of which apps were moved to another server, can't be read (%v). "+
+			"Nothing is done until it can: repair it or put it back from a copy. "+
+			"Only if no app was ever moved, delete it", StatePath(repo), err)
+	}
+	return nil
 }
 
 // Away lists the apps of a repo that run on another server (app -> the server's name). The stack

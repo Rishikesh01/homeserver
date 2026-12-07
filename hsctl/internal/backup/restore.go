@@ -146,6 +146,7 @@ type Plan struct {
 	Volumes   []string // volume names with a _data dir to put back
 	VWInLoop  bool     // the Vaultwarden volume is among them
 	VWStaging string   // the staged Vaultwarden DB fileset, "" when the snapshot has none
+	NBStaging string   // the staged databases of NetBird's control plane, "" when the snapshot has none
 	NCDump    string   // a complete Nextcloud database dump, "" if the snapshot has none
 	NCVolume  string   // which Nextcloud database volume the snapshot holds, "" if none
 }
@@ -171,6 +172,9 @@ func PlanRestore(target string) (Plan, error) {
 	if staging := findStaging(target); staging != "" {
 		if d := filepath.Join(staging, "vaultwarden"); fsutil.Exists(d) {
 			p.VWStaging = d
+		}
+		if d := filepath.Join(staging, NetBirdStaging); fsutil.Exists(d) {
+			p.NBStaging = d
 		}
 		// An older hsctl could leave a truncated dump behind; only a complete one is trusted.
 		if d := filepath.Join(staging, NextcloudDumpFile); DumpComplete(d) {
@@ -310,6 +314,16 @@ func (s *Service) Put(plan Plan, to Place) (done []string, err error) {
 			return done, fmt.Errorf("restore vaultwarden (legacy staging layout): %w", err)
 		}
 		done = append(done, layout.VaultwardenVolume)
+	}
+
+	// NetBird's control plane: its databases were copied while it was stopped, and left out of the
+	// volume in the snapshot.
+	if plan.NBStaging != "" && slices.Contains(plan.Volumes, layout.NetBirdVolume) {
+		files, _ := filepath.Glob(filepath.Join(plan.NBStaging, "*"))
+		if err := to.Overlay(layout.NetBirdVolume, files); err != nil {
+			return done, fmt.Errorf("cannot put back the control plane's databases: %w", err)
+		}
+		fmt.Fprintln(s.Out, "  restored the control plane's databases")
 	}
 
 	// Rebuild Nextcloud's database from the consistent dump (the raw volume was copied live) — only

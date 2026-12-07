@@ -618,6 +618,49 @@ func TestSnapshotChoice(t *testing.T) {
 	if w.restic.backups != 3 {
 		t.Errorf("%d backups, want the one taken by hand and one per move", w.restic.backups)
 	}
+	// And that backup prunes nothing: the retention policy would drop this morning's snapshot for
+	// the one just taken, and it's this morning's the operator asked for.
+	forgets := 0
+	for _, l := range w.log() {
+		if strings.HasPrefix(l, "restic forget") {
+			forgets++
+		}
+	}
+	if forgets != 1 {
+		t.Errorf("old snapshots were pruned %d times, want once: by the backup taken by hand, never by a move's", forgets)
+	}
+}
+
+// TestUnreadableState: a state file that can't be read isn't taken for "no app ever moved" — the
+// stack would start a second copy of each moved app — and is never written over.
+func TestUnreadableState(t *testing.T) {
+	w := newWorld(t)
+	w.mustMove(move("vaultwarden", "nas"))
+	if err := relocate.Check(w.repo); err != nil {
+		t.Fatalf("a good state file: %v", err)
+	}
+	good := itest.ReadFile(relocate.StatePath(w.repo))
+	if err := os.WriteFile(relocate.StatePath(w.repo), []byte(good[:len(good)/2]), 0600); err != nil {
+		t.Fatal(err)
+	}
+	wantErr(t, relocate.Check(w.repo), "can't be read")
+	for name, err := range map[string]error{
+		"adding a server": w.svc.AddServer("other", "admin@192.0.2.9", 0),
+		"moving an app":   w.svc.Move(move("stirling", "nas")),
+	} {
+		if err == nil {
+			t.Errorf("%s went through with an unreadable state file", name)
+		}
+	}
+	if got := itest.ReadFile(relocate.StatePath(w.repo)); got != good[:len(good)/2] {
+		t.Errorf("the unreadable state file was written over:\n%s", got)
+	}
+	if err := os.Remove(relocate.StatePath(w.repo)); err != nil {
+		t.Fatal(err)
+	}
+	if err := relocate.Check(w.repo); err != nil {
+		t.Errorf("no state file at all: %v", err)
+	}
 }
 
 // TestMoveFailures: whatever step fails on the way to a server, the app keeps running at home,

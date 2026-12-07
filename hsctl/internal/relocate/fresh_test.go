@@ -211,6 +211,35 @@ func TestBackupFetchesFromTheServer(t *testing.T) {
 	}
 }
 
+// TestBackupWithABrokenCopy: when an away app's data arrived but replacing its volumes here broke
+// off, they are part old, part new. That is no "last good copy": no snapshot is taken of it, and
+// the earlier ones stay.
+func TestBackupWithABrokenCopy(t *testing.T) {
+	w := newWorld(t)
+	w.mustMove(move("nextcloud", "nas"))
+	itest.WriteFile(t, w.machines[serverHost].state, "pgdump", "CREATE TABLE notes();"+pgFooter)
+	snaps := len(w.restic.snaps)
+	w.clearLog()
+	w.failOn("home/-: volume create nextcloud_nc-data")
+	err := w.backup.Run()
+	wantErr(t, err, "NO snapshot was taken")
+	var partial *backup.ProblemsError
+	if errors.As(err, &partial) {
+		t.Errorf("a broken copy was reported as a snapshot with problems: %v", err)
+	}
+	if len(w.restic.snaps) != snaps || w.index("restic backup") >= 0 || w.index("restic forget") >= 0 {
+		t.Errorf("a snapshot was taken or pruned over a broken copy: %v", w.log())
+	}
+	// The next run, with nothing in the way, fills the copy again and is whole.
+	w.failOn("nothing at all")
+	if err := w.backup.Run(); err != nil {
+		t.Fatalf("the backup after that: %v", err)
+	}
+	if len(w.restic.snaps) != snaps+1 {
+		t.Error("the backup after that took no snapshot")
+	}
+}
+
 // TestComeHomeFresh: an app comes home with the data it has on its server today — stopped there,
 // fetched, backed up, restored from that snapshot — unless the operator names an older snapshot,
 // and the server's copy is kept as the way back. With --source-gone a snapshot has to be chosen.

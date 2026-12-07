@@ -116,6 +116,9 @@ func (a *app) inRepo(run func(*cobra.Command, []string) error) func(*cobra.Comma
 		if err := a.repo.Require(); err != nil {
 			return err
 		}
+		if err := relocate.Check(a.repo); err != nil {
+			return err
+		}
 		return run(cmd, args)
 	}
 }
