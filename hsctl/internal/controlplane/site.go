@@ -203,7 +203,12 @@ var ErrNoToken = errors.New("NetBird refused hsctl's token")
 func (c *Client) CheckToken(token string) error {
 	var users []struct{}
 	err := c.api(token, http.MethodGet, "/api/users", &users)
-	if err != nil && strings.Contains(err.Error(), "401") {
+	// The status itself, not its digits somewhere in the answer: an outage isn't a refused token.
+	// NetBird answers 401 to a token it can't read, and 404 "invalid token: pat … not found" to
+	// one it doesn't know: one that was deleted, or another control plane's.
+	var status *StatusError
+	if errors.As(err, &status) && (status.Code == http.StatusUnauthorized ||
+		status.Code == http.StatusNotFound && strings.Contains(status.Body, "invalid token")) {
 		return ErrNoToken
 	}
 	return err

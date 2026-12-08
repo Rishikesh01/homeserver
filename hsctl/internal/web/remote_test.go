@@ -54,7 +54,7 @@ var (
 	oldSection  = regexp.MustCompile(`(?s)<h2>The old control plane is still there</h2>.*?</section>`)
 	moveOption  = regexp.MustCompile(`<option value="([a-z0-9-]+)"( selected)?>([^<]*)</option>`)
 	moveSelect  = regexp.MustCompile(`(?s)<select class="in" id="moveprov".*?</select>`)
-	setupRadio  = regexp.MustCompile(`<input type="radio" name="provider" value="([a-z0-9-]+)" form="setup"( checked)?( disabled)?>`)
+	setupRadio  = regexp.MustCompile(`<input type="radio" name="provider" value="([a-z0-9-]+)" form="setup" data-name="[^"]*" data-cost="[^"]*"(?: data-standing="1")?( checked)?( disabled)?>`)
 	providerRow = regexp.MustCompile(`(?s)<div class="item"><div class="lead"><b>[^<]*</b> <code>([a-z0-9-]+)</code>(.*?)</div>\s*(?:<form|</div>)`)
 )
 
@@ -348,5 +348,52 @@ func TestRemoteForms(t *testing.T) {
 				t.Errorf("a job that stopped at hsctl's first check changed its state:\n%s", got)
 			}
 		})
+	}
+}
+
+// TestRemoteUnfinishedSetup: a setup that never got to the end is said to be that, isn't offered
+// a move (there is nothing to move), and leaves every place and provider to choose again. A
+// server nothing uses is named with the way to delete it.
+func TestRemoteUnfinishedSetup(t *testing.T) {
+	itest.NeedDocker(t)
+	repo := configured(t)
+	d := newDash(t, repo, nil)
+	d.login()
+	itest.WriteFile(t, repo.Root, "infra/state/digitalocean/keys.env", "DIGITALOCEAN_TOKEN='dop_v1_"+strings.Repeat("0123456789abcdef", 4)+"'\n")
+	disabled := func(page string) (off []string) {
+		for _, m := range setupRadio.FindAllStringSubmatch(page, -1) {
+			if m[3] != "" {
+				off = append(off, m[1])
+			}
+		}
+		return off
+	}
+
+	place(t, repo, "vps", "aws", `{"unfinished":true}`, "aws")
+	_, page := d.get("/admin/remote")
+	for _, want := range []string{"Remote access is not set up yet", "choose another place for the control plane", "hsctl infra destroy aws", `data-standing="1" checked`} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the page of an unfinished setup lacks %q", want)
+		}
+	}
+	if moveSection.MatchString(page) || len(disabled(page)) != 0 || strings.Contains(page, "nothing uses it") {
+		t.Errorf("an unfinished setup is offered a move, has providers switched off (%v), or its own server called unused", disabled(page))
+	}
+
+	// Finished, the same place is a control plane to move, at a provider that can't be changed here.
+	place(t, repo, "vps", "aws", `{}`, "aws")
+	_, page = d.get("/admin/remote")
+	if strings.Contains(page, "Remote access is not set up yet") || !moveSection.MatchString(page) || !slices.Equal(disabled(page), []string{"digitalocean"}) {
+		t.Errorf("a finished setup: unfinished note %v, switched off %v", strings.Contains(page, "Remote access is not set up yet"), disabled(page))
+	}
+
+	// A server at a provider neither the control plane nor its old copy is at.
+	place(t, repo, "homeserver", "", `{}`, "digitalocean")
+	_, page = d.get("/admin/remote")
+	if !strings.Contains(page, "A server hsctl made stands at digitalocean and nothing uses it") || !strings.Contains(page, "hsctl infra destroy digitalocean") {
+		t.Error("the page doesn't name the server nothing uses")
+	}
+	if !strings.Contains(page, "shown again") && !strings.Contains(page, "hsctl secrets show") {
+		t.Error("the page doesn't say where the owner login is shown again")
 	}
 }

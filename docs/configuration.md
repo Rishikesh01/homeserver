@@ -38,6 +38,7 @@ These exist only once [remote access](remote-access.md) is set up.
 | Tokens (Cloudflare, NetBird) | `infra/.env`, mode `0600` | **No**: enter them again after a restore |
 | The Cloudflare token, second copy | `caddy/.env` (Caddy proves the certificates with it) | Yes. hsctl copies it back into `infra/.env` when it needs it |
 | A VPS provider's keys | `infra/state/<provider>/keys.env` | **No**: enter them again after a restore |
+| The owner login of a control plane hsctl set up (`hsctl secrets show` prints it) | `infra/state/netbird-owner.env`, mode `0600` | **No**: note it down somewhere safe |
 | VPS providers you added | `infra/providers/<name>/` (not in git) | **No**: add them again after a restore |
 | Terraform's record of the VPS, the DNS record and NetBird's configuration; where the VPS is and where the control plane was before a move (`access.json`) | `infra/state/`, mode `0700` | **No** |
 | hsctl's SSH key for the VPS | `infra/state/ssh/` | **No**: without it, use the provider's browser console |

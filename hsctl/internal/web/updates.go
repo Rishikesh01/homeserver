@@ -2,6 +2,7 @@ package web
 
 import (
 	"fmt"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/relocate"
 	"net/http"
 	"time"
 
@@ -28,6 +29,8 @@ type updatesData struct {
 	Rows        []updatesRow
 	StaleN      int
 	RoutineN    int // what "apply all routine" would cover
+	// Away are the apps on another server, which the updates don't reach: "vaultwarden (on nas)".
+	Away []string
 }
 
 // setUpdateStatuses caches check results for the page; nil clears the cache
@@ -48,6 +51,11 @@ func (s *Server) handleUpdatesPage(w http.ResponseWriter, r *http.Request) {
 	sts, at := s.updateStatuses()
 	d := updatesData{Checked: sts != nil}
 	d.Busy, d.JobID = s.busyNote()
+	for _, at := range s.Move.Where() {
+		if at.On != relocate.Home {
+			d.Away = append(d.Away, at.App+" (on "+at.On+")")
+		}
+	}
 	if d.Checked {
 		d.Age = fmt.Sprintf("%d min ago", int(time.Since(at).Minutes()))
 	}

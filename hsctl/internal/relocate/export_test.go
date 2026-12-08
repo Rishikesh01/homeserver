@@ -2,6 +2,7 @@ package relocate
 
 import (
 	"io"
+	"os"
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/backup"
 )
@@ -13,3 +14,7 @@ func ServerPlace(m Machine, image string, out io.Writer) backup.Place {
 
 // Untar is the unpacking of a volume that came from a server.
 var Untar = untar
+
+// OnInterrupt has a test take the place of the process's signal handling: f is given the handler
+// a move registers.
+func (s *Service) OnInterrupt(f func(handler func(os.Signal)) func()) { s.onInterrupt = f }

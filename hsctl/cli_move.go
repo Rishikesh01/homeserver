@@ -51,15 +51,20 @@ func (a *app) addMoveCmds(apps *cobra.Command) {
 			"The app is stopped where it runs, backed up as it is at that moment, restored from that snapshot at\n" +
 			"the new place and started there: nothing written to it is lost on the way. The place it leaves keeps\n" +
 			"its data, stopped, so the move can be undone by moving it back; delete that copy with\n" +
-			"`hsctl apps remove-old` once you're sure. If anything fails, the app is started again where it was.\n\n" +
+			"`hsctl apps remove-old` once you're sure. If anything fails, or you press Ctrl-C, the app is started\n" +
+			"again where it was and what was made at the new place is removed (the step under way is finished first).\n\n" +
 			"On a server the app is reached at its VPN name only (https://<app>.<your app domain>), also while this\n" +
 			"server is off: the server gets a front door of its own on its NetBird address, with a certificate for\n" +
 			"the app names. That needs a Cloudflare token for servers, stored once: hsctl infra token\n" +
 			"cloudflare-servers. The app's port is also published on that machine's loopback, for ssh -L; nothing\n" +
 			"is opened to the internet.\n\n" +
 			"--snapshot restores an older snapshot instead: the app then keeps running until it answers at the new\n" +
-			"place, and what changed since that snapshot stays behind in the copy that's kept. --source-gone brings\n" +
-			"an app back from a server that can't be reached any more, out of a snapshot (--snapshot or --latest).",
+			"place, and what changed since that snapshot stays behind in the copy that's kept. From another server\n" +
+			"(--snapshot or --latest) that copy is then the only place those changes are: moving the app back there\n" +
+			"replaces it, and asks for the app's name first. --source-gone brings an app back from a server that\n" +
+			"can't be reached any more, out of a snapshot (--snapshot or --latest).\n\n" +
+			"An app on another server isn't updated by `hsctl update`: it keeps the image versions it moved with\n" +
+			"until it's moved again.",
 		Args: cobra.ExactArgs(1), RunE: a.inRepo(a.locked("apps move", 0, func(c *cobra.Command, args []string) error {
 			// The backup a move starts with reads Docker's volume files, and the files it restores
 			// keep their owners only when root extracts them.
@@ -71,8 +76,13 @@ func (a *app) addMoveCmds(apps *cobra.Command) {
 			o.Snapshot, _ = c.Flags().GetString("snapshot")
 			o.Latest, _ = c.Flags().GetBool("latest")
 			o.SourceGone, _ = c.Flags().GetBool("source-gone")
-			return a.move.Move(o)
+			// Asked for only when the move would replace an old copy that holds what no backup has.
+			return a.confirmed(c, func(confirm string) error {
+				o.Confirm = confirm
+				return a.move.Move(o)
+			})
 		}))}
+	move.Flags().String("confirm", "", "the app's name, when the move replaces an old copy that holds data no backup has (the move says so and asks)")
 	move.Flags().String("to", "", "where to: a server's name (hsctl server list), vps, or homeserver")
 	move.Flags().String("snapshot", "", "restore this older snapshot's data instead of the app as it is now (ids: hsctl backup list)")
 	move.Flags().Bool("latest", false, "from a server: restore the newest snapshot there is, without fetching what changed on the server since")

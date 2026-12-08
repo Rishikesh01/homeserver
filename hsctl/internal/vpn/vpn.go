@@ -63,6 +63,8 @@ type Service struct {
 	// Roots are the CAs a certificate must chain to: nil means the system's — exactly what a phone
 	// or browser trusts, and never Caddy's own local CA.
 	Roots *x509.CertPool
+	// Away lists the apps that run on another server (app -> its name); nil for none.
+	Away func() map[string]string
 
 	Out, Err io.Writer
 }
@@ -228,7 +230,9 @@ func (s *Service) follow(c config.Settings) {
 			fmt.Fprintf(s.Err, "  couldn't recreate Vaultwarden (%v) — run: hsctl up\n", err)
 		}
 	}
-	if c.VPN && !c.IsDisabled(layout.NextcloudFolder) {
+	// (A Nextcloud on another server isn't here to be told: its move saw to its names.)
+	away := s.Away != nil && s.Away()[layout.NextcloudFolder] != ""
+	if c.VPN && !c.IsDisabled(layout.NextcloudFolder) && !away {
 		s.Provision.TrustNextcloudIP("cloud." + c.AppDomain)
 	}
 }

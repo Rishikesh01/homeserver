@@ -149,6 +149,12 @@ func (s *Service) Name(app string) (url, place, addr string) {
 // server can't take a place on the VPN.
 func (s *Service) Ready(place string) error {
 	if place == config.OnHomeserver {
+		// A name that leads away is pointed back at this box, and what served it elsewhere is
+		// cleared: both apply NetBird's configuration with this box's address.
+		if st := s.LoadState(); len(st.Names) > 0 || len(st.Doors) > 0 {
+			_, err := s.homeAddr()
+			return err
+		}
 		return nil
 	}
 	if err := s.ready(); err != nil {
@@ -173,6 +179,9 @@ func (s *Service) ready() error {
 			"certificate for the app names with it, and this server's own token never leaves this server. Make one: %s", serversTokenHow)
 	}
 	if err := s.needTokens(NetBird); err != nil {
+		return err
+	}
+	if _, err := s.homeAddr(); err != nil {
 		return err
 	}
 	_, err := vpn.DoorCompose(s.Repo)
@@ -259,7 +268,10 @@ func (s *Service) Publish(app, place string) error {
 		return err
 	}
 	defer tdone()
-	homeIP, _ := s.Local.VPNAddr()
+	homeIP, err := s.homeAddr()
+	if err != nil {
+		return err
+	}
 	host := label + "." + c.AppDomain
 
 	addr, err := s.onVPN(c, &st, target, place, srv, homeIP)
@@ -310,6 +322,11 @@ func (s *Service) publishHome(c config.Settings, st State, label string) error {
 	if _, away := st.Names[label]; !away {
 		return s.serveMoved(st) // it leads here already; Caddy may still say otherwise
 	}
+	// Before the name is recorded as leading here: without this box's address it would lead nowhere.
+	homeIP, err := s.homeAddr()
+	if err != nil {
+		return err
+	}
 	target, done, err := s.plane(c, st)
 	if err != nil {
 		return err
@@ -320,7 +337,6 @@ func (s *Service) publishHome(c config.Settings, st State, label string) error {
 	if err := s.saveState(st); err != nil {
 		return err
 	}
-	homeIP, _ := s.Local.VPNAddr()
 	if _, err := s.applyNetBird(c, target, homeIP, ""); err != nil {
 		return err
 	}
@@ -363,7 +379,7 @@ func (s *Service) onVPN(c config.Settings, st *State, target apiTarget, place st
 		}
 	}
 	// A device left from an earlier stay would keep the name, and this one would get a numbered one.
-	if _, err := s.peers(c, target).RemovePeer(s.env()[envNetBird], peerName(place)); err != nil {
+	if _, err := s.peers(c, target).RemovePeer(s.token(), peerName(place)); err != nil {
 		return "", err
 	}
 	out, err := s.applyNetBird(c, target, homeIP, "")
@@ -560,7 +576,8 @@ func (s *Service) Unpublish(app, place string) error {
 		return nil // nothing of the app was ever published there
 	}
 	// A name still recorded as leading there has no app behind it any more: it falls back to this box.
-	if st.Names[label] == place {
+	dropped := st.Names[label] == place
+	if dropped {
 		delete(st.Names, label)
 	}
 	left := st.appsOn(place)
@@ -569,15 +586,41 @@ func (s *Service) Unpublish(app, place string) error {
 		defer done()
 	}
 	if len(left) > 0 {
-		if err := s.saveState(st); err != nil {
-			return err
+		var errs []error
+		if dropped {
+			// In NetBird's zone too, and in this box's Caddy: recorded as leading here while the
+			// zone still names the server, the name would lead to a door that no longer has it.
+			homeIP, err := s.homeAddr()
+			if err != nil {
+				return err
+			}
+			target, tdone, err := s.plane(c, st)
+			if err != nil {
+				return err
+			}
+			defer tdone()
+			if err := s.saveState(st); err != nil {
+				return err
+			}
+			if _, err := s.applyNetBird(c, target, homeIP, ""); err != nil {
+				errs = append(errs, fmt.Errorf("pointing %s's name back at this server: %w", app, err))
+			}
+			errs = append(errs, s.serveMoved(st))
 		}
 		if cerr != nil {
-			return fmt.Errorf("%s's site is still in the front door on %s, which can't be reached: %w", app, place, cerr)
+			errs = append(errs, fmt.Errorf("%s's site is still in the front door on %s, which can't be reached: %w", app, place, cerr))
+		} else {
+			errs = append(errs, s.door(c, srv, st.Doors[place], left))
 		}
-		return s.door(c, srv, st.Doors[place], left)
+		return errors.Join(errs...)
 	}
 
+	// Before anything is cleared: NetBird's configuration is applied at the end, and the names
+	// that lead here need this box's address then.
+	homeIP, err := s.homeAddr()
+	if err != nil {
+		return err
+	}
 	target, tdone, err := s.plane(c, st)
 	if err != nil {
 		return err
@@ -599,7 +642,7 @@ func (s *Service) Unpublish(app, place string) error {
 			errs = append(errs, s.removeProject(srv, layout.NetBirdClient))
 		}
 		// Its group can only go once the device is out of it.
-		if _, err := s.peers(c, target).RemovePeer(s.env()[envNetBird], peerName(place)); err != nil {
+		if _, err := s.peers(c, target).RemovePeer(s.token(), peerName(place)); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -607,7 +650,6 @@ func (s *Service) Unpublish(app, place string) error {
 	if err := s.saveState(st); err != nil {
 		return err
 	}
-	homeIP, _ := s.Local.VPNAddr()
 	if _, err := s.applyNetBird(c, target, homeIP, ""); err != nil {
 		errs = append(errs, err)
 	}

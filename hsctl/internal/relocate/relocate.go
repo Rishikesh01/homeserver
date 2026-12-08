@@ -29,6 +29,7 @@ import (
 	"github.com/Rishikesh01/homeserver/hsctl/internal/config"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/fsutil"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/infra"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/interrupt"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/layout"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/remote"
@@ -104,6 +105,9 @@ type Service struct {
 	StartWait, Poll time.Duration
 	// Now is the clock, for the time a move is recorded with.
 	Now func() time.Time
+	// onInterrupt has a function run when the process is told to stop, until the function it
+	// returns is called (interrupt.On).
+	onInterrupt func(func(os.Signal)) func()
 
 	Out, Err io.Writer
 }
@@ -113,6 +117,7 @@ func New(repo paths.Repo, store Store, bk Backup, local remote.Host, keys remote
 	s := &Service{Repo: repo, Store: store, Backup: bk, Local: local, Keys: keys,
 		StartWait: 5 * time.Minute, Poll: 2 * time.Second, Now: time.Now, Out: os.Stdout, Err: os.Stderr}
 	s.Connect = s.connect
+	s.onInterrupt = interrupt.On
 	s.VPS = func() (Server, bool) { return Server{}, false }
 	s.HomeFree = s.homeFree
 	return s
@@ -170,6 +175,10 @@ type App struct {
 	// MovedAt is when the last move finished (RFC 3339); Snapshot the snapshot it restored.
 	MovedAt  string `json:"moved_at,omitempty"`
 	Snapshot string `json:"snapshot,omitempty"`
+	// Unsaved is set when the copy kept at Previous holds what no snapshot does: the app came away
+	// from that server as an older snapshot has it, with no backup taken of it as it was there.
+	// What was written to it there after that snapshot is in that copy alone.
+	Unsaved bool `json:"unsaved,omitempty"`
 }
 
 // place is where the app runs: this box unless a move said otherwise.
@@ -278,6 +287,9 @@ type Placement struct {
 	Previous string // where its old copy is kept, "" when there is none
 	MovedAt  string
 	Snapshot string
+	// Unsaved: the old copy holds data no snapshot has (App.Unsaved); replacing or deleting it
+	// asks for the app's name.
+	Unsaved bool
 }
 
 // Where lists every app and where it runs, in the stack's order.
@@ -286,7 +298,7 @@ func (s *Service) Where() []Placement {
 	var out []Placement
 	for _, app := range layout.Apps() {
 		a := st.Apps[app]
-		out = append(out, Placement{App: app, On: a.place(), Previous: a.Previous, MovedAt: a.MovedAt, Snapshot: a.Snapshot})
+		out = append(out, Placement{App: app, On: a.place(), Previous: a.Previous, MovedAt: a.MovedAt, Snapshot: a.Snapshot, Unsaved: a.Unsaved && a.Previous != ""})
 	}
 	return out
 }

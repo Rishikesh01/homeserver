@@ -394,6 +394,8 @@ ol.todo{margin:6px 0 0;padding-left:20px}ol.todo li{margin:3px 0}
 {{with .Flash}}{{if .Msg}}<div class="flash{{if .Err}} err{{end}}" role="status">{{.Msg}}</div>{{end}}{{end}}
 {{if and .Busy (not .JobID)}}<div class="note" role="status">Running now: {{.Busy}}</div>{{end}}
 
+{{range .Stray}}<div class="note" role="status"><b>A server hsctl made stands at {{.}} and nothing uses it.</b> It costs money until it's deleted. From the terminal: <code>hsctl infra destroy {{.}}</code></div>{{end}}
+{{if .Unfinished}}<div class="note" role="status"><b>Remote access is not set up yet:</b> the setup of the control plane {{.Where}} never got to the end. Under <b>Settings and keys</b> below, run it again to finish it, or choose another place for the control plane first.{{if .IsVPS}} A server that was already made for it has to be deleted before another place is taken (<code>hsctl infra destroy {{.Settings.VPSProvider}}</code>).{{end}}</div>{{end}}
 {{if .IsSetUp}}
 <section class="panel">
 <div class="ph" style="align-items:flex-start"><span class="live" id="rastamp">Live · rechecked every 15 seconds</span>
@@ -419,7 +421,8 @@ ol.todo{margin:6px 0 0;padding-left:20px}ol.todo li{margin:3px 0}
 {{if .Previous}}<section class="panel warn">
 <h2>The old control plane is still there</h2>
 <p>On {{.PreviousWords}}, stopped, with its data as it was at the move ({{.MovedWords}}).{{if eq .Previous "vps"}} <b>The VPS keeps costing money until it's deleted.</b>{{end}}</p>
-<div class="row"><button class="btn gray" data-slug="controlplane-rollback" data-reload="1" data-confirm="Undo the last move? The control plane goes back as it was then: devices that joined since have to join again.">Undo the move</button></div>
+<div class="row"><button class="btn gray" data-slug="controlplane-rollback" data-reload="1" data-confirm="Undo the last move? The control plane goes back as it was then: devices that joined since have to join again.">Undo the move</button>
+{{if .IsVPS}}<button class="btn gray" data-slug="controlplane-rollback-unreachable" data-reload="1" data-confirm="Go back without the VPS? Use this only if the VPS can't be reached. The control plane starts here from the copy kept at the last move: devices that joined since have to join again. If the VPS comes back, its control plane must not keep running: delete it as the old copy.">Undo the move — the VPS can't be reached</button>{{end}}</div>
 <form method="post" action="/admin/remote/remove-old" data-job="1" data-reload="1" style="margin-top:16px">
   <label class="lbl" for="oldname">Or delete it for good</label>
   <p class="hint" style="margin:0 0 8px">Removes {{if eq .Previous "vps"}}the server and everything on it, and what was made with it at the provider{{else}}the stopped containers and their copy of the data on this server{{end}}. The move can't be undone afterwards. Type <code>{{.OldName}}</code> to confirm.</p>
@@ -428,9 +431,9 @@ ol.todo{margin:6px 0 0;padding-left:20px}ol.todo li{margin:3px 0}
 </form>
 </section>{{end}}
 
-{{if or .IsHome .IsVPS}}<section class="panel">
+{{if and (or .IsHome .IsVPS) (not .Unfinished)}}<section class="panel">
 <h2>Move the control plane</h2>
-<p class="muted">Its database, key and certificate move with it and its public name stays the same, so no device has to do anything. A backup is taken first. It's unavailable for a few minutes; connections that are already up keep working.</p>
+<p class="muted">Its database, key and certificate move with it and its public name stays the same, so nobody signs in again. A backup of this server is taken first. The control plane is unavailable for a few minutes, and devices can take up to ten more to find it at its new address: direct connections that are already up keep working meanwhile, relayed ones drop until then.</p>
 {{if .Previous}}<p class="hint">Only one old copy is kept. While the one above is there, the control plane can only move back to it; delete it to move somewhere else.</p>{{end}}
 {{if .MoveHome}}<form method="post" action="/admin/remote/move" data-job="1" data-reload="1" data-confirm="Move the control plane to this server? It needs a public IPv4 address of your own (not CGNAT), TCP 443 and UDP 3478 forwarded on your router, and NAT loopback. The move stops with instructions if they're missing.">
   <input type="hidden" name="to" value="homeserver">
@@ -446,7 +449,7 @@ ol.todo{margin:6px 0 0;padding-left:20px}ol.todo li{margin:3px 0}
 </form>{{end}}
 <div class="row" style="margin-top:12px">
 <button class="btn gray sm" data-slug="controlplane-up" data-confirm="">Start the control plane</button>
-<button class="btn gray sm" data-slug="controlplane-down" data-confirm="Stop the control plane? Devices keep their current connections, but no device can newly connect until you start it again.">Stop the control plane</button>
+<button class="btn gray sm" data-slug="controlplane-down" data-confirm="Stop the control plane? Devices keep the direct connections they have; relayed ones drop, and no device can newly connect until you start it again.">Stop the control plane</button>
 </div>
 </section>{{end}}
 {{else}}
@@ -468,10 +471,10 @@ ol.todo{margin:6px 0 0;padding-left:20px}ol.todo li{margin:3px 0}
 <div class="only vps" style="margin-top:14px">
 <h4 class="sublbl">At which provider</h4>
 <div class="choice prov">{{range .Usable}}
-  <label{{if and $.IsVPS (ne .ID $.Sel)}} class="off" title="The control plane runs at another provider: move it to change that"{{end}}><input type="radio" name="provider" value="{{.ID}}" form="setup"{{if eq .ID $.Sel}} checked{{end}}{{if and $.IsVPS (ne .ID $.Sel)}} disabled{{end}}><b>{{.Name}}</b> {{if .HasKeys}}<span class="tag ok">keys stored</span>{{else}}<span class="tag warn">keys needed</span>{{end}}
+  <label{{if and $.IsVPS (not $.Unfinished) (ne .ID $.Sel)}} class="off" title="The control plane runs at another provider: move it to change that"{{end}}><input type="radio" name="provider" value="{{.ID}}" form="setup" data-name="{{.Name}}" data-cost="{{.Cost}}"{{if .InUse}} data-standing="1"{{end}}{{if eq .ID $.Sel}} checked{{end}}{{if and $.IsVPS (not $.Unfinished) (ne .ID $.Sel)}} disabled{{end}}><b>{{.Name}}</b> {{if .HasKeys}}<span class="tag ok">keys stored</span>{{else}}<span class="tag warn">keys needed</span>{{end}}
     <small>{{.Summary}}</small>{{if .Cost}}<span class="cost">{{.Cost}}</span>{{end}}</label>{{end}}
 </div>
-<p class="hint">{{if .IsVPS}}The control plane runs at this provider. To have it at another, use <b>Move the control plane</b> above. {{end}}Not listed? <a href="#providers" id="toproviders">Add a provider of your own</a>.</p>
+<p class="hint">{{if and .IsVPS (not .Unfinished)}}The control plane runs at this provider. To have it at another, use <b>Move the control plane</b> above. {{end}}Not listed? <a href="#providers" id="toproviders">Add a provider of your own</a>.</p>
 </div>
 <p class="only homeserver hint">Forward on your router: TCP 443 → {{.Settings.ServerIP}}:8449 and UDP 3478 → {{.Settings.ServerIP}}:3478. The router also has to do NAT loopback.</p>
 </div></div>
@@ -541,7 +544,7 @@ ol.todo{margin:6px 0 0;padding-left:20px}ol.todo li{margin:3px 0}
   <button class="btn green">{{if .IsSetUp}}Apply settings{{else}}Set up remote access{{end}}</button>
   <button type="button" class="btn gray" data-slug="infra-plan" data-confirm="">Preview what changes outside this server</button>
   </div>
-  <p class="hint">Safe to run again: it creates what's missing and leaves the rest alone. A first setup takes several minutes. The owner login of a new control plane appears once in the output — save it.</p>
+  <p class="hint">Safe to run again: it creates what's missing and leaves the rest alone. A first setup takes several minutes. The owner login of a new control plane appears in the output, and again whenever you need it under Run a command → Show logins (<code>hsctl secrets show</code>). On a VPS, your Cloudflare token and zone are tried before the server is made.</p>
 </form>
 </div></div>
 </details>
@@ -597,10 +600,22 @@ ol.todo{margin:6px 0 0;padding-left:20px}ol.todo li{margin:3px 0}
     radios.forEach(function(r){ r.parentNode.classList.toggle('sel', r.checked); if(r.checked){ ra.dataset.on=r.value; keep('on', r.value); } });
     provs.forEach(function(r){ r.parentNode.classList.toggle('sel', r.checked); if(r.checked){ show('data-prov', r.value); keep('provider', r.value); } });
   }
+  // A setup that makes a new server says so, with what it costs, before it starts.
+  var setupForm=document.getElementById('setup');
+  function cost(){
+    var msg='', on='';
+    radios.forEach(function(r){ if(r.checked) on=r.value; });
+    if(on==='vps') provs.forEach(function(r){ if(r.checked && !r.dataset.standing)
+      msg='Create a server at '+r.dataset.name+'? It costs money'+(r.dataset.cost?' ('+r.dataset.cost.toLowerCase()+')':'')+
+        ' from the moment it is made until you delete it. Your Cloudflare token and zone are tried first, so a mistake there costs nothing.'; });
+    if(msg) setupForm.dataset.confirm=msg; else delete setupForm.dataset.confirm;
+  }
+  radios.forEach(function(r){ r.addEventListener('change', cost); });
+  provs.forEach(function(r){ r.addEventListener('change', cost); });
   recall('on', radios); recall('provider', provs);
   radios.forEach(function(r){ r.addEventListener('change', mark); });
   provs.forEach(function(r){ r.addEventListener('change', mark); });
-  mark();
+  mark(); cost();
   var mp=document.getElementById('moveprov');
   if(mp){ mp.addEventListener('change', function(){ show('data-mprov', mp.value); }); show('data-mprov', mp.value); }
   // The providers panel opens when a link or a redirect points at it.

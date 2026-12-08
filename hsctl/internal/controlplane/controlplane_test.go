@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Rishikesh01/homeserver/hsctl/internal/access"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/controlplane"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/docker"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/envfile"
@@ -283,6 +285,67 @@ func TestBundle(t *testing.T) {
 		}
 		if !p.Empty() {
 			t.Errorf("a second plan wants changes (the code and the real server disagree): %v", p.Sentences())
+		}
+
+		// hsctl renews its own token while logged in with it: the new one has to exist before the
+		// old one goes, or the renewal locks hsctl out.
+		p, err = r.PlanReplacing(infra.NetBird, vars, "netbird_token.hsctl")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Apply(infra.NetBird, p.Confirmation()); err != nil {
+			t.Fatalf("renewing the token Terraform is logged in with: %v", err)
+		}
+		if out, err = r.Outputs(infra.NetBird); err != nil {
+			t.Fatal(err)
+		}
+		renewed, _ := out["hsctl_token"].(string)
+		if renewed == token || !strings.HasPrefix(renewed, "nbp_") {
+			t.Fatalf("the renewal left the same token, or none")
+		}
+		if err := api.CheckToken(renewed); err != nil {
+			t.Errorf("the renewed token = %v", err)
+		}
+		if err := api.CheckToken(token); !errors.Is(err, controlplane.ErrNoToken) {
+			t.Errorf("the token that was replaced = %v, want it refused", err)
+		}
+		token = renewed
+		if err := envfile.Upsert(env, "NB_PAT", token); err != nil {
+			t.Fatal(err)
+		}
+		if p, err = r.Plan(infra.NetBird, vars); err != nil || !p.Empty() {
+			t.Errorf("a plan after the renewal: %v, %v", p, err)
+		}
+
+		// hsctl infra destroy netbird: everything goes but the login Terraform works with, the
+		// owner and the group their devices are in. With the login in the same teardown it would
+		// saw off the branch it sits on, and NetBird refuses to delete the other two.
+		kept := access.KeptLogin
+		p, err = r.PlanDestroyBut(infra.NetBird, kept)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range p.Changes {
+			if kept(c.Address) {
+				t.Errorf("the teardown plans to delete %s", c.Address)
+			}
+		}
+		if len(p.Changes) < 5 {
+			t.Errorf("the teardown plans too little: %v", p.Sentences())
+		}
+		if err := r.Apply(infra.NetBird, p.Confirmation()); err != nil {
+			t.Fatalf("tearing NetBird's configuration down: %v", err)
+		}
+		if err := api.CheckToken(token); err != nil {
+			t.Errorf("hsctl's token after the teardown = %v", err)
+		}
+		if p, err = r.PlanDestroyBut(infra.NetBird, kept); err != nil || !p.Empty() {
+			t.Errorf("a second teardown: %v, %v", p, err)
+		}
+		// And a setup makes it all again, with the login that was kept.
+		apply()
+		if p, err = r.Plan(infra.NetBird, vars); err != nil || !p.Empty() {
+			t.Errorf("a plan after everything was made again: %v, %v", p, err)
 		}
 
 		var users []struct {
@@ -595,5 +658,40 @@ func TestBundlePublishesOnTheGivenAddresses(t *testing.T) {
 		if got := published(tc.bind...); !slices.Equal(got, tc.want) {
 			t.Errorf("%s: 443 is published on %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// TestCheckToken: only the API answering 401 is a refused token. An outage whose answer happens
+// to hold those digits is an outage.
+func TestCheckToken(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		code    int
+		body    string
+		refused bool
+		ok      bool
+	}{
+		{"accepted", 200, `[]`, false, true},
+		{"refused", 401, `{"message":"token invalid"}`, true, false},
+		{"unknown to this control plane", 404, `{"message":"invalid token: pat: c6xtkd8phftw= not found","code":404}`, true, false},
+		{"no such path", 404, `404 page not found`, false, false},
+		{"an outage that mentions 401", 502, `upstream 10.0.0.1:14010 failed (request 401aa)`, false, false},
+		{"forbidden", 403, `{"code":403}`, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.code)
+				fmt.Fprint(w, tc.body)
+			}))
+			defer srv.Close()
+			err := (&controlplane.Client{AdminURL: srv.URL, HTTP: srv.Client()}).CheckToken("nbp_x")
+			if (err == nil) != tc.ok || errors.Is(err, controlplane.ErrNoToken) != tc.refused {
+				t.Errorf("CheckToken = %v", err)
+			}
+			var status *controlplane.StatusError
+			if !tc.ok && !tc.refused && (!errors.As(err, &status) || status.Code != tc.code) {
+				t.Errorf("the error doesn't carry the status %d: %v", tc.code, err)
+			}
+		})
 	}
 }

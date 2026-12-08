@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Rishikesh01/homeserver/hsctl/internal/backup"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/itest"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/layout"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
@@ -78,6 +79,39 @@ func TestMoveHomeFailures(t *testing.T) {
 				t.Errorf("the copy at home: kept=%v, recorded as kept on %q", kept, tc.wantPrev)
 			}
 		})
+	}
+}
+
+// TestMoveHomeMarksTheCopy: a move home that breaks off once the volumes on this box are being
+// filled leaves them marked incomplete, so that a backup doesn't save them as the app's last good
+// data while the app still counts as running on its server. The move that goes through clears it.
+func TestMoveHomeMarksTheCopy(t *testing.T) {
+	w := newWorld(t)
+	w.mustMove(move("vaultwarden", "nas"))
+	mark := backup.IncompleteMark(w.repo, "vaultwarden")
+	if _, err := os.Stat(mark); err == nil {
+		t.Fatal("marked incomplete before anything was touched")
+	}
+	home := relocate.MoveOptions{App: "vaultwarden", To: "homeserver", Latest: true}
+	// Refused before the volumes are touched: no mark.
+	w.failOn("home/vaultwarden: compose down")
+	if err := w.svc.Move(home); err == nil {
+		t.Fatal("the move went through")
+	}
+	if _, err := os.Stat(mark); err == nil {
+		t.Error("marked incomplete, though the copy at home wasn't touched")
+	}
+	w.failOn("home/vaultwarden: compose up")
+	if err := w.svc.Move(home); err == nil {
+		t.Fatal("the move went through")
+	}
+	if _, err := os.Stat(mark); err != nil {
+		t.Errorf("the copy at home was being replaced, and isn't marked incomplete: %v", err)
+	}
+	w.failOn("nothing at all")
+	w.mustMove(home)
+	if _, err := os.Stat(mark); err == nil {
+		t.Error("still marked incomplete after the move home went through")
 	}
 }
 
@@ -368,6 +402,10 @@ func TestSourceGoneKeepsWhatItRestored(t *testing.T) {
 	}
 	if w.state().Apps["vaultwarden"].On != "nas" {
 		t.Errorf("recorded %+v, want it still on nas until the name leads home", w.state().Apps["vaultwarden"])
+	}
+	// What was restored is whole: the backups take it, though it still counts as away.
+	if _, serr := os.Stat(backup.IncompleteMark(w.repo, "vaultwarden")); serr == nil {
+		t.Error("the restored copy at home is marked incomplete")
 	}
 	w.pubFail = nil
 	w.mustMove(home)

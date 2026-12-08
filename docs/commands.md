@@ -11,8 +11,8 @@ the current folder. `hsctl <command> --help` prints the same information, and
 
 > [!NOTE]
 > Commands that must be root say so and print the `sudo` line to use: `install`,
-> `uninstall`, `backup run`, `backup verify`, `backup restore --into-volumes` and
-> `controlplane move`. The other backup commands are shown with `sudo` because a repository
+> `uninstall`, `backup run`, `backup verify`, `backup restore --into-volumes`,
+> `controlplane move` and `apps move`. The other backup commands are shown with `sudo` because a repository
 > on a local disk is written by root.
 
 ## The stack
@@ -74,7 +74,7 @@ Notes:
 
 | Command | What it does |
 |---|---|
-| `hsctl secrets show` | Print the generated logins, read from the `.env` files |
+| `hsctl secrets show` | Print the generated logins, read from the `.env` files, and the owner login of a NetBird control plane hsctl set up |
 | `hsctl secrets rotate-vw-admin` | Make a new Vaultwarden `/admin` token, store it hashed (Argon2), recreate the container |
 | `hsctl secrets set-ui-password [password]` | Set the dashboard's admin password (random if none is given) and restart the dashboard |
 
@@ -122,12 +122,12 @@ Guides: [Remote access](remote-access.md), [setting it up](remote-access-setup.m
 |---|---|
 | `hsctl controlplane` | Same as `controlplane status` |
 | `hsctl controlplane status` | Where the control plane runs, this server's VPN address, and whether its client is connected now |
-| `hsctl controlplane setup` | Set remote access up, or finish a setup that stopped half-way |
+| `hsctl controlplane setup` | Set remote access up, or finish a setup that stopped half-way. Until one has finished, another `--on` starts over at that place |
 | `sudo hsctl controlplane move` | Move the control plane to a VPS, to this server, or to a VPS at another provider |
-| `hsctl controlplane rollback` | Undo the last move: back to where the control plane was, as it was then |
-| `hsctl controlplane remove-old` | Delete the control plane's old place after a move |
+| `hsctl controlplane rollback` | Undo the last move: back to where the control plane was, as it was then. With `--unreachable`, without stopping it on a VPS that is down or gone |
+| `hsctl controlplane remove-old` | Delete the control plane's old place after a move or a rebuild. Once the control plane is NetBird Cloud's, its public DNS record goes too |
 | `hsctl controlplane up` | Start a control plane of your own where it runs |
-| `hsctl controlplane down` | Stop it. Its data is kept, and devices keep the tunnels they have |
+| `hsctl controlplane down` | Stop it. Its data is kept, and devices keep the direct tunnels they have (relayed ones drop) |
 
 | Flag | On | Meaning |
 |---|---|---|
@@ -142,6 +142,7 @@ Guides: [Remote access](remote-access.md), [setting it up](remote-access-setup.m
 | `--url` | `setup` | The management address of a control plane you don't run (default NetBird Cloud's) (`cloud`) |
 | `--rebuild` | `setup` | Switch between NetBird Cloud and your own control plane. Every device signs in again |
 | `--to` | `move` | Where to: `homeserver` or `vps` |
+| `--unreachable` | `rollback` | The VPS the control plane runs on can't be reached: go back to the kept copy without it. The VPS becomes the old place |
 | `--confirm` | `setup`, `move`, `rollback`, `remove-old` | The name to type for a step that deletes or replaces something |
 
 ### `hsctl infra`
@@ -156,7 +157,7 @@ configuration, as Terraform code in `infra/`.
 | `hsctl infra provider add <folder>` | Add a VPS provider of your own. See [VPS providers](../infra/providers/README.md) |
 | `hsctl infra provider remove <name>` | Remove a provider you added, and its stored keys |
 | `hsctl infra plan` | Preview what the current settings would change outside this server. Applies nothing |
-| `hsctl infra destroy {<provider>\|dns\|netbird}` | Tear down everything one part made. Asks for its name |
+| `hsctl infra destroy {<provider>\|dns\|netbird}` | Tear down everything one part made. Asks for its name. For `netbird`, hsctl's own login and the group people's devices are in stay, and the control plane has to be running. Deleting the VPS the control plane runs on is said before it asks, and refused while a copy from the last move is kept |
 
 | Flag | On | Meaning |
 |---|---|---|
@@ -210,9 +211,12 @@ and come back. The steps and what to expect: [Moving an app to another server](m
 | `--latest` | `apps move` | From a server: restore the newest snapshot there is, without fetching what changed on the server since |
 | `--source-gone` | `apps move` | The server the app runs on can't be reached: nothing is stopped or fetched there and no old copy is kept. Needs `--snapshot` or `--latest` |
 | `--unreachable` | `apps remove-old` | If the server with the old copy can't be reached, forget the copy instead. Nothing is deleted on that machine |
+| `--confirm APP` | `apps move` | Only when the move replaces an old copy that holds data no backup has (after a move away from a server with `--snapshot` or `--latest`). The move says so and asks |
 
 - A move stops the app where it runs, backs it up, restores that snapshot at the new place
-  and starts it there. If any step fails, the app is started again where it was.
+  and starts it there. If any step fails, or you press Ctrl-C, the app is started again
+  where it was and what was made at the new place is removed.
+- `hsctl updates` doesn't check or update an app on another server.
 - After a move away the app is reached at its VPN name only, also while this server is off.
   Its port is published on the other machine's `127.0.0.1` too, for `ssh -L`. Nothing is
   opened to the internet.

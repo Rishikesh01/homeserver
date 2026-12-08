@@ -336,3 +336,43 @@ func TestNoContainers(t *testing.T) {
 		}
 	}
 }
+
+// TestAwayAppsAreLeftAlone: the containers an app left here when it moved to another server are a
+// stopped copy. They aren't checked, an update never starts them, and the report says the app
+// isn't reached.
+func TestAwayAppsAreLeftAlone(t *testing.T) {
+	itest.NeedDocker(t)
+	repo := itest.Repo(t)
+	var out bytes.Buffer
+	dk := docker.New(repo.Root)
+	dk.Stdout, dk.Stderr = &out, &out
+	names := func() ([]string, error) {
+		return []string{"vaultwarden", "nextcloud-db", "nextcloud-app", "it-tools"}, nil
+	}
+	c := updates.New(repo, dk, registry.New(), names, nil)
+	c.Out = &out
+	if got := c.AwayNote(); len(got) != 0 {
+		t.Errorf("with every app here: %v", got)
+	}
+	c.Away = func() map[string]string { return map[string]string{"vaultwarden": "nas", "nextcloud": "vps"} }
+	sts, err := c.Check(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sts) != 1 || sts[0].Container != "it-tools" {
+		t.Errorf("checked %+v, want only the app that is here", sts)
+	}
+	if err := c.Run(nil, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"- nextcloud runs on vps and is not checked or updated from here", "sudo hsctl apps move vaultwarden --to homeserver"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, out.String())
+		}
+	}
+	for _, name := range []string{"vaultwarden", "nextcloud-app"} {
+		if err := c.Run([]string{name}, true); err == nil || !strings.Contains(err.Error(), "it can't be updated from here") {
+			t.Errorf("Run --apply %s = %v", name, err)
+		}
+	}
+}
