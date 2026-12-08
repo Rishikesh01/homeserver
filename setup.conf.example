@@ -14,7 +14,7 @@
 # Timezone, e.g. Europe/Brussels or Asia/Kolkata. Autodetected if unset.
 #TZ_VAL=Etc/UTC
 
-# Contact email, only used if you ever switch to a real domain + Let's Encrypt.
+# Contact email for Let's Encrypt's expiry notices, used by VPN mode's public certificates.
 #ACME_EMAIL=you@example.com
 
 # The apps aren't published on the LAN — Caddy reaches them by container name over the shared
@@ -33,3 +33,27 @@ VW_SIGNUPS_ALLOWED=true
 # Apps switched off, comma-separated, e.g. pihole,stirling (their data is kept). Pi-hole is
 # opt-in per device either way: nothing on your network uses it until you point a device at it.
 DISABLED_APPS=
+
+# VPN mode: every app also gets its own name under APP_DOMAIN (vault.home.example.com, …), reachable
+# over NetBird only and with a publicly trusted certificate; LAN access stays as it is. It needs a
+# DNS provider API token too, which isn't a setting — see docs/configuration.md (VPN mode).
+#VPN=false
+#APP_DOMAIN=home.example.com
+#DNS_PROVIDER=cloudflare
+#VPN_RANGE=100.64.0.0/10
+
+# Remote access: where NetBird's control plane runs (homeserver, vps or cloud; empty = not set up).
+# Normally written by the dashboard's Remote access page or `hsctl controlplane setup` — see
+# docs/remote-access.md. The tokens it needs aren't settings: `hsctl infra token`.
+#CONTROL_PLANE=
+# A control plane of your own (homeserver or vps): its public name, the one name in public DNS, and
+# the DNS zone that holds it.
+#NETBIRD_DOMAIN=netbird.example.com
+#DNS_ZONE=example.com
+# The VPS it runs on (vps): the provider (aws, digitalocean, or one you added: hsctl infra
+# providers), one of its regions, and the plan (empty: the provider's default).
+#VPS_PROVIDER=aws
+#VPS_REGION=eu-central-1
+#VPS_PLAN=
+# The management address of a control plane you don't run (cloud).
+#NETBIRD_URL=https://api.netbird.io

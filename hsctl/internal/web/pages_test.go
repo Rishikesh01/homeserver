@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Rishikesh01/homeserver/hsctl/internal/config"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/itest"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
 )
@@ -31,6 +32,9 @@ func TestPages(t *testing.T) {
 		{"/admin/devices", 200, []string{"<title>Drives</title>", "/mnt"}},
 		{"/admin/terminal", 200, []string{"<title>Terminal</title>", "/admin/assets/xterm.js"}},
 		{"/admin/backup", 200, []string{"<title>Backups</title>", repo.Path("backups", "restic"), "Backup password", "Nightly backups"}},
+		{"/admin/live", 200, []string{"% busy", "GiB", "Services"}},
+		{"/admin/remote/live", 200, []string{"Remote access needs attention", "not joined"}},
+		{"/admin/remote", 200, []string{"<title>Remote access</title>", "Set up remote access", "10.0.0.5"}},
 		{"/admin/backup/restore", 200, []string{"<title>Restore</title>", "RESTORE"}},
 		{"/admin/backup/restore/progress?id=abc", 200, []string{"<title>Restoring…</title>", "abc"}},
 		{"/admin/assets/xterm.js", 200, []string{"Terminal"}},
@@ -62,6 +66,36 @@ func TestPages(t *testing.T) {
 	_, body = d.get("/")
 	if strings.Contains(body, "https://10.0.0.5:8444") {
 		t.Error("the switched-off Nextcloud still has a tile")
+	}
+	// In VPN mode the tiles link the way the page was reached: over the VPN to the apps' VPN names,
+	// on the LAN to their LAN addresses.
+	store := config.NewStore(repo, config.LocalHost{})
+	c := store.Loaded()
+	c.VPN, c.AppDomain = true, "home.example.com"
+	if err := store.Save(c); err != nil {
+		t.Fatal(err)
+	}
+	vpnPage := map[string]string{"Host": "dash.home.example.com", "X-Forwarded-Proto": "https"}
+	for _, tc := range []struct {
+		name      string
+		hdr       map[string]string
+		want, not string
+	}{
+		{"over the VPN", vpnPage, "https://vault.home.example.com", "https://10.0.0.5:8443"},
+		{"on the LAN", nil, "https://10.0.0.5:8443", "https://vault.home.example.com"},
+	} {
+		_, body := d.do("GET", "/", nil, tc.hdr)
+		if !strings.Contains(body, tc.want) || strings.Contains(body, tc.not) {
+			t.Errorf("home page %s: want %s, not %s", tc.name, tc.want, tc.not)
+		}
+	}
+	// An app that was moved to another server is reached at its VPN name only, so its tile leads
+	// there from the LAN too; the others keep their LAN addresses.
+	itest.WriteFile(t, repo.Root, "infra/state/apps.json", `{"apps":{"vaultwarden":{"on":"nas"}}}`)
+	_, body = d.get("/")
+	if !strings.Contains(body, "https://vault.home.example.com") || strings.Contains(body, "https://10.0.0.5:8443") ||
+		!strings.Contains(body, "https://10.0.0.5:8447") {
+		t.Error("on the LAN, the tile of an app on another server must lead to its VPN name, and only that one")
 	}
 }
 

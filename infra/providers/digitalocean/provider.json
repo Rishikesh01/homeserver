@@ -1,0 +1,108 @@
+{
+  "name": "DigitalOcean",
+  "summary": "A Droplet with a reserved IP and a cloud firewall. 2 TB of data transfer included.",
+  "cost": "About $12 a month",
+  "keys_help": "In DigitalOcean's control panel, under API → Tokens, generate a personal access token with a custom scope: droplet, reserved_ip, firewall, ssh_key and tag (create, read, update, delete).",
+  "keys": [
+    {
+      "env": "DIGITALOCEAN_TOKEN",
+      "label": "Personal access token",
+      "hint": "dop_v1_…",
+      "pattern": "^dop_v1_[a-f0-9]{64}$"
+    }
+  ],
+  "regions": [
+    {
+      "id": "fra1",
+      "name": "Frankfurt"
+    },
+    {
+      "id": "ams3",
+      "name": "Amsterdam"
+    },
+    {
+      "id": "lon1",
+      "name": "London"
+    },
+    {
+      "id": "nyc1",
+      "name": "New York 1"
+    },
+    {
+      "id": "nyc3",
+      "name": "New York 3"
+    },
+    {
+      "id": "sfo3",
+      "name": "San Francisco"
+    },
+    {
+      "id": "tor1",
+      "name": "Toronto"
+    },
+    {
+      "id": "blr1",
+      "name": "Bangalore"
+    },
+    {
+      "id": "sgp1",
+      "name": "Singapore"
+    },
+    {
+      "id": "syd1",
+      "name": "Sydney"
+    }
+  ],
+  "plans": [
+    {
+      "id": "s-1vcpu-2gb",
+      "name": "1 vCPU, 2 GB memory, 2 TB transfer — about $12 a month"
+    },
+    {
+      "id": "s-2vcpu-2gb",
+      "name": "2 vCPU, 2 GB memory, 3 TB transfer — about $18 a month"
+    },
+    {
+      "id": "s-2vcpu-4gb",
+      "name": "2 vCPU, 4 GB memory, 4 TB transfer — about $24 a month"
+    }
+  ],
+  "default_plan": "s-1vcpu-2gb",
+  "live": {
+    "regions": {
+      "url": "https://api.digitalocean.com/v2/regions?per_page=200",
+      "auth": {
+        "type": "bearer",
+        "token": "DIGITALOCEAN_TOKEN"
+      },
+      "items": "regions",
+      "id": "slug",
+      "name": "{name}",
+      "where": {
+        "available": true
+      }
+    },
+    "plans": {
+      "url": "https://api.digitalocean.com/v2/sizes?per_page=200",
+      "auth": {
+        "type": "bearer",
+        "token": "DIGITALOCEAN_TOKEN"
+      },
+      "items": "sizes",
+      "id": "slug",
+      "name": "{vcpus} vCPU, {memory} MB memory, {disk} GB disk — ${price_monthly} a month",
+      "where": {
+        "available": true
+      }
+    }
+  },
+  "server": "digitalocean_droplet",
+  "resources": {
+    "digitalocean_droplet": "Droplet",
+    "digitalocean_reserved_ip": "reserved IP",
+    "digitalocean_reserved_ip_assignment": "reserved IP's assignment",
+    "digitalocean_ssh_key": "SSH key",
+    "digitalocean_firewall": "firewall",
+    "digitalocean_tag": "tag"
+  }
+}

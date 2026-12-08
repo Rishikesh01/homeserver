@@ -15,8 +15,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/Rishikesh01/homeserver/hsctl/internal/access"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/backup"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/catalog"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/config"
@@ -26,7 +28,9 @@ import (
 	"github.com/Rishikesh01/homeserver/hsctl/internal/jobs"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/oplock"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/provider"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/provision"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/relocate"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/restic"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/secret"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/stack"
@@ -127,8 +131,39 @@ type Privileged interface {
 	Command(name string, args ...string) *exec.Cmd
 }
 
+// Access is remote access as its page shows and changes it.
+type Access interface {
+	Overview() access.Overview
+	Where() string
+	OldName() string
+	HasToken(t access.Token) bool
+	SetToken(t access.Token, value string) error
+	SetProviderKeys(id string, vals map[string]string) error
+	AddProvider(id string, files map[string][]byte, replace bool) (provider.Provider, error)
+	RemoveProvider(id string) error
+	RefreshProviders(maxAge time.Duration) error
+}
+
+// Mover is where the apps run and the machines they can be moved to, as the Apps page shows
+// them. Moving itself is done by hsctl, as a job.
+type Mover interface {
+	// Where lists every app with the place it runs and the place its old copy is kept.
+	Where() []relocate.Placement
+	// Servers are the machines apps can be moved to, with what is on each.
+	Servers() []relocate.ServerStatus
+	// VPSHost is the control plane's VPS while an app can be moved to it, else "".
+	VPSHost() string
+	// Snapshots are the snapshots a move can restore, oldest first.
+	Snapshots() ([]backup.Snapshot, error)
+	// OldCopy says what deleting an app's old copy removes and the word that confirms it; want
+	// is "" when the app has none.
+	OldCopy(app string) (want string, losses []string)
+}
+
 // Deps are the services the dashboard drives.
 type Deps struct {
+	Access    Access
+	Move      Mover
 	Settings  Settings
 	Provision Provisioner
 	Stack     Stack
@@ -153,6 +188,8 @@ type Server struct {
 
 	mu       sync.Mutex
 	sessions map[string]time.Time // token -> expiry
+
+	listing atomic.Bool // the providers' regions and plans are being asked for
 
 	// Login throttling (see loginBlocked): failures per client and per connection peer, plus a
 	// lock so password checks run one at a time.
@@ -195,6 +232,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/job", s.requireAuth(s.handleJob))
 	mux.HandleFunc("/admin/apps", s.requireAuth(s.handleApps))
 	mux.HandleFunc("/admin/apps/toggle", s.requireAuth(s.handleAppsToggle))
+	mux.HandleFunc("/admin/apps/move", s.requireAuth(s.handleAppsMove))
+	mux.HandleFunc("/admin/apps/remove-old", s.requireAuth(s.handleAppsRemoveOld))
+	mux.HandleFunc("/admin/apps/token", s.requireAuth(s.handleAppsToken))
+	mux.HandleFunc("/admin/apps/server/add", s.requireAuth(s.handleServerAdd))
+	mux.HandleFunc("/admin/apps/server/check", s.requireAuth(s.handleServerCheck))
+	mux.HandleFunc("/admin/apps/server/remove", s.requireAuth(s.handleServerRemove))
 	mux.HandleFunc("/admin/updates", s.requireAuth(s.handleUpdatesPage))
 	mux.HandleFunc("/admin/updates/check", s.requireAuth(s.handleUpdatesCheck))
 	mux.HandleFunc("/admin/updates/apply", s.requireAuth(s.handleUpdatesApply))
@@ -205,6 +248,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/terminal", s.requireAuth(s.handleTerminalPage))
 	mux.HandleFunc("/admin/terminal/ws", s.requireAuth(s.handleTerminalWS))
 	mux.HandleFunc("/admin/assets/", s.requireAuth(s.handleAsset))
+	mux.HandleFunc("/admin/live", s.requireAuth(s.handleAdminLive))
+	mux.HandleFunc("/admin/remote", s.requireAuth(s.handleRemote))
+	mux.HandleFunc("/admin/remote/live", s.requireAuth(s.handleRemoteLive))
+	mux.HandleFunc("/admin/remote/token", s.requireAuth(s.handleRemoteToken))
+	mux.HandleFunc("/admin/remote/setup", s.requireAuth(s.handleRemoteSetup))
+	mux.HandleFunc("/admin/remote/provider/add", s.requireAuth(s.handleRemoteProviderAdd))
+	mux.HandleFunc("/admin/remote/provider/remove", s.requireAuth(s.handleRemoteProviderRemove))
+	mux.HandleFunc("/admin/remote/move", s.requireAuth(s.handleRemoteMove))
+	mux.HandleFunc("/admin/remote/remove-old", s.requireAuth(s.handleRemoteRemoveOld))
 	mux.HandleFunc("/admin/backup", s.requireAuth(s.handleBackup))
 	mux.HandleFunc("/admin/backup/config", s.requireAuth(s.handleBackupConfig))
 	mux.HandleFunc("/admin/backup/password", s.requireAuth(s.handleBackupPassword))
@@ -569,6 +621,14 @@ func safeNext(next string) string {
 	return next
 }
 
+// hostOnly is a Host header without its port.
+func hostOnly(hostport string) string {
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		return h
+	}
+	return hostport
+}
+
 // isHTTPS reports whether the browser reached us over TLS, so we only flag the cookie
 // Secure then. Caddy terminates TLS and proxies in plain HTTP, so trust its forwarded
 // header; direct http://host:port access (no TLS) keeps the cookie usable.
@@ -595,12 +655,24 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c := s.Settings.Loaded()
+	// The tiles link the way this page was reached, which is the way that works from this device:
+	// to the apps' VPN names when it came over the VPN, to their LAN addresses otherwise.
+	overVPN := c.VPN && strings.EqualFold(hostOnly(r.Host), "dash."+c.AppDomain)
+	// An app that was moved to another server is only reached at its VPN name, from anywhere.
+	away := map[string]bool{}
+	for _, a := range s.Stack.Apps(false) {
+		away[a.Dir] = a.Away != ""
+	}
 	var links []serviceLink
 	for _, svc := range catalog.Load(s.Repo.Path(paths.Services)) {
 		if svc.Dir != "" && c.IsDisabled(svc.Dir) {
 			continue
 		}
-		links = append(links, serviceLink{svc.Name, svc.Icon, svc.Desc, svc.URL(c.ServerIP)})
+		u := svc.URL(c.ServerIP)
+		if overVPN || (c.VPN && away[svc.Dir]) {
+			u = svc.DomainURL(c.AppDomain)
+		}
+		links = append(links, serviceLink{svc.Name, svc.Icon, svc.Desc, u})
 	}
 	render(w, homeTmpl, homeData{Cfg: c, Services: links})
 }
@@ -636,8 +708,8 @@ type adminData struct {
 	JobID      string // the dashboard job to follow, if one is running
 }
 
-func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
-	d := adminData{Cfg: s.Settings.Loaded(), Flash: takeFlash(w, r), Backup: s.Backup.Freshness(), SetupDone: s.Provision.Configured()}
+func (s *Server) adminData() adminData {
+	d := adminData{Cfg: s.Settings.Loaded(), Backup: s.Backup.Freshness(), SetupDone: s.Provision.Configured()}
 	d.Busy, d.JobID = s.busyNote()
 	// gatherSysStats blocks ~300ms for its CPU sample, so overlap it with docker ps.
 	sysCh := make(chan sysinfo.Stats, 1)
@@ -651,7 +723,20 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 	}
 	d.Containers = st
 	d.Sys = <-sysCh
+	return d
+}
+
+func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
+	d := s.adminData()
+	d.Flash = takeFlash(w, r)
 	render(w, adminTmpl, d)
+}
+
+// handleAdminLive renders the Overview's meters and services again: the page asks for it every
+// few seconds, so they show the server as it is now.
+func (s *Server) handleAdminLive(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	render(w, adminLiveTmpl, s.adminData())
 }
 
 // handleAction powers the machine off. Start/Stop/Restart on the admin page are Command Center
@@ -1049,7 +1134,11 @@ func serveCert(w http.ResponseWriter, b []byte) {
 }
 
 var tmplFuncs = template.FuncMap{
-	"css": func() template.CSS { return template.CSS(cssText) },
+	"css":   func() template.CSS { return template.CSS(cssText) },
+	"head":  pageHead,
+	"shell": pageShell,
+	"top":   pageTop,
+	"foot":  pageFoot,
 	// meterClass colours a usage bar by how full it is: green, amber from 70%, red from 90%.
 	"meterClass": func(pct int) string {
 		switch {

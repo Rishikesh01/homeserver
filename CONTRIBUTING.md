@@ -5,15 +5,17 @@ contributions are focused ones: a bug fix, a service worth adding, a doc that wa
 
 ## Scope
 
-Homeserver is deliberately **LAN-only, single-machine, and boring**. Things that fit:
+Homeserver is deliberately **home-first, small, and boring**: one machine on a home network,
+with an optional private VPN to reach it from outside and, if you want, one more server for
+the VPN's control plane or an app. Things that fit:
 
 - fixes and hardening for the existing services,
 - new self-hosted apps that follow the [existing pattern](docs/adding-an-app.md),
 - making the dashboard clearer for non-technical users,
 - anything that makes backups more trustworthy.
 
-Things that don't: multi-node orchestration and cloud control planes. If you want one of
-those, this probably isn't the base to build on.
+Things that don't: exposing apps to the internet, clusters and multi-node orchestration. If
+you want one of those, this probably isn't the base to build on.
 
 ## Getting set up
 
@@ -74,9 +76,14 @@ commands. The work is in `hsctl/internal/`, one package per service, each a stru
 | `layout`, `catalog`, `stack` | the stack's shape; the home page's tiles; starting, stopping and switching apps |
 | `images`, `updates` | platform checks of the pins; checking for and applying newer images |
 | `oplock`, `jobs` | the operation lock every state-changing command takes; the dashboard's background jobs |
+| `interrupt` | what is put right before hsctl exits on Ctrl-C or a closed terminal: an app it stopped on purpose, a plaintext copy in a scratch folder |
 | `backup` | backups, restores, the off-site replica and the self-test |
 | `devices`, `sysinfo` | the Drives page; system health |
 | `install`, `secrets` | the systemd units and uninstall; the logins |
+| `vpn` | VPN mode: serving the apps' names from Caddy, and checking their certificates and public DNS |
+| `access`, `controlplane`, `remote` | remote access as a whole (setup, moving the control plane); the control plane's bundle; the machines it runs on (this server, a VPS over SSH) |
+| `infra`, `provider` | running the Terraform code in `infra/`; reading the VPS providers under `infra/providers/` |
+| `relocate` | moving an app to another server and back: the registered servers, where each app runs, the move and its undo |
 | `web` | the dashboard |
 | `itest` | test helpers |
 
@@ -92,6 +99,20 @@ make sandbox-down       # stop and clean up
 Nothing the sandbox does can reach your real Docker, containers, or volumes. See
 [sandbox/README.md](sandbox/README.md).
 
+If you changed remote access or moving apps — `hsctl controlplane`, `hsctl apps move`, the
+Terraform roots, `caddy/vpn.caddy`, the control plane's or the NetBird client's compose files —
+**run the end-to-end rig**: a pretend homeserver, VPS, second server and phone on your machine,
+with stand-ins for Cloudflare, Let's Encrypt and AWS, in which hsctl does all of it for real.
+
+```bash
+make e2e                      # build the rig and run every scenario (about a quarter of an hour)
+make e2e SCENARIO=move-app    # one scenario
+make e2e-down                 # stop it (make e2e-purge also removes the images it downloaded)
+```
+
+It needs only Docker, Go and make, and no account anywhere. See [e2e/README.md](e2e/README.md).
+CI runs it for pull requests that touch those parts.
+
 ## Conventions
 
 - **Comments explain *why*.** The existing code is heavy on rationale — when a line exists
@@ -101,8 +122,11 @@ Nothing the sandbox does can reach your real Docker, containers, or volumes. See
 - **Pin image versions** in compose files; don't use `:latest`.
 - **Never commit secrets.** `.env`, `setup.conf`, `.restic-password`, `.backup-env` and
   friends are git-ignored — only the `*.example` templates are tracked.
-- **Docs live with the change.** If you add a flag or a config key, update
-  [docs/configuration.md](docs/configuration.md) in the same PR.
+- **Docs live with the change.** If you add a config key, update
+  [docs/configuration.md](docs/configuration.md) in the same PR; for a command or a flag,
+  [docs/commands.md](docs/commands.md), which must match `hsctl --help`.
+- **One home for each fact.** The docs are organised by task ([docs/README.md](docs/README.md)).
+  Before adding a paragraph, check whether another page already says it, and link there instead.
 
 ### A note on `ONBOARDING.md`
 
@@ -111,7 +135,10 @@ page at `/help`. Two consequences:
 
 - it must stay at the repo root,
 - the literal token `SERVER_IP` in it is a placeholder that gets substituted with the real IP —
-  don't "fix" it to an actual address.
+  don't "fix" it to an actual address,
+- it is rendered by goldmark with GitHub-flavoured tables, not by GitHub: Mermaid diagrams and
+  `> [!NOTE]` alert blocks don't render there, and relative links to other files in the repo
+  lead nowhere. Keep it one self-contained page.
 
 ## Releases
 

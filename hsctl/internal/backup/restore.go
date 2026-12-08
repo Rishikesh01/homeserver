@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -79,14 +81,18 @@ func (s *Service) Restore(o RestoreOptions) error {
 
 	if o.IntoVolumes {
 		if !o.Yes {
-			fmt.Fprintln(s.Out, "\n--into-volumes will STOP the stack, WIPE each data volume, and overwrite it")
+			fmt.Fprintln(s.Out, "\n--into-volumes will STOP the stack, WIPE each data volume on this server, and overwrite it")
 			fmt.Fprintln(s.Out, "with the snapshot's contents (Vaultwarden from its staged copy), then start the stack.")
+			s.sayAway(snap, false)
 			if !s.Ask.CanAsk() || !s.Ask.YesNo("Proceed with this destructive restore?", false) {
 				fmt.Fprintln(s.Out, "aborted — the snapshot is still extracted at", target)
 				return nil
 			}
 		}
 		err := s.IntoVolumes(target)
+		if err == nil {
+			s.sayAway(snap, true)
+		}
 		// The extraction holds plaintext copies of every secret and database; whether the put-back
 		// worked or not, the snapshot still has it all, so the copy goes. (A --target you chose is
 		// yours to keep.)
@@ -145,6 +151,7 @@ type Plan struct {
 	Volumes   []string // volume names with a _data dir to put back
 	VWInLoop  bool     // the Vaultwarden volume is among them
 	VWStaging string   // the staged Vaultwarden DB fileset, "" when the snapshot has none
+	NBStaging string   // the staged databases of NetBird's control plane, "" when the snapshot has none
 	NCDump    string   // a complete Nextcloud database dump, "" if the snapshot has none
 	NCVolume  string   // which Nextcloud database volume the snapshot holds, "" if none
 }
@@ -171,6 +178,9 @@ func PlanRestore(target string) (Plan, error) {
 		if d := filepath.Join(staging, "vaultwarden"); fsutil.Exists(d) {
 			p.VWStaging = d
 		}
+		if d := filepath.Join(staging, NetBirdStaging); fsutil.Exists(d) {
+			p.NBStaging = d
+		}
 		// An older hsctl could leave a truncated dump behind; only a complete one is trusted.
 		if d := filepath.Join(staging, NextcloudDumpFile); DumpComplete(d) {
 			p.NCDump = d
@@ -187,8 +197,8 @@ func PlanRestore(target string) (Plan, error) {
 		// longer runs, in a format Postgres 18 can't open. Putting it back would report success
 		// and leave Nextcloud on an empty database.
 		return p, fmt.Errorf("the snapshot's Nextcloud database is in the old %s volume (Postgres before 18), "+
-			"which this stack no longer uses — restore it by hand: see docs/backup-restore.md "+
-			"(Manual restore); nothing was changed", p.NCVolume)
+			"which this stack no longer uses — restore it by hand: see docs/restore.md "+
+			"(Restore by hand); nothing was changed", p.NCVolume)
 	}
 	if len(p.Volumes) == 0 && p.VWStaging == "" {
 		return p, fmt.Errorf("the snapshot holds no volume data under %s — nothing was changed", p.VolsRoot)
@@ -264,9 +274,65 @@ func (s *Service) IntoVolumes(target string) (err error) {
 		_ = s.Stack.StartProxy()
 	}()
 
+	if done, err = s.Put(plan, s.Here()); err != nil {
+		return err
+	}
+	restoredAll = true
+	// Nextcloud on another server: its database was rebuilt in the copy here, and that started
+	// Postgres. Nothing of an away app runs on this box — the next fetch empties that volume.
+	if s.Away()[layout.NextcloudFolder] != "" {
+		_, _ = combined(s.Here(), layout.NextcloudFolder, "compose", "stop", layout.NextcloudDBSvc)
+	}
+	// An away app's copy here that a fetch had left incomplete is whole again, if the snapshot
+	// held it.
+	for _, app := range layout.Apps() {
+		if len(AppVolumes(done, app)) > 0 {
+			_ = os.Remove(IncompleteMark(s.Repo, app))
+		}
+	}
+	fmt.Fprintf(s.Out, "\nrestored %d volume(s). starting the stack...\n\n== starting the stack ==\n", len(done))
+	return s.Stack.Up()
+}
+
+// sayAway says what a put-back on this server doesn't reach: the apps that run on another one.
+// Only their stopped copies here are rolled back, and the next backup overwrites those with the
+// apps' data from their servers. done: the put-back is through.
+func (s *Service) sayAway(snap string, done bool) {
+	away := s.Away()
+	if len(away) == 0 {
+		return
+	}
+	apps := make([]string, 0, len(away))
+	for app := range away {
+		apps = append(apps, app)
+	}
+	sort.Strings(apps)
+	which := "--snapshot " + snap
+	if snap == "latest" {
+		which = "--latest"
+	}
+	verb := "is NOT rolled back by this"
+	if done {
+		verb = "was NOT rolled back"
+	}
+	fmt.Fprintln(s.Out)
+	for _, app := range apps {
+		fmt.Fprintf(s.Out, "!! %s runs on %s and %s: it keeps running there with the data it has. Only its stopped copy on this\n"+
+			"   server is replaced, and the next backup overwrites that copy with the app's data from %s.\n"+
+			"   To roll %s back to this snapshot as well, bring it here from it: sudo hsctl apps move %s --to homeserver %s\n",
+			app, away[app], verb, away[app], app, app, which)
+	}
+}
+
+// Put writes the data a plan describes into the volumes at to, and returns the volumes it
+// finished. Whatever uses those volumes there must be stopped. It is the whole of a put-back but
+// the stopping and starting around it: every volume wiped and filled from the snapshot,
+// Vaultwarden's database laid over its volume, and Nextcloud's rebuilt from its dump (which
+// leaves Nextcloud's Postgres running at to).
+func (s *Service) Put(plan Plan, to Place) (done []string, err error) {
 	for _, name := range plan.Volumes {
-		if err := s.restoreVolume(name, filepath.Join(plan.VolsRoot, name, "_data")); err != nil {
-			return fmt.Errorf("restore volume %s: %w", name, err)
+		if err := to.PutVolume(name, filepath.Join(plan.VolsRoot, name, "_data")); err != nil {
+			return done, fmt.Errorf("restore volume %s: %w", name, err)
 		}
 		done = append(done, name)
 	}
@@ -278,59 +344,76 @@ func (s *Service) IntoVolumes(target string) (err error) {
 	// With no staged copy, Vaultwarden was down at backup time and its DB is in the volume itself.
 	switch {
 	case plan.VWInLoop && plan.VWStaging != "" && fsutil.Exists(filepath.Join(plan.VWStaging, "db.sqlite3")):
-		mp, err := s.Docker.VolumeMountpoint(layout.VaultwardenVolume)
-		if err != nil {
-			return fmt.Errorf("cannot overlay the Vaultwarden DB: %w", err)
-		}
-		// Overlay the whole staged fileset (main + -wal + -shm) so SQLite replays any WAL, owned like
-		// the volume it lands in (the staged copy belongs to the admin, not the container).
-		vuid, vgid, ok := fsutil.OwnerOf(mp)
+		// Overlay the whole staged fileset (main + -wal + -shm) so SQLite replays any WAL.
+		var files []string
 		for _, suf := range dbFilesetSuffixes {
-			f := filepath.Join(plan.VWStaging, "db.sqlite3"+suf)
-			if !fsutil.Exists(f) {
-				continue
+			if f := filepath.Join(plan.VWStaging, "db.sqlite3"+suf); fsutil.Exists(f) {
+				files = append(files, f)
 			}
-			dst := filepath.Join(mp, "db.sqlite3"+suf)
-			if err := fsutil.CopyFile(f, dst, s.Err); err != nil {
-				return fmt.Errorf("overlay vaultwarden db.sqlite3%s: %w", suf, err)
-			}
-			if ok {
-				_ = os.Lchown(dst, vuid, vgid)
-			}
+		}
+		if err := to.Overlay(layout.VaultwardenVolume, files); err != nil {
+			return done, fmt.Errorf("cannot overlay the Vaultwarden DB: %w", err)
 		}
 		fmt.Fprintln(s.Out, "  restored vaultwarden SQLite fileset (db.sqlite3 + WAL)")
 	case !plan.VWInLoop && plan.VWStaging != "":
 		// Older snapshot: staging holds the entire volume.
-		if err := s.restoreVolume(layout.VaultwardenVolume, plan.VWStaging); err != nil {
-			return fmt.Errorf("restore vaultwarden (legacy staging layout): %w", err)
+		if err := to.PutVolume(layout.VaultwardenVolume, plan.VWStaging); err != nil {
+			return done, fmt.Errorf("restore vaultwarden (legacy staging layout): %w", err)
 		}
 		done = append(done, layout.VaultwardenVolume)
+	}
+
+	// NetBird's control plane: its databases were copied while it was stopped, and left out of the
+	// volume in the snapshot.
+	if plan.NBStaging != "" && slices.Contains(plan.Volumes, layout.NetBirdVolume) {
+		files, _ := filepath.Glob(filepath.Join(plan.NBStaging, "*"))
+		if err := to.Overlay(layout.NetBirdVolume, files); err != nil {
+			return done, fmt.Errorf("cannot put back the control plane's databases: %w", err)
+		}
+		fmt.Fprintln(s.Out, "  restored the control plane's databases")
 	}
 
 	// Rebuild Nextcloud's database from the consistent dump (the raw volume was copied live) — only
 	// into the volume the compose file actually runs on.
 	if plan.NCDump != "" && plan.NCVolume == layout.NextcloudDBVolumes[0] {
 		fmt.Fprintln(s.Out, "\n== nextcloud database ==")
-		if err := s.restoreNextcloudDB(plan.NCDump, plan.NCVolume, filepath.Join(plan.VolsRoot, plan.NCVolume, "_data")); err != nil {
-			return err
+		if err := s.restoreNextcloudDB(to, plan.NCDump, plan.NCVolume, filepath.Join(plan.VolsRoot, plan.NCVolume, "_data")); err != nil {
+			return done, err
 		}
 	}
-
-	restoredAll = true
-	fmt.Fprintf(s.Out, "\nrestored %d volume(s). starting the stack...\n\n== starting the stack ==\n", len(done))
-	return s.Stack.Up()
+	return done, nil
 }
 
-// listOrNone joins names for a message, or says "none".
-func listOrNone(names []string) string {
-	if len(names) == 0 {
-		return "none"
-	}
-	return strings.Join(names, ", ")
+// Place is where a snapshot's data is put back: this box's Docker (Here), or another machine an
+// app is moved to. The put-back itself (Put) is the same on both.
+type Place interface {
+	// Docker runs `docker <args>` in the compose folder dir there ("" for no folder in particular).
+	Docker(dir string, stdin io.Reader, stdout, stderr io.Writer, args ...string) error
+	// EnsureNetwork creates the Docker network there unless it exists.
+	EnsureNetwork(name string) error
+	// PutVolume makes sure the volume exists, empties it, and copies the contents of the folder
+	// src (on this box) into it, owners and modes kept.
+	PutVolume(name, src string) error
+	// Overlay copies files (on this box) into the volume's top folder, owned like the volume.
+	Overlay(volume string, files []string) error
 }
 
-// restoreVolume makes sure the named volume exists, wipes it, and copies src/. into it.
-func (s *Service) restoreVolume(name, src string) error {
+// Here is this box as the place a snapshot is put back.
+func (s *Service) Here() Place { return here{s} }
+
+type here struct{ s *Service }
+
+func (h here) Docker(dir string, stdin io.Reader, stdout, stderr io.Writer, args ...string) error {
+	c := h.s.Docker.Command(h.s.Repo.Path(dir), args...)
+	c.Stdin, c.Stdout, c.Stderr = stdin, stdout, stderr
+	return c.Run()
+}
+
+func (h here) EnsureNetwork(name string) error { return h.s.Docker.EnsureNetwork(name) }
+
+// PutVolume makes sure the named volume exists, wipes it, and copies src/. into it.
+func (h here) PutVolume(name, src string) error {
+	s := h.s
 	if _, err := s.Docker.Output(s.Repo.Root, "volume", "create", name); err != nil { // no-op if it already exists
 		return fmt.Errorf("create volume: %w", err)
 	}
@@ -348,6 +431,34 @@ func (s *Service) restoreVolume(name, src string) error {
 	return nil
 }
 
+// Overlay copies files into the volume, owned like the volume they land in (a staged copy belongs
+// to the admin, not the container).
+func (h here) Overlay(volume string, files []string) error {
+	mp, err := h.s.Docker.VolumeMountpoint(volume)
+	if err != nil {
+		return err
+	}
+	uid, gid, ok := fsutil.OwnerOf(mp)
+	for _, f := range files {
+		dst := filepath.Join(mp, filepath.Base(f))
+		if err := fsutil.CopyFile(f, dst, h.s.Err); err != nil {
+			return fmt.Errorf("overlay %s: %w", filepath.Base(f), err)
+		}
+		if ok {
+			_ = os.Lchown(dst, uid, gid)
+		}
+	}
+	return nil
+}
+
+// listOrNone joins names for a message, or says "none".
+func listOrNone(names []string) string {
+	if len(names) == 0 {
+		return "none"
+	}
+	return strings.Join(names, ", ")
+}
+
 // restoreNextcloudDB rebuilds Nextcloud's database from the snapshot's consistent dump, on top of
 // the just-restored raw volume (which supplies the roles and the password Nextcloud's config.php
 // expects). The raw volume was copied while Postgres ran, so its tables aren't guaranteed
@@ -355,15 +466,15 @@ func (s *Service) restoreVolume(name, src string) error {
 // from the dump, and the rest of the stack starts afterwards. If anything goes wrong, the raw
 // volume is put back as it was in the snapshot and the restore carries on with that; only if that
 // fails too — the database volume left wiped or half-imported — is it an error.
-func (s *Service) restoreNextcloudDB(dump, volume, rawVolume string) error {
-	why, cause := s.rebuildNextcloudDB(dump)
+func (s *Service) restoreNextcloudDB(to Place, dump, volume, rawVolume string) error {
+	why, cause := s.rebuildNextcloudDB(to, dump)
 	if cause == nil {
 		fmt.Fprintln(s.Out, "  rebuilt the nextcloud database from its consistent dump")
 		return nil
 	}
 	fmt.Fprintf(s.Err, "  nextcloud db: couldn't rebuild from the dump (%s: %v) — using the raw volume copy instead\n", why, cause)
-	_, _ = s.Docker.Combined(s.Repo.Path(layout.NextcloudFolder), "compose", "stop", layout.NextcloudDBSvc)
-	if err := s.restoreVolume(volume, rawVolume); err != nil {
+	_, _ = combined(to, layout.NextcloudFolder, "compose", "stop", layout.NextcloudDBSvc)
+	if err := to.PutVolume(volume, rawVolume); err != nil {
 		return fmt.Errorf("nextcloud database: rebuilding it from the dump failed (%s: %v), and putting the "+
 			"snapshot's raw database volume back failed too: %w", why, cause, err)
 	}
@@ -371,25 +482,32 @@ func (s *Service) restoreNextcloudDB(dump, volume, rawVolume string) error {
 	return nil
 }
 
+// combined runs a docker command at a place and returns everything it printed.
+func combined(to Place, dir string, args ...string) (string, error) {
+	var out bytes.Buffer
+	err := to.Docker(dir, nil, &out, &out, args...)
+	return out.String(), err
+}
+
 // rebuildNextcloudDB starts Postgres alone, drops Nextcloud's database and imports the dump. On
 // failure it says which step failed and why.
-func (s *Service) rebuildNextcloudDB(dump string) (step string, err error) {
+func (s *Service) rebuildNextcloudDB(to Place, dump string) (step string, err error) {
 	user, db := s.nextcloudDBNames()
-	if err := s.Docker.EnsureNetwork(layout.EdgeNetwork); err != nil {
+	if err := to.EnsureNetwork(layout.EdgeNetwork); err != nil {
 		return "network", err
 	}
-	if out, err := s.Docker.Combined(s.Repo.Path(layout.NextcloudFolder), "compose", "up", "-d", layout.NextcloudDBSvc); err != nil {
+	if out, err := combined(to, layout.NextcloudFolder, "compose", "up", "-d", layout.NextcloudDBSvc); err != nil {
 		return "start postgres", fmt.Errorf("%v: %s", err, strings.TrimSpace(out))
 	}
 	// NOT pg_isready alone: during first start Postgres may run a temporary server. Gate on a query.
 	ready := func() bool {
-		return s.Docker.Command(s.Repo.Root, "exec", layout.NextcloudDB, "psql", "-U", user, "-d", "postgres", "-tAc", "select 1").Run() == nil
+		return to.Docker("", nil, io.Discard, io.Discard, "exec", layout.NextcloudDB, "psql", "-U", user, "-d", "postgres", "-tAc", "select 1") == nil
 	}
 	if !docker.Wait(120*time.Second, ready) {
 		return "postgres didn't become ready", fmt.Errorf("timed out after 2 minutes")
 	}
 	psql := func(sql string) error {
-		out, err := s.Docker.Combined(s.Repo.Root, "exec", layout.NextcloudDB, "psql", "-U", user, "-d", "postgres",
+		out, err := combined(to, "", "exec", layout.NextcloudDB, "psql", "-U", user, "-d", "postgres",
 			"-v", "ON_ERROR_STOP=1", "-c", sql)
 		if err != nil {
 			return fmt.Errorf("%v: %s", err, strings.TrimSpace(out))
@@ -407,10 +525,8 @@ func (s *Service) rebuildNextcloudDB(dump string) (step string, err error) {
 		return "open the dump", err
 	}
 	defer f.Close()
-	imp := s.Docker.Command(s.Repo.Root, "exec", "-i", layout.NextcloudDB, "psql", "-q", "-U", user, "-d", db, "-v", "ON_ERROR_STOP=1")
 	var errOut strings.Builder
-	imp.Stdin, imp.Stdout, imp.Stderr = f, io.Discard, &errOut
-	if err := imp.Run(); err != nil {
+	if err := to.Docker("", f, io.Discard, &errOut, "exec", "-i", layout.NextcloudDB, "psql", "-q", "-U", user, "-d", db, "-v", "ON_ERROR_STOP=1"); err != nil {
 		return "import the dump", fmt.Errorf("%v: %s", err, strings.TrimSpace(errOut.String()))
 	}
 	return "", nil

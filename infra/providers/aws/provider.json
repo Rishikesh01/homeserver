@@ -1,0 +1,137 @@
+{
+  "name": "AWS Lightsail",
+  "summary": "A fixed monthly price that includes the public IPv4 address and 3 TB of data transfer.",
+  "cost": "About $12 a month",
+  "keys_help": "Create an IAM user whose policy allows lightsail:* and nothing else, and make an access key for it.",
+  "keys": [
+    {
+      "env": "AWS_ACCESS_KEY_ID",
+      "label": "Access key ID",
+      "hint": "AKIA…",
+      "pattern": "^A[A-Z0-9]{15,127}$",
+      "shown": true
+    },
+    {
+      "env": "AWS_SECRET_ACCESS_KEY",
+      "label": "Secret access key",
+      "hint": "40 characters",
+      "pattern": "^[A-Za-z0-9/+=]{40}$"
+    }
+  ],
+  "regions": [
+    {
+      "id": "eu-central-1",
+      "name": "Frankfurt"
+    },
+    {
+      "id": "eu-west-1",
+      "name": "Ireland"
+    },
+    {
+      "id": "eu-west-2",
+      "name": "London"
+    },
+    {
+      "id": "eu-west-3",
+      "name": "Paris"
+    },
+    {
+      "id": "eu-north-1",
+      "name": "Stockholm"
+    },
+    {
+      "id": "us-east-1",
+      "name": "N. Virginia"
+    },
+    {
+      "id": "us-east-2",
+      "name": "Ohio"
+    },
+    {
+      "id": "us-west-2",
+      "name": "Oregon"
+    },
+    {
+      "id": "ca-central-1",
+      "name": "Montreal"
+    },
+    {
+      "id": "ap-south-1",
+      "name": "Mumbai"
+    },
+    {
+      "id": "ap-southeast-1",
+      "name": "Singapore"
+    },
+    {
+      "id": "ap-southeast-2",
+      "name": "Sydney"
+    },
+    {
+      "id": "ap-northeast-1",
+      "name": "Tokyo"
+    },
+    {
+      "id": "ap-northeast-2",
+      "name": "Seoul"
+    }
+  ],
+  "plans": [
+    {
+      "id": "small_3_0",
+      "name": "2 vCPU, 2 GB memory, 3 TB transfer — about $12 a month"
+    },
+    {
+      "id": "medium_3_0",
+      "name": "2 vCPU, 4 GB memory, 4 TB transfer — about $24 a month"
+    }
+  ],
+  "default_plan": "small_3_0",
+  "live": {
+    "regions": {
+      "url": "https://lightsail.us-east-1.amazonaws.com/",
+      "body": "{}",
+      "headers": {
+        "Content-Type": "application/x-amz-json-1.1",
+        "X-Amz-Target": "Lightsail_20161128.GetRegions"
+      },
+      "auth": {
+        "type": "aws",
+        "service": "lightsail",
+        "region": "us-east-1"
+      },
+      "items": "regions",
+      "id": "name",
+      "name": "{displayName}"
+    },
+    "plans": {
+      "url": "https://lightsail.us-east-1.amazonaws.com/",
+      "body": "{}",
+      "headers": {
+        "Content-Type": "application/x-amz-json-1.1",
+        "X-Amz-Target": "Lightsail_20161128.GetBundles"
+      },
+      "auth": {
+        "type": "aws",
+        "service": "lightsail",
+        "region": "us-east-1"
+      },
+      "items": "bundles",
+      "id": "bundleId",
+      "name": "{cpuCount} vCPU, {ramSizeInGb} GB memory, {diskSizeInGb} GB disk — ${price} a month",
+      "where": {
+        "isActive": true,
+        "supportedPlatforms": "LINUX_UNIX",
+        "publicIpv4AddressCount": 1
+      }
+    }
+  },
+  "server": "aws_lightsail_instance",
+  "resources": {
+    "aws_lightsail_instance": "Lightsail server",
+    "aws_lightsail_static_ip": "static IP",
+    "aws_lightsail_static_ip_attachment": "static IP's attachment",
+    "aws_lightsail_key_pair": "SSH key",
+    "aws_lightsail_instance_public_ports": "firewall"
+  }
+}

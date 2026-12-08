@@ -98,7 +98,7 @@ func rootCmd(a *app) *cobra.Command {
 	uninstall.Flags().Bool("yes", false, "skip the confirmation — only for the default, data-keeping tier")
 
 	root.AddCommand(a.setupCmd(), up, down, restart, status, getca, install, a.uiCmd(), updates, imgs, uninstall,
-		a.appsCmd(), a.backupCmd(), a.secretsCmd())
+		a.appsCmd(), a.serverCmd(), a.backupCmd(), a.secretsCmd(), a.vpnCmd(), a.controlplaneCmd(), a.infraCmd())
 	return root
 }
 

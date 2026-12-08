@@ -46,6 +46,9 @@ type Service struct {
 	Provision Provisioner
 	// DashboardActive reports whether the dashboard runs as a service, for `up`'s reminder.
 	DashboardActive func() bool
+	// Away lists the apps that were moved to another server (app -> that server's name). They
+	// are left alone here: not started, not stopped, not waited for.
+	Away func() map[string]string
 
 	Out, Err io.Writer
 }
@@ -53,7 +56,8 @@ type Service struct {
 // New returns the stack service for repo.
 func New(repo paths.Repo, dk Docker, settings Settings, prov Provisioner) *Service {
 	return &Service{Repo: repo, Docker: dk, Settings: settings, Provision: prov,
-		DashboardActive: func() bool { return false }, Out: os.Stdout, Err: os.Stderr}
+		DashboardActive: func() bool { return false }, Away: func() map[string]string { return nil },
+		Out: os.Stdout, Err: os.Stderr}
 }
 
 // UpEach runs start for each service in order, carrying on past a failure so one broken app (say
@@ -100,7 +104,14 @@ func (s *Service) Up() error {
 	if len(cfg.DisabledApps) > 0 {
 		fmt.Fprintf(s.Out, "(skipping disabled apps: %s — `hsctl apps enable <name>` to turn one on)\n", strings.Join(cfg.DisabledApps, ", "))
 	}
-	failed := UpEach(cfg.Enabled(), func(svc string) error {
+	// An app that was moved to another server runs there: starting it here too would bring up a
+	// second copy on the data it left behind.
+	away := s.Away()
+	s.sayAway(away)
+	here := slices.DeleteFunc(cfg.Enabled(), func(svc string) bool { return away[svc] != "" })
+	// The NetBird projects first, where remote access is set up: Caddy's VPN sites answer on the
+	// address the client brings up.
+	failed := UpEach(append(s.Infra(cfg), here...), func(svc string) error {
 		fmt.Fprintf(s.Out, "== up: %s ==\n", svc)
 		err := s.Docker.Run(s.Repo.Path(svc), s.Docker.ComposeUpArgs()...)
 		if err != nil {
@@ -109,11 +120,17 @@ func (s *Service) Up() error {
 		return err
 	})
 	// Nextcloud only reads NC_TRUSTED_DOMAINS on first install; keep its own list in step with the
-	// server IP so an IP change doesn't lock it behind "untrusted domain". Best-effort: a fresh
-	// Nextcloud may still be installing (and then takes the env value anyway).
-	if !cfg.IsDisabled("nextcloud") {
-		if added, err := s.Provision.EnsureNextcloudTrusts(cfg.ServerIP); err == nil && added {
-			fmt.Fprintf(s.Out, "nextcloud: added %s to its trusted domains\n", cfg.ServerIP)
+	// server IP (and its VPN name) so a change doesn't lock it behind "untrusted domain".
+	// Best-effort: a fresh Nextcloud may still be installing (and then takes the env value anyway).
+	if !cfg.IsDisabled("nextcloud") && away["nextcloud"] == "" {
+		hosts := []string{cfg.ServerIP}
+		if cfg.VPN {
+			hosts = append(hosts, "cloud."+cfg.AppDomain)
+		}
+		for _, h := range hosts {
+			if added, err := s.Provision.EnsureNextcloudTrusts(h); err == nil && added {
+				fmt.Fprintf(s.Out, "nextcloud: added %s to its trusted domains\n", h)
+			}
 		}
 	}
 	fmt.Fprintln(s.Out)
@@ -151,10 +168,36 @@ func (s *Service) Down(volumes, keepProxy bool) error {
 		down = append(down, "-v")
 		fmt.Fprintln(s.Out, "!! --volumes: data volumes will be DELETED")
 	}
+	// An app that was moved away has nothing running here, and the copy of its data kept here is
+	// only deleted by `hsctl apps remove-old` — never by --volumes on the way past.
+	away := s.Away()
+	s.sayAway(away)
+	if volumes {
+		for _, app := range layout.Apps() {
+			if place := away[app]; place != "" {
+				fmt.Fprintf(s.Out, "!! NOT deleted: the copy of %s's data kept on this server (it runs on %s) — that is `hsctl apps remove-old %s`\n", app, place, app)
+			}
+		}
+	}
 	for _, svc := range StopOrder(keepProxy) {
+		if away[svc] != "" {
+			continue
+		}
 		fmt.Fprintf(s.Out, "== down: %s ==\n", svc)
 		if err := s.Docker.Run(s.Repo.Path(svc), down...); err != nil {
 			return fmt.Errorf("%s: %w", svc, err)
+		}
+	}
+	// The NetBird projects are infrastructure like Caddy: they only stop when everything does, and
+	// their data is never deleted here (the control plane's database is every device's membership).
+	if !keepProxy {
+		infra := s.Infra(s.Settings.Loaded())
+		slices.Reverse(infra)
+		for _, svc := range infra {
+			fmt.Fprintf(s.Out, "== down: %s ==\n", svc)
+			if err := s.Docker.Run(s.Repo.Path(svc), "compose", "down"); err != nil {
+				return fmt.Errorf("%s: %w", svc, err)
+			}
 		}
 	}
 	if keepProxy {
@@ -165,6 +208,28 @@ func (s *Service) Down(volumes, keepProxy bool) error {
 		fmt.Fprintln(s.Out, "Stopped containers stay stopped after a reboot too.")
 	}
 	return nil
+}
+
+// sayAway names the apps that run on another server, so their absence here isn't a surprise.
+func (s *Service) sayAway(away map[string]string) {
+	for _, app := range layout.Apps() {
+		if place := away[app]; place != "" {
+			fmt.Fprintf(s.Out, "(%s runs on %s, not here — `hsctl apps where`)\n", app, place)
+		}
+	}
+}
+
+// Infra lists the NetBird projects set up on this box, in start order: the control plane when it
+// runs here, and this box's own VPN client once it has its settings.
+func (s *Service) Infra(c config.Settings) []string {
+	var out []string
+	if c.ControlPlane == config.OnHomeserver && fsutil.Exists(s.Repo.Path(layout.ControlPlane, ".env")) {
+		out = append(out, layout.ControlPlane)
+	}
+	if c.ControlPlane != "" && fsutil.Exists(s.Repo.Path(layout.NetBirdClient, ".env")) {
+		out = append(out, layout.NetBirdClient)
+	}
+	return out
 }
 
 // Restart stops the apps and starts the stack again. Caddy keeps running throughout (up leaves a
@@ -244,9 +309,11 @@ func (s *Service) Status() error {
 	}
 	if len(strings.Split(strings.TrimSpace(out), "\n")) <= 1 { // just the header
 		fmt.Fprintln(s.Out, "no stack containers yet — start the stack with: hsctl up")
+		s.sayAway(s.Away())
 		return nil
 	}
 	fmt.Fprintln(s.Out, out)
+	s.sayAway(s.Away())
 	return nil
 }
 

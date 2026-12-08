@@ -93,8 +93,17 @@ func TestGenerate(t *testing.T) {
 	}
 }
 
+// vpnDeployed are the .env values of a stack running in VPN mode under home.example.com.
+var vpnDeployed = map[string]string{
+	"caddy/.env:COMPOSE_FILE":           "docker-compose.yml:docker-compose.vpn.yml",
+	"caddy/.env:APP_DOMAIN":             "home.example.com",
+	"vaultwarden/.env:VW_DOMAIN":        "https://vault.home.example.com",
+	"nextcloud/.env:NC_TRUSTED_DOMAINS": "10.0.0.5 cloud.home.example.com",
+}
+
 // TestRerunAppliesSettings: running setup again with new settings reaches the existing .env files
 // (non-secret keys only, hand-set values left alone), reports each change and keeps every secret.
+// VPN mode switches Caddy's overlay on and off and moves the addresses hsctl gave the apps.
 func TestRerunAppliesSettings(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -122,6 +131,26 @@ func TestRerunAppliesSettings(t *testing.T) {
 			"nextcloud/.env:NC_TRUSTED_DOMAINS": "cloud.example.com 10.0.0.9",
 			"caddy/.env:HOME_UPSTREAM":          "dashboard:8088",
 		}},
+		{"vpn on", nil, func(c *config.Settings) { c.VPN, c.AppDomain, c.VPNRange = true, "home.example.com", "100.64.0.0/10" }, map[string]string{
+			"caddy/.env:COMPOSE_FILE":           "docker-compose.yml:docker-compose.vpn.yml",
+			"caddy/.env:APP_DOMAIN":             "home.example.com",
+			"caddy/.env:VPN_RANGE":              "100.64.0.0/10",
+			"vaultwarden/.env:VW_DOMAIN":        "https://vault.home.example.com",
+			"nextcloud/.env:NC_TRUSTED_DOMAINS": "10.0.0.5 cloud.home.example.com",
+		}},
+		{"vpn off again keeps the domain for next time", vpnDeployed, func(c *config.Settings) {}, map[string]string{
+			"caddy/.env:COMPOSE_FILE":    "",
+			"caddy/.env:APP_DOMAIN":      "home.example.com",
+			"vaultwarden/.env:VW_DOMAIN": "https://10.0.0.5:8443",
+		}},
+		{"new app domain", vpnDeployed, func(c *config.Settings) { c.VPN, c.AppDomain, c.VPNRange = true, "int.example.org", "100.64.0.0/10" }, map[string]string{
+			"caddy/.env:APP_DOMAIN":             "int.example.org",
+			"vaultwarden/.env:VW_DOMAIN":        "https://vault.int.example.org",
+			"nextcloud/.env:NC_TRUSTED_DOMAINS": "10.0.0.5 cloud.int.example.org",
+		}},
+		{"vpn keeps a hand-set vault address", map[string]string{"vaultwarden/.env:VW_DOMAIN": "https://pw.example.net"},
+			func(c *config.Settings) { c.VPN, c.AppDomain, c.VPNRange = true, "home.example.com", "100.64.0.0/10" },
+			map[string]string{"vaultwarden/.env:VW_DOMAIN": "https://pw.example.net"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -338,5 +367,71 @@ func TestNextcloudTrust(t *testing.T) {
 	got := strings.Fields(trusted())
 	if !strings.Contains(out.String(), "trusted_domains += 10.0.0.10") || !slices.Equal(got, []string{"localhost", "10.0.0.5", "10.0.0.9", "10.0.0.10"}) {
 		t.Errorf("TrustNextcloudIP: %q; trusted_domains now %q", out.String(), got)
+	}
+}
+
+// TestVPNKeepsOverride: compose merges docker-compose.override.yml by itself only while COMPOSE_FILE
+// is unset, so VPN mode names a local Caddy override too — and only when there is one.
+func TestVPNKeepsOverride(t *testing.T) {
+	cases := []struct {
+		name     string
+		override bool
+		want     string
+	}{
+		{"no override", false, "docker-compose.yml:docker-compose.vpn.yml"},
+		{"a local override", true, "docker-compose.yml:docker-compose.vpn.yml:docker-compose.override.yml"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := itest.Checkout(t)
+			s, _ := newService(t, repo)
+			if _, err := s.Generate(base, false); err != nil {
+				t.Fatal(err)
+			}
+			if tc.override {
+				itest.WriteFile(t, repo.Root, "caddy/docker-compose.override.yml", "services: {}\n")
+			}
+			c := base
+			c.VPN, c.AppDomain, c.VPNRange = true, "home.example.com", "100.64.0.0/10"
+			if _, err := s.Apply(c); err != nil {
+				t.Fatal(err)
+			}
+			if got := env(t, repo, "caddy/.env")["COMPOSE_FILE"]; got != tc.want {
+				t.Errorf("COMPOSE_FILE = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestTrustNextcloudKeepsWhatIsThere: a new name goes in at a free index whatever shape occ prints
+// the list in, and a read that isn't the list changes nothing.
+func TestTrustNextcloudKeepsWhatIsThere(t *testing.T) {
+	for _, c := range []struct {
+		name, read, add string
+		wantSet         string // the index written, "" for none
+		wantErr         bool
+	}{
+		{"a list", `["localhost","10.0.0.5"]`, "cloud.home.example.com", "2", false},
+		{"already there", `["localhost","cloud.home.example.com"]`, "cloud.home.example.com", "", false},
+		{"a hole in the middle", `{"0":"localhost","2":"10.0.0.5"}`, "cloud.home.example.com", "3", false},
+		{"there, after a hole", `{"0":"localhost","2":"cloud.home.example.com"}`, "cloud.home.example.com", "", false},
+		{"empty", `[]`, "10.0.0.5", "0", false},
+		{"not the list", "Nextcloud is not installed\nlocalhost", "10.0.0.5", "", true},
+		{"half a list", "localhost", "10.0.0.5", "", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			set := ""
+			docker := func(args ...string) (string, error) {
+				if slices.Contains(args, "config:system:set") {
+					set = args[slices.Index(args, "trusted_domains")+1]
+					return "", nil
+				}
+				return c.read + "\n", nil
+			}
+			added, err := provision.TrustNextcloud(docker, c.add)
+			if (err != nil) != c.wantErr || set != c.wantSet || added != (c.wantSet != "") {
+				t.Errorf("added %v, wrote index %q, err %v; want index %q, error %v", added, set, err, c.wantSet, c.wantErr)
+			}
+		})
 	}
 }

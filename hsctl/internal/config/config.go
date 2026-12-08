@@ -5,6 +5,7 @@ package config
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,7 +29,83 @@ type Settings struct {
 	// DisabledApps are compose folders the admin switched off: `hsctl up` skips them and the
 	// dashboard hides their tiles. Their data volumes are kept.
 	DisabledApps []string
+
+	// VPN mode: every app also gets its own name under AppDomain (vault.<AppDomain>, …), reachable
+	// over NetBird only and with a publicly trusted certificate. LAN access is the same either way.
+	VPN bool
+	// AppDomain is the base the app names live under — a name in DNSProvider's account used for
+	// nothing else, e.g. home.example.com. The names never go into public DNS.
+	AppDomain string
+	// DNSProvider holds AppDomain's zone: Caddy proves the certificate's ownership (DNS-01) by
+	// writing a TXT record through its API. One of DNSProviders.
+	DNSProvider string
+	// VPNRange is where NetBird gives peers their addresses; the VPN sites drop everything else.
+	VPNRange string
+
+	// ControlPlane is where NetBird's control plane runs: one of ControlPlanes, or "" while none
+	// is set up. The apps and their data are on this box either way.
+	ControlPlane string
+	// NetBirdDomain is the control plane's public name (netbird.example.com) when it's self-hosted:
+	// the one name of the setup in public DNS, and what every device connects to. It stays the same
+	// when the control plane moves between this box and a VPS.
+	NetBirdDomain string
+	// DNSZone is the zone in DNSProvider's account that holds NetBirdDomain (example.com).
+	DNSZone string
+	// NetBirdURL is the management API of a control plane someone else runs (NetBird Cloud).
+	NetBirdURL string
+	// The VPS a self-hosted control plane runs on: its provider (a folder under infra/providers/),
+	// and the region and plan there. An empty plan means the provider's default.
+	VPSProvider, VPSRegion, VPSPlan string
 }
+
+// Where the control plane can run.
+const (
+	OnHomeserver = "homeserver" // on this box: needs a public IPv4 and two forwarded ports
+	OnVPS        = "vps"        // on a server hsctl creates at VPSProvider
+	OnCloud      = "cloud"      // NetBird's own hosted service
+)
+
+// ControlPlanes are the values ControlPlane takes.
+var ControlPlanes = []string{OnHomeserver, OnVPS, OnCloud}
+
+// Defaults for the control plane's settings.
+const (
+	NetBirdCloudURL = "https://api.netbird.io"
+	// DefaultVPSProvider is the provider a VPS is created at when none was chosen.
+	DefaultVPSProvider = "aws"
+)
+
+// SelfHosted reports whether this install runs its own control plane (here or on a VPS).
+func (c Settings) SelfHosted() bool { return c.ControlPlane == OnHomeserver || c.ControlPlane == OnVPS }
+
+// ManagementURL is what NetBird clients connect to.
+func (c Settings) ManagementURL() string {
+	if c.SelfHosted() {
+		return "https://" + c.NetBirdDomain
+	}
+	return c.NetBirdURL
+}
+
+// AdminHost is the VPN-only name the self-hosted control plane's admin dashboard is served at.
+func (c Settings) AdminHost() string { return layout.NetBirdAdminHost + "." + c.AppDomain }
+
+// VPNHosts are the names served under AppDomain: the dashboard and the apps, plus the control
+// plane's admin dashboard when it's self-hosted.
+func (c Settings) VPNHosts() []string {
+	hosts := slices.Clone(layout.VPNHosts)
+	if c.SelfHosted() {
+		hosts = append(hosts, layout.NetBirdAdminHost)
+	}
+	return hosts
+}
+
+// DNSProviders are the DNS providers VPN mode can issue certificates through: the DNS modules
+// compiled into its Caddy image (caddy/docker-compose.vpn.yml).
+var DNSProviders = []string{"cloudflare"}
+
+// DefaultVPNRange is NetBird's address space (the shared 100.64.0.0/10 block); a NetBird network
+// hands its peers addresses from inside it.
+const DefaultVPNRange = "100.64.0.0/10"
 
 // Host is what the store asks the machine it runs on.
 type Host interface {
@@ -62,7 +139,8 @@ func (s *Store) Defaults() Settings {
 			ip = "192.168.1.10"
 		}
 		s.defaults = Settings{ServerIP: ip, TZ: s.Host.Timezone(), ACMEEmail: "you@example.com",
-			VWSignupsAllowed: true, UIPort: s.pickPort(8088)}
+			VWSignupsAllowed: true, UIPort: s.pickPort(8088), DNSProvider: DNSProviders[0], VPNRange: DefaultVPNRange,
+			NetBirdURL: NetBirdCloudURL, VPSProvider: DefaultVPSProvider}
 	})
 	return s.defaults
 }
@@ -93,6 +171,12 @@ func (s *Store) Normalize(c *Settings) {
 	}
 	if c.UIPort == 0 {
 		c.UIPort = s.pickPort(8088)
+	}
+	// The zone is usually the public name without its first label (netbird.example.com in example.com).
+	if c.DNSZone == "" && c.NetBirdDomain != "" {
+		if _, rest, ok := strings.Cut(c.NetBirdDomain, "."); ok && strings.Contains(rest, ".") {
+			c.DNSZone = rest
+		}
 	}
 }
 
@@ -130,6 +214,17 @@ func (s *Store) overlayFromConf(c *Settings) {
 	c.PiholeDNSBind = get("PIHOLE_DNS_BIND", c.PiholeDNSBind)
 	c.VWSignupsAllowed = get("VW_SIGNUPS_ALLOWED", BoolStr(c.VWSignupsAllowed, "true", "false")) == "true"
 	c.DisabledApps = SplitCSV(get("DISABLED_APPS", ""))
+	c.VPN = get("VPN", BoolStr(c.VPN, "true", "false")) == "true"
+	c.AppDomain = get("APP_DOMAIN", c.AppDomain)
+	c.DNSProvider = get("DNS_PROVIDER", c.DNSProvider)
+	c.VPNRange = get("VPN_RANGE", c.VPNRange)
+	c.ControlPlane = get("CONTROL_PLANE", c.ControlPlane)
+	c.NetBirdDomain = get("NETBIRD_DOMAIN", c.NetBirdDomain)
+	c.DNSZone = get("DNS_ZONE", c.DNSZone)
+	c.NetBirdURL = get("NETBIRD_URL", c.NetBirdURL)
+	c.VPSProvider = get("VPS_PROVIDER", c.VPSProvider)
+	c.VPSRegion = get("VPS_REGION", c.VPSRegion)
+	c.VPSPlan = get("VPS_PLAN", c.VPSPlan)
 }
 
 // overlayFromEnv reflects the deployed .env files into c (so settings match a live stack, and
@@ -146,6 +241,14 @@ func (s *Store) overlayFromEnv(c *Settings) {
 		// The dashboard is a host process reached via host.docker.internal:<port>.
 		if v := PortFromUpstream(kv["HOME_UPSTREAM"]); v > 0 {
 			c.UIPort = v
+		}
+		// VPN mode is on exactly when Caddy's compose run includes its VPN overlay.
+		c.VPN = slices.Contains(strings.Split(kv["COMPOSE_FILE"], ":"), layout.VPNOverlay)
+		if v := kv["APP_DOMAIN"]; v != "" {
+			c.AppDomain = v
+		}
+		if v := kv["VPN_RANGE"]; v != "" {
+			c.VPNRange = v
 		}
 	}
 	if kv, err := envfile.Read(s.Repo.Path("vaultwarden/.env")); err == nil {
@@ -174,6 +277,17 @@ func (s *Store) Save(c Settings) error {
 		{"PIHOLE_DNS_BIND", c.PiholeDNSBind},
 		{"VW_SIGNUPS_ALLOWED", BoolStr(c.VWSignupsAllowed, "true", "false")},
 		{"DISABLED_APPS", strings.Join(c.DisabledApps, ",")},
+		{"VPN", BoolStr(c.VPN, "true", "false")},
+		{"APP_DOMAIN", c.AppDomain},
+		{"DNS_PROVIDER", c.DNSProvider},
+		{"VPN_RANGE", c.VPNRange},
+		{"CONTROL_PLANE", c.ControlPlane},
+		{"NETBIRD_DOMAIN", c.NetBirdDomain},
+		{"DNS_ZONE", c.DNSZone},
+		{"NETBIRD_URL", c.NetBirdURL},
+		{"VPS_PROVIDER", c.VPSProvider},
+		{"VPS_REGION", c.VPSRegion},
+		{"VPS_PLAN", c.VPSPlan},
 	} {
 		fmt.Fprintf(&b, "%s=%s\n", kv[0], kv[1])
 	}

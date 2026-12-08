@@ -16,6 +16,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -54,13 +56,36 @@ type Checker struct {
 	Registry Registry
 	// Containers lists the stack's container names (stopped ones included).
 	Containers func() ([]string, error)
-	Ask        Asker
-	Out        io.Writer
+	// Away lists the apps that run on another server (app -> that server's name). Their containers
+	// here are a stopped copy: checking it says nothing about the app, and updating it would start
+	// it here, beside the one that runs.
+	Away func() map[string]string
+	Ask  Asker
+	Out  io.Writer
+}
+
+// AwayNote says, for each app on another server, that the updates don't reach it. Empty when
+// every app is here.
+func (c *Checker) AwayNote() []string {
+	away := c.Away()
+	apps := make([]string, 0, len(away))
+	for app := range away {
+		apps = append(apps, app)
+	}
+	sort.Strings(apps)
+	var out []string
+	for _, app := range apps {
+		out = append(out, fmt.Sprintf("%s runs on %s and is not checked or updated from here: it keeps the versions it was moved with. "+
+			"To update it, move it back (sudo hsctl apps move %s --to homeserver), update it here, and move it there again",
+			app, away[app], app))
+	}
+	return out
 }
 
 // New returns the update checker for repo.
 func New(repo paths.Repo, dk Docker, reg Registry, containers func() ([]string, error), ask Asker) *Checker {
-	return &Checker{Repo: repo, Docker: dk, Registry: reg, Containers: containers, Ask: ask, Out: os.Stdout}
+	return &Checker{Repo: repo, Docker: dk, Registry: reg, Containers: containers, Ask: ask, Out: os.Stdout,
+		Away: func() map[string]string { return nil }}
 }
 
 // Status is one image's check result.
@@ -255,6 +280,9 @@ func (c *Checker) Check(progress func(Status)) ([]Status, error) {
 	if len(targets) == 0 {
 		return nil, ErrNoContainers
 	}
+	// (After the check for none: a box whose every app is away still has its own containers.)
+	away := c.Away()
+	targets = slices.DeleteFunc(targets, func(name string) bool { return away[layout.FolderFor(name)] != "" })
 	var statuses []Status
 	for _, name := range targets {
 		var st Status
@@ -288,6 +316,12 @@ func (c *Checker) Run(apply []string, yes bool) error {
 	})
 	if err != nil {
 		return err
+	}
+	for i, l := range c.AwayNote() {
+		if i == 0 {
+			fmt.Fprintln(c.Out)
+		}
+		fmt.Fprintf(c.Out, "- %s.\n", l)
 	}
 	if len(apply) > 0 {
 		return c.Apply(statuses, apply, yes)
@@ -328,6 +362,10 @@ func (c *Checker) Apply(statuses []Status, targets []string, yes bool) error {
 		}
 		for _, t := range targets {
 			st, ok := byName[t]
+			if on := c.Away()[layout.FolderFor(t)]; !ok && on != "" {
+				return fmt.Errorf("%s runs on %s: it can't be updated from here. Move it back first (sudo hsctl apps move %s --to homeserver), "+
+					"update it here, and move it there again", t, on, layout.FolderFor(t))
+			}
 			if !ok {
 				return fmt.Errorf("no stack container named %q (see the list above)", t)
 			}
@@ -369,17 +407,28 @@ func (c *Checker) Apply(statuses []Status, targets []string, yes bool) error {
 		}
 		svc := layout.FolderFor(st.Container)
 		dir := c.Repo.Path(svc)
-		data, err := os.ReadFile(filepath.Join(dir, "docker-compose.yml"))
+		// The running image can come from an overlay (Caddy's VPN-mode image is pinned in
+		// docker-compose.vpn.yml), so look for its pin in every compose file of the folder.
+		files, err := images.ComposeFiles(dir)
 		if err != nil {
 			return err
+		}
+		var compose strings.Builder
+		for _, f := range files {
+			data, err := os.ReadFile(f)
+			if err != nil {
+				return err
+			}
+			compose.Write(data)
+			compose.WriteByte('\n')
 		}
 		env, err := envfile.Read(filepath.Join(dir, ".env"))
 		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		varName, err := PinVarFor(string(data), env, st.Image)
+		varName, err := PinVarFor(compose.String(), env, st.Image)
 		if err != nil {
-			return fmt.Errorf("%s: %w", filepath.Join(svc, "docker-compose.yml"), err)
+			return fmt.Errorf("%s compose files: %w", svc, err)
 		}
 		newRef := registry.Retag(st.Image, st.Newer)
 		if err := envfile.Upsert(filepath.Join(dir, ".env"), varName, newRef); err != nil {

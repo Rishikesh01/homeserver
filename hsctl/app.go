@@ -3,11 +3,13 @@ package main
 import (
 	"time"
 
+	"github.com/Rishikesh01/homeserver/hsctl/internal/access"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/backup"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/config"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/devices"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/docker"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/images"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/infra"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/install"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/oplock"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
@@ -15,12 +17,15 @@ import (
 	"github.com/Rishikesh01/homeserver/hsctl/internal/prompt"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/provision"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/registry"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/relocate"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/remote"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/restic"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/secrets"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/setup"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/stack"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/sysinfo"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/updates"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/vpn"
 	"github.com/spf13/cobra"
 )
 
@@ -43,6 +48,10 @@ type app struct {
 	sysinfo *sysinfo.Service
 	updates *updates.Checker
 	images  *images.Checker
+	vpn     *vpn.Service
+	infra   *infra.Runner
+	access  *access.Service
+	move    *relocate.Service
 }
 
 func newApp(repo paths.Repo) *app {
@@ -65,6 +74,27 @@ func newApp(repo paths.Repo) *app {
 	a.sysinfo = sysinfo.New(a.devices, root, a.backupDisk)
 	a.updates = updates.New(repo, a.docker, reg, a.stack.ContainerNames, a.term)
 	a.images = images.New(repo, reg)
+	a.vpn = vpn.New(repo, a.store, a.prov, a.docker)
+	a.infra = infra.New(repo, a.docker)
+	a.access = access.New(repo, a.store, a.infra, a.docker, a.vpn)
+	a.access.Backup = a.backup
+	a.move = relocate.New(repo, a.store, a.backup, remote.Local{Root: repo.Root, CLI: a.docker}, access.Keys(repo))
+	a.move.VPS = func() (relocate.Server, bool) {
+		ip, user, ok := a.access.VPS()
+		return relocate.Server{Host: ip, User: user}, ok
+	}
+	// A VPS isn't deleted from under an app that was moved onto it.
+	a.access.ServerBusy = a.move.Busy
+	// An app's VPN name follows it: remote access gives the server its front door and its place on
+	// the VPN, over the connection a move has to that server anyway.
+	a.move.Publish = a.access
+	a.access.Servers = func(place string) (access.AppServer, func(), error) { return a.move.Open(place) }
+	// A backup fetches the data of an app that runs elsewhere, so the snapshots keep holding it.
+	a.backup.Fetch = a.move.Pull
+	a.install.Elsewhere = a.move.Elsewhere
+	// The stack and the backup leave an app alone that runs on another server.
+	away := func() map[string]string { return relocate.Away(repo) }
+	a.stack.Away, a.backup.Away, a.vpn.Away, a.updates.Away = away, away, away, away
 	return a
 }
 
@@ -84,6 +114,12 @@ func (a *app) backupDisk() (string, bool) {
 func (a *app) inRepo(run func(*cobra.Command, []string) error) func(*cobra.Command, []string) error {
 	return func(cmd *cobra.Command, args []string) error {
 		if err := a.repo.Require(); err != nil {
+			return err
+		}
+		if err := relocate.Check(a.repo); err != nil {
+			return err
+		}
+		if err := access.Check(a.repo); err != nil {
 			return err
 		}
 		return run(cmd, args)

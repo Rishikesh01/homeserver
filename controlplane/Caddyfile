@@ -1,0 +1,62 @@
+# nb-proxy: the only part of the NetBird control plane anyone talks to. Two listeners:
+#
+#   :443   public. Only what devices need before they're on the VPN: the management and signal
+#          gRPC services, the relay and the login pages. Everything else, the dashboard and the
+#          REST API included, is a 404.
+#   :8450  admin. The dashboard and the REST API, for NetBird addresses (ADMIN_FROM) only. The
+#          homeserver's Caddy serves it as netbird-admin.<app domain>, over the VPN.
+{
+	# Expiry notices for the public certificate.
+	email {$ACME_EMAIL}
+	# The certificate comes from Let's Encrypt through the TLS-ALPN challenge on :443 itself: no
+	# port 80, and this proxy holds no DNS token. (An app moved to this VPS brings a front door of
+	# its own, with the servers' token: docs/moving-apps.md.) Only the tests set the two variables
+	# (no public CA reaches a test network); compose leaves them unset everywhere else.
+	auto_https disable_redirects
+	cert_issuer {$NB_CERT_ISSUER:acme} {
+		{$NB_CERT_ISSUER_OPTION:disable_http_challenge}
+	}
+}
+
+# --- Public ---
+{$NB_DOMAIN}:443 {
+	# Matched on the cleaned path, so /oauth2/../api can't reach the API.
+	@grpc path /signalexchange.SignalExchange/* /management.ManagementService/*
+	handle @grpc {
+		# The streams stay open for as long as a device is connected.
+		reverse_proxy h2c://netbird-server:80 {
+			transport http {
+				read_timeout 0
+				write_timeout 0
+			}
+		}
+	}
+
+	# Exactly /relay: anything below it is a way around the other rules.
+	@client path /relay /oauth2/*
+	handle @client {
+		reverse_proxy netbird-server:80
+	}
+
+	handle {
+		respond 404
+	}
+}
+
+# --- Admin (VPN only) ---
+:8450 {
+	@outside not remote_ip {$ADMIN_FROM}
+	handle @outside {
+		abort
+	}
+
+	# /ws-proxy/ is the dashboard's in-browser SSH and RDP, never a device's connection.
+	@api path /api/* /ws-proxy/*
+	handle @api {
+		reverse_proxy netbird-server:80
+	}
+
+	handle {
+		reverse_proxy netbird-dashboard:80
+	}
+}

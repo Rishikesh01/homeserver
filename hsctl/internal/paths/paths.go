@@ -19,7 +19,12 @@ const (
 	CACert         = "caddy-root-ca.crt"
 	PiholeList     = "pihole/custom.list"
 	Services       = "services.json"
-	Onboarding     = "ONBOARDING.md"
+	// AppsState records which apps were moved to another server, and the servers.
+	AppsState = "infra/state/apps.json"
+	// NetBirdOwner holds the login of the owner hsctl made on a control plane of your own, as it
+	// was made (`hsctl secrets show` prints it). Like the tokens beside it, it isn't in backups.
+	NetBirdOwner = "infra/state/netbird-owner.env"
+	Onboarding   = "ONBOARDING.md"
 
 	Backups     = "backups"
 	Staging     = "backups/staging"
@@ -39,6 +44,7 @@ var Owned = []string{
 	SetupConf, BackupConf, ResticPassword, BackupEnv, UIPassword,
 	"vaultwarden/.env", "nextcloud/.env", "pihole/.env", "caddy/.env",
 	"stirling/.env", "it-tools/.env", "imagetools/.env",
+	"netbird-client/.env", "controlplane/.env", "controlplane/config.yaml", "infra/.env",
 	PiholeList, Welcome, CACert, LockFile,
 }
 

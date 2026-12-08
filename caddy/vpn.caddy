@@ -1,0 +1,154 @@
+# VPN mode: every app on its own name under APP_DOMAIN, reachable over NetBird only.
+#
+# docker-compose.vpn.yml mounts this into /etc/caddy/sites.d/, which the Caddyfile imports; it
+# isn't loaded in LAN mode. The Caddyfile's own sites (each app at https://<lan-ip>:<port>) keep
+# running beside it, so LAN access is unchanged.
+#
+# hsctl only turns VPN mode on with APP_DOMAIN and CF_API_TOKEN both set: an empty domain would be
+# a parse error, and an empty token stops the Cloudflare module loading — either way Caddy would
+# refuse the whole config, taking the LAN sites down with it.
+
+# --- The rules every VPN name is served by ---
+# Snippets, so there is one source for them: the site below uses them here, and hsctl copies them
+# as they are to the front door of a server an app was moved to (hsctl apps move), which serves
+# that app's name the same way there. A snippet per app is called vpn_<the name's first label>.
+
+# A publicly trusted certificate (Let's Encrypt), so no device installs a CA for these names.
+# They don't resolve in public DNS, so the CA can't reach us to check ownership; DNS-01 proves it
+# with a TXT record written through the Cloudflare API instead. Caddy checks that record has
+# propagated before asking the CA; explicit public resolvers keep that check away from NetBird's
+# private zone for the same names.
+(vpn_tls) {
+	tls {
+		dns cloudflare {env.CF_API_TOKEN}
+		resolvers 1.1.1.1 1.0.0.1
+	}
+}
+
+# VPN only. The names alone don't keep anyone out (anyone can point one at this box's LAN IP),
+# so anything not arriving from a NetBird address is dropped before it reaches an app. Docker
+# DNATs published ports, so the peer's own 100.x address is what Caddy sees.
+(vpn_only) {
+	@outside not remote_ip {$VPN_RANGE}
+	handle @outside {
+		abort
+	}
+}
+
+(vpn_vault) {
+	@vault host vault.{$APP_DOMAIN}
+	handle @vault {
+		reverse_proxy {$VAULT_UPSTREAM} {
+			# Vaultwarden rate-limits per client IP and reads it from X-Real-IP (see the LAN site).
+			header_up X-Real-IP {remote_host}
+		}
+	}
+}
+
+(vpn_cloud) {
+	@cloud host cloud.{$APP_DOMAIN}
+	handle @cloud {
+		redir /.well-known/carddav /remote.php/dav 301
+		redir /.well-known/caldav /remote.php/dav 301
+		redir /.well-known/webfinger /index.php/.well-known/webfinger 301
+		redir /.well-known/nodeinfo /index.php/.well-known/nodeinfo 301
+		header Strict-Transport-Security "max-age=15552000; includeSubDomains"
+		reverse_proxy {$CLOUD_UPSTREAM}
+	}
+}
+
+(vpn_pdf) {
+	@pdf host pdf.{$APP_DOMAIN}
+	handle @pdf {
+		reverse_proxy {$STIRLING_UPSTREAM}
+	}
+}
+
+(vpn_tools) {
+	@tools host tools.{$APP_DOMAIN}
+	handle @tools {
+		reverse_proxy {$ITTOOLS_UPSTREAM}
+	}
+}
+
+(vpn_image) {
+	@image host image.{$APP_DOMAIN}
+	handle @image {
+		reverse_proxy {$IMAGETOOLS_UPSTREAM}
+	}
+}
+
+# --- This server's site ---
+# One wildcard site, so one wildcard certificate covers every app. Separate site blocks would get a
+# certificate per name, and every certificate is published in the Certificate Transparency logs:
+# this way the logs show *.APP_DOMAIN, never the apps behind it.
+*.{$APP_DOMAIN} {
+	# The same bind as the Caddyfile's dashboard site, which is on 443 too. Sites on one port that
+	# bind differently become two servers with a listener each, and the kernel hands every other
+	# connection to the wrong one: a VPN name then gets an empty page, the dashboard a dropped
+	# connection.
+	bind 0.0.0.0
+	import vpn_tls
+	import vpn_only
+
+	# An app that was moved to another server is served there, and NetBird's zone points its name
+	# there. A device that still holds the old address gets no answer from this box, rather than
+	# a page about an app that isn't here. hsctl lists those names in MOVED_HOSTS.
+	@moved host {$MOVED_HOSTS:moved.invalid}
+	handle @moved {
+		abort
+	}
+
+	# A switched-off app gets the same explanation as on the LAN, linking to this dashboard. The
+	# dashboard itself is excluded: if it's the one down, a page pointing at it doesn't help.
+	handle_errors {
+		@down {
+			expression `{err.status_code} == 502`
+			not host dash.{$APP_DOMAIN} netbird-admin.{$APP_DOMAIN}
+		}
+		handle @down {
+			import offline_page https://dash.{$APP_DOMAIN}/
+		}
+	}
+
+	# The hsctl dashboard (a host process, as on the LAN).
+	@dash host dash.{$APP_DOMAIN}
+	handle @dash {
+		reverse_proxy {$HOME_UPSTREAM}
+	}
+
+	import vpn_vault
+	import vpn_cloud
+
+	@pihole host pihole.{$APP_DOMAIN}
+	handle @pihole {
+		redir / /admin/ 302
+		reverse_proxy {$PIHOLE_UPSTREAM}
+	}
+
+	import vpn_pdf
+	import vpn_tools
+	import vpn_image
+
+	# The NetBird admin dashboard and its REST API, when this install runs its own control plane:
+	# its admin listener, on this box or over the VPN on the VPS. hsctl sets the address; without
+	# a control plane of our own there is nothing behind this name.
+	@netbird host netbird-admin.{$APP_DOMAIN}
+	handle @netbird {
+		reverse_proxy {$NETBIRD_ADMIN_UPSTREAM:127.0.0.1:9}
+	}
+
+	# A name under APP_DOMAIN that isn't an app.
+	handle {
+		abort
+	}
+}
+
+# Plain http:// on these names (a typed address, an old bookmark) goes to https://, still VPN only.
+# The Caddyfile turns Caddy's automatic redirects off for the sake of its CA download page on :80.
+http://*.{$APP_DOMAIN} {
+	import vpn_only
+	handle {
+		redir https://{host}{uri} permanent
+	}
+}

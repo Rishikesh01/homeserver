@@ -1,6 +1,6 @@
 services:
   caddy:
-    image: ${CADDY_IMAGE:-caddy:2.11.7-alpine}
+    image: ${CADDY_IMAGE:-caddy:2.11.9-alpine}
     container_name: caddy
     restart: unless-stopped
     ports:
@@ -39,6 +39,14 @@ services:
       STIRLING_HTTPS: ${STIRLING_HTTPS:-8446}
       ITTOOLS_HTTPS: ${ITTOOLS_HTTPS:-8447}
       IMAGETOOLS_HTTPS: ${IMAGETOOLS_HTTPS:-8448}
+      # What an app's LAN address shows instead of the app: app_offline explains that it isn't
+      # running (it only shows while that's so). For an app that was moved to another server,
+      # hsctl sets `app_moved <server> <the app's VPN address>` here (hsctl apps move).
+      VAULT_PAGE: ${VAULT_PAGE:-app_offline}
+      CLOUD_PAGE: ${CLOUD_PAGE:-app_offline}
+      STIRLING_PAGE: ${STIRLING_PAGE:-app_offline}
+      ITTOOLS_PAGE: ${ITTOOLS_PAGE:-app_offline}
+      IMAGETOOLS_PAGE: ${IMAGETOOLS_PAGE:-app_offline}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data       # issued certs + local CA root — back this up

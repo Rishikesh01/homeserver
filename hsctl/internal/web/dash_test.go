@@ -4,7 +4,9 @@ package web_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -18,22 +20,28 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Rishikesh01/homeserver/hsctl/internal/access"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/backup"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/config"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/devices"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/docker"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/infra"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/itest"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/jobs"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/oplock"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/priv"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/prompt"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/provider"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/provision"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/registry"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/relocate"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/remote"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/restic"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/stack"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/sysinfo"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/updates"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/vpn"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/web"
 )
 
@@ -79,6 +87,7 @@ func newDash(t *testing.T, repo paths.Repo, reg *registry.Client) *dash {
 	prov.Out, prov.Err = out, out
 	st := stack.New(repo, dk, store, prov)
 	st.Out, st.Err = out, out
+	st.Away = func() map[string]string { return relocate.Away(repo) } // as the real hsctl is wired
 	rs := restic.New(repo.Path(paths.ResticPassword), backup.CredentialsEnv(repo))
 	rs.Stdout, rs.Stderr = out, out
 	bk := backup.New(repo, dk, rs, st, &prompt.Terminal{Interactive: func() bool { return false }})
@@ -94,7 +103,20 @@ func newDash(t *testing.T, repo paths.Repo, reg *registry.Client) *dash {
 	// Jobs run the real hsctl (tests that start one call itest.Hsctl first).
 	jr := jobs.New(repo.Root, os.Getenv("HSCTL_BIN"), nil)
 	jr.Dir = t.TempDir()
+	vp := vpn.New(repo, store, prov, dk)
+	vp.Out, vp.Err = out, out
+	tf := infra.New(repo, dk)
+	tf.Out, tf.Err = out, out
+	acc := access.New(repo, store, tf, dk, vp)
+	// No provider is really asked what it offers: none can be reached, so each one's own list shows.
+	acc.Ask = func(context.Context, *provider.Listing, map[string]string) ([]provider.Option, error) {
+		return nil, errors.New("no network in tests")
+	}
+	acc.Out, acc.Err = out, out
+	mv := relocate.New(repo, store, bk, remote.Local{Root: repo.Root, CLI: dk}, access.Keys(repo))
+	mv.Out, mv.Err = out, out
 	s := web.New(repo, password, web.Deps{
+		Access: acc, Move: mv,
 		Settings: store, Provision: prov, Stack: st, Backup: bk, Restic: rs, Updates: upd, Devices: devs,
 		Sysinfo: sysinfo.New(devs, priv.Root{}, func() (string, bool) { return "", false }),
 		Docker:  dk, Jobs: jr, Lock: lock, Priv: priv.Root{},

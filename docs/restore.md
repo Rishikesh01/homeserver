@@ -1,0 +1,211 @@
+# Restore and disaster recovery
+
+Getting your data back from a backup: onto the same server, onto a new machine, or with
+nothing but the `restic` program. For whoever runs the server, on a bad day. Setting backups
+up is in [Backups](backups.md).
+
+| Situation | Go to |
+|---|---|
+| The server works; roll everything back to a snapshot | [Restore the whole stack](#restore-the-whole-stack) |
+| The server is gone; you have a new machine | [Onto a new machine](#onto-a-new-machine) |
+| Look inside a snapshot, or restore part of it | [Restore by hand](#restore-by-hand) |
+| No hsctl, no Docker, only the backup and its password | [With plain restic](#with-plain-restic) |
+| Practise, without risk | [Rehearse a restore in the sandbox](#rehearse-a-restore-in-the-sandbox) |
+
+You always need two things: **the backup destination** and **the password** from
+`.restic-password`.
+
+## Restore the whole stack
+
+```bash
+sudo hsctl backup restore latest --into-volumes     # or a snapshot ID from `hsctl backup list`
+```
+
+On the dashboard: **Backups → Restore from a backup…**, then type `RESTORE`.
+
+> [!WARNING]
+> This wipes every data volume **on this server** and replaces it with the snapshot's
+> contents. Anything newer than the snapshot is lost. It asks for confirmation first
+> (`--yes` skips that).
+
+An app that was [moved to another server](moving-apps.md) is **not** rolled back by this: it
+keeps running there with the data it has, and the next backup overwrites its restored copy
+here with that data. The restore names each such app, before it asks and again at the end,
+with the command that rolls it back too:
+
+```bash
+sudo hsctl apps move vaultwarden --to homeserver --snapshot <id>    # or --latest
+```
+
+What it does, in order:
+
+1. Extracts the snapshot to `backups/restore/` in the repo.
+2. Checks the snapshot **before anything is stopped**. One without volume data, with
+   Vaultwarden's files but not its database, or with Nextcloud's database only in the
+   pre-Postgres-18 volume `nextcloud_db-data`, is refused and the running stack is left
+   alone. (For that last case, [restore by hand](#restore-by-hand).)
+3. Stops the stack.
+4. Empties and refills each volume. Vaultwarden's database comes from its staged copy, and
+   Nextcloud's database is rebuilt from its dump.
+5. Starts the stack.
+6. Deletes the extracted copy, whether the restore worked or not. It was a plain-text copy
+   of every secret and database; the snapshot still has everything.
+
+It refuses to run unless the backup disk is mounted (the
+[disk guard](backups.md#the-disk-guard)). If something fails part-way, it says which volumes
+were and weren't put back, and starts Caddy so the dashboard is reachable.
+
+From the dashboard, the restore runs as a background job. It restarts Caddy, so the page
+loses the server for a few minutes. That is expected: the page keeps checking and picks the
+output up again, and the restore runs to the end even if you close the page.
+
+## Onto a new machine
+
+The same restore, with one step before it: a snapshot's configuration files are extracted
+but not put back for you, and the stack needs them to start.
+
+1. On the new machine, install Docker, restic and hsctl
+   ([Install](setup.md#install), the first command).
+2. Attach or reach the backup destination, and point hsctl at it with the password you saved:
+
+   ```bash
+   hsctl backup config --repo /mnt/backup/restic
+   hsctl backup config --password -
+   ```
+
+3. Extract the snapshot to look at it: `sudo hsctl backup restore latest --target ~/restore`.
+4. Copy the configuration into the new checkout: each app's `.env`, `setup.conf` and the
+   other files listed under [what a snapshot looks like](#what-a-snapshot-looks-like). They
+   are under the old repo's path inside `~/restore`. If an app runs on another server, copy
+   `infra/state/apps.json` too, before anything is started: without it the new homeserver
+   takes every app for one that runs here.
+5. Put the data back and start the stack: `sudo hsctl backup restore latest --into-volumes`.
+   Vaultwarden's staged database is found wherever the repo lived when the backup was
+   taken, so a different folder or machine works the same.
+6. Run `sudo hsctl install` for the dashboard service and the nightly backup timer, then
+   delete the extraction: `sudo rm -rf ~/restore`.
+7. If the new machine has a different LAN IP: `hsctl setup --server-ip <new IP>`, then
+   `hsctl up`, and install the certificate again on each device if Caddy issued a new one.
+8. If you used remote access, enter its tokens and keys again:
+   [After restoring a backup](remote-access-move.md#after-restoring-a-backup).
+
+## Restore by hand
+
+For looking at the files first, or putting back only part of a snapshot.
+
+```bash
+# 1. Extract a snapshot to an empty folder on a disk with room for it. Not /tmp, which is
+#    often kept in memory.
+sudo hsctl backup restore latest --target ~/restore
+
+# 2. Stop the stack
+hsctl down
+
+# 3. Put each volume's files back. Empty each volume first, or files deleted since the
+#    backup come back.
+for d in ~/restore/var/lib/docker/volumes/*/; do
+  v=$(basename "$d")
+  sudo find "/var/lib/docker/volumes/$v/_data" -mindepth 1 -delete
+  sudo cp -a "$d/_data/." "/var/lib/docker/volumes/$v/_data/"
+done
+
+# 4. Vaultwarden's database is NOT in its volume backup. Copy it in from staging, or you
+#    lose your passwords.
+sudo cp -a "$(sudo find ~/restore -type d -path '*backups/staging/vaultwarden')"/db.sqlite3* \
+           /var/lib/docker/volumes/vaultwarden_vw-data/_data/
+
+# 5. Rebuild Nextcloud's database from its dump (the volume copy was taken while Postgres ran)
+(cd nextcloud && docker compose up -d db)
+docker exec nextcloud-db psql -U nextcloud -d postgres -c 'DROP DATABASE nextcloud WITH (FORCE)'
+docker exec nextcloud-db psql -U nextcloud -d postgres -c 'CREATE DATABASE nextcloud OWNER nextcloud'
+sudo cat "$(sudo find ~/restore -path '*backups/staging/nextcloud-db.sql')" \
+  | docker exec -i nextcloud-db psql -U nextcloud -d nextcloud
+
+# 6. Start everything
+hsctl up
+
+# 7. Delete the extraction: it is a plain-text copy of every secret and database.
+sudo rm -rf ~/restore
+```
+
+### What a snapshot looks like
+
+The extracted tree mirrors the original absolute paths. `<repo>` is the path the server
+used, such as `/opt/homeserver`.
+
+| Path under the target | What it is |
+|---|---|
+| `var/lib/docker/volumes/<name>/_data/` | Every data volume: Nextcloud's files, the Postgres volume, Pi-hole's configuration, Caddy's certificates, Vaultwarden's attachments and keys |
+| `<repo>/backups/staging/vaultwarden/db.sqlite3*` | Vaultwarden's database files (`db.sqlite3`, `-wal`, `-shm`). They are left out of the volume and live only here |
+| `<repo>/backups/staging/nextcloud-db.sql` | The Postgres dump. Restore the database from this, not from the volume |
+| `<repo>/*/.env`, `<repo>/setup.conf`, `<repo>/backup.conf`, … | Each app's configuration and hsctl's own |
+
+## With plain restic
+
+hsctl only wraps `restic`, and the repository is an ordinary restic repository. If the
+server is gone, any machine with the `restic` program can decrypt and extract everything. No
+hsctl, no Docker, no copy of this repo.
+
+```bash
+sudo apt install -y restic      # 0.14 or newer; ideally the RESTIC_VERSION in backup.conf
+
+export RESTIC_REPOSITORY=/mnt/restic                    # your RESTIC_REPO, or sftp:…, s3:…
+export RESTIC_PASSWORD_FILE=/path/to/.restic-password   # a file keeps it out of shell history
+
+restic snapshots                               # lists every backup
+restic restore latest --target ~/restore       # or a snapshot ID from the list
+```
+
+No password file to hand? `read -rs RESTIC_PASSWORD; export RESTIC_PASSWORD` takes it
+without showing it. For an `s3:` repository, also export `AWS_ACCESS_KEY_ID` and
+`AWS_SECRET_ACCESS_KEY`. An `sftp:` repository uses your SSH key.
+
+Then continue from step 2 of [Restore by hand](#restore-by-hand).
+
+### Only need your passwords back
+
+Vaultwarden's database is plain SQLite, so you don't have to start the stack. Point a fresh
+Vaultwarden at the restored files, or read them directly. Take all three files, not just
+`db.sqlite3`: the `-wal` file can hold recent entries, and SQLite only replays it if it sits
+beside the main file under the matching name.
+
+```bash
+base=/opt/homeserver/backups/staging/vaultwarden/db.sqlite3     # <repo> as it was on the server
+for suf in "" -wal -shm; do                 # -wal and -shm may be absent; that is fine
+  restic dump latest "$base$suf" > "vault.sqlite3$suf" 2>/dev/null || true
+done
+sqlite3 vault.sqlite3 'select name, email from users;'    # vault entries stay encrypted
+```
+
+### Look without extracting
+
+```bash
+restic ls latest                      # every path in the snapshot
+restic dump latest <path-from-ls>     # write one file to stdout
+restic mount /mnt/snap                # browse all snapshots read-only (needs fuse3); Ctrl-C to stop
+```
+
+## Rehearse a restore in the sandbox
+
+`hsctl backup verify` tests the mechanism on synthetic data. To see **your real data** come
+back in the real apps without touching the live stack, restore into the sandbox, a throwaway
+copy of the stack in its own nested Docker:
+
+```bash
+make sandbox BACKUP_DISK=LABEL=Backup REPO=/mnt/restic_v2
+```
+
+Then restore from the sandbox's dashboard (**Backups → Restore**), or run
+`make sandbox-restore`.
+
+> [!WARNING]
+> restic writes a lock even to restore, so the repository is mounted read-write. Point the
+> sandbox at a **copy** of your repository, never the one the live server backs up to.
+
+The full procedure, and the addresses the restored apps answer at:
+[sandbox/README.md](../sandbox/README.md#testing-a-restore-see-your-data).
+
+---
+
+Previous: [Backups](backups.md) · See also: [Troubleshooting](troubleshooting.md#backups) ·
+[Docs index](README.md)

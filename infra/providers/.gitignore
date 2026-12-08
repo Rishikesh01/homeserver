@@ -1,0 +1,6 @@
+# Providers you add yourself stay out of git, so updating the repo never touches them.
+/*
+!/.gitignore
+!/README.md
+!/aws/
+!/digitalocean/

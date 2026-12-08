@@ -1,18 +1,20 @@
 package backup
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
-	"syscall"
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/envfile"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/fsutil"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/interrupt"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/layout"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/restic"
@@ -29,6 +31,9 @@ func (s *Service) Volumes() ([]string, error) {
 	}
 	ours := map[string]bool{}
 	for _, svc := range layout.Services {
+		ours[svc] = true
+	}
+	for _, svc := range layout.Infra {
 		ours[svc] = true
 	}
 	var vols []string
@@ -120,10 +125,50 @@ func (s *Service) Snapshots() (string, error) {
 	return s.Restic.Output(s.Settings().Repo, "snapshots")
 }
 
-// Stats returns the repository's raw-data stats for the dashboard.
+// Stats says how much room the repository takes, in one line for the dashboard.
 func (s *Service) Stats() (string, error) {
-	out, err := s.Restic.Output(s.Settings().Repo, "stats", "--mode", "raw-data")
-	return strings.TrimSpace(out), err
+	out, err := s.Restic.Output(s.Settings().Repo, "stats", "--mode", "raw-data", "--json")
+	if err != nil {
+		return "", err
+	}
+	var st struct {
+		Size      float64 `json:"total_size"`
+		Raw       float64 `json:"total_uncompressed_size"`
+		Snapshots int     `json:"snapshots_count"`
+	}
+	// restic prints progress lines before the JSON on some versions, and a warning on stderr can
+	// follow it: the answer is the last line that is a JSON object.
+	line := ""
+	lines := strings.Split(out, "\n")
+	for i := len(lines) - 1; i >= 0 && line == ""; i-- {
+		if l := strings.TrimSpace(lines[i]); strings.HasPrefix(l, "{") {
+			line = l
+		}
+	}
+	if err := json.Unmarshal([]byte(line), &st); err != nil {
+		return "", fmt.Errorf("reading restic's stats: %w", err)
+	}
+	text := fmt.Sprintf("%s on disk, %d snapshot", humanSize(st.Size), st.Snapshots)
+	if st.Snapshots != 1 {
+		text += "s"
+	}
+	if st.Raw > st.Size {
+		text += fmt.Sprintf(" (%s before compression)", humanSize(st.Raw))
+	}
+	return text, nil
+}
+
+// humanSize writes a byte count the way restic does: 323.0 MiB.
+func humanSize(b float64) string {
+	units := []string{"B", "KiB", "MiB", "GiB", "TiB"}
+	i := 0
+	for b >= 1024 && i < len(units)-1 {
+		b, i = b/1024, i+1
+	}
+	if i == 0 {
+		return fmt.Sprintf("%.0f B", b)
+	}
+	return fmt.Sprintf("%.1f %s", b, units[i])
 }
 
 // Forget applies the retention policy and prunes.
@@ -162,7 +207,46 @@ func (s *Service) Check(subset string) error {
 
 // Run takes a snapshot: a fresh Nextcloud database dump, Vaultwarden's database fileset, every data
 // volume and the config, then applies the retention policy and copies to the off-site replica.
-func (s *Service) Run() error {
+func (s *Service) Run() error { return s.run(true) }
+
+// RunKeepingAll is Run without the retention policy, here and on the replica: every older
+// snapshot stays. For a backup taken on the way to restoring one of them (an app's move).
+func (s *Service) RunKeepingAll() error { return s.run(false) }
+
+// ErrCopyBroken is in a Fetch error when the app's volumes on this box were being replaced and
+// that failed part-way: they hold neither the old data nor the new.
+var ErrCopyBroken = errors.New("the copy on this server is incomplete")
+
+// IncompleteMark is the file that says an away app's volumes on this box are being replaced, or
+// were when that broke off. Fetch makes it before it touches them and removes it when they are
+// whole again. While it's there the backup leaves those volumes out of its snapshot: part old,
+// part new, they'd pass for the app's last good data — also on a later night when the app's
+// server can't even be reached.
+func IncompleteMark(repo paths.Repo, app string) string {
+	return repo.Path(paths.Backups, "incomplete-"+app)
+}
+
+// FetchWarning is a Fetch that brought the app's data whole but left something wrong behind it
+// (the app not running again on its server): the snapshot is good, and the backup still ends
+// with a problem, so that it is noticed.
+//
+// Err is what else went wrong, when the data did not come whole: the warning rides along with
+// that failure and is never lost for it.
+type FetchWarning struct {
+	Msg string
+	Err error
+}
+
+func (e *FetchWarning) Error() string {
+	if e.Err != nil {
+		return e.Err.Error() + "\n" + e.Msg
+	}
+	return e.Msg
+}
+
+func (e *FetchWarning) Unwrap() error { return e.Err }
+
+func (s *Service) run(prune bool) error {
 	cfg, err := s.preflight()
 	if err != nil {
 		return err
@@ -183,15 +267,30 @@ func (s *Service) Run() error {
 	if err := fsutil.MkdirAllOwned(staging, 0700); err != nil {
 		return err
 	}
+	// An app that was moved to another server has no containers here to dump or stop: its
+	// database steps are skipped (a container that merely happens to have that name is never
+	// touched). Its data is fetched from where it runs into the volumes it has on this box, which
+	// the snapshot then takes like any other.
+	away := s.Away()
 	var problems []string // things that went wrong but still left a usable snapshot
-	if err := s.dumpNextcloudDB(staging); err != nil {
-		fmt.Fprintln(s.Err, err)
-		problems = append(problems, err.Error())
+	stale, incomplete := s.fetchAway(away, staging, &problems)
+	// (Away, Nextcloud's dump is the one fetched from its server — or none, when it's stopped there.)
+	if away[layout.NextcloudFolder] == "" {
+		if err := s.dumpNextcloudDB(staging); err != nil {
+			fmt.Fprintln(s.Err, err)
+			problems = append(problems, err.Error())
+		}
 	}
 	// Stage ONLY Vaultwarden's SQLite DB (the one thing unsafe to copy live). Its attachments, keys
 	// and config are static files backed up live with the volume below — so the stop stays ~1s no
 	// matter how big attachments grow. vwExclude is the live DB path to skip (it'd be torn).
-	vwExclude := s.stageVaultwardenDB(staging)
+	vwExclude := ""
+	if away[layout.Vaultwarden] == "" {
+		vwExclude = s.stageVaultwardenDB(staging)
+	}
+
+	// The same for NetBird's databases, when the control plane runs on this box.
+	nbExclude := s.stageNetBirdDB(staging)
 
 	vols, err := s.Volumes()
 	if err != nil {
@@ -203,6 +302,11 @@ func (s *Service) Run() error {
 	if len(vols) == 0 {
 		return fmt.Errorf("no stack data volumes found — is the stack up (hsctl status)? " +
 			"refusing to take an empty backup that would then prune your good snapshots")
+	}
+	// An away app whose copy here is incomplete stays out of this snapshot.
+	for _, app := range incomplete {
+		skip := AppVolumes(vols, app)
+		vols = slices.DeleteFunc(vols, func(v string) bool { return slices.Contains(skip, v) })
 	}
 	fmt.Fprintf(s.Out, "volumes to back up (%d): %s\n", len(vols), strings.Join(vols, " "))
 	var targets []string
@@ -221,7 +325,7 @@ func (s *Service) Run() error {
 			targets = append(targets, p)
 		}
 	}
-	for _, rel := range SnapshotConfigFiles {
+	for _, rel := range append(slices.Clone(SnapshotConfigFiles), layout.InfraFiles...) {
 		if p := s.Repo.Path(rel); fsutil.Exists(p) {
 			targets = append(targets, p)
 		}
@@ -231,6 +335,9 @@ func (s *Service) Run() error {
 	if vwExclude != "" {
 		// Exclude the live (torn) DB from the volume backup; the consistent copy is in staging.
 		args = append(args, "--exclude", vwExclude)
+	}
+	for _, glob := range nbExclude {
+		args = append(args, "--exclude", glob)
 	}
 	if err := s.Restic.Run(cfg.Repo, append(args, targets...)...); err != nil {
 		var ee *exec.ExitError
@@ -245,7 +352,10 @@ func (s *Service) Run() error {
 	// The snapshot is safely written — record that now, so a later prune failure doesn't make the
 	// dashboard claim the backup itself is overdue.
 	s.stamp(paths.LastBackup)
-	if cfg.Retention != "" {
+	if len(stale) > 0 {
+		// Whatever older snapshot holds such an app's last good data must not be the one that goes.
+		problems = append(problems, fmt.Sprintf("old snapshots were NOT pruned, so the last backup that reached %s stays", strings.Join(stale, ", ")))
+	} else if prune && cfg.Retention != "" {
 		args, err := ForgetArgs(cfg.Retention)
 		if err != nil {
 			return fmt.Errorf("the snapshot was saved, but old ones were NOT pruned: %w\n"+
@@ -258,15 +368,169 @@ func (s *Service) Run() error {
 	// The off-site copy goes with every backup — nightly included — so it never quietly falls behind.
 	if cfg.ReplicaRepo != "" {
 		fmt.Fprintln(s.Out, "\n== off-site replica ==")
-		if err := s.replicate(cfg); err != nil {
+		if err := s.replicate(cfg, prune && len(stale) == 0); err != nil {
 			problems = append(problems, "copying it off-site failed: "+FirstLine(err.Error()))
 		}
 	}
 	if len(problems) > 0 {
-		return fmt.Errorf("the snapshot was saved, but with problems:\n  %s", strings.Join(problems, "\n  "))
+		return &ProblemsError{Problems: problems, Stale: stale}
 	}
 	return nil
 }
+
+// ProblemsError is a backup that saved its snapshot, but not everything went right.
+type ProblemsError struct {
+	Problems []string
+	// Stale are the apps on another server whose data couldn't be fetched: the snapshot has them
+	// as of the last backup that reached them, not as they are now.
+	Stale []string
+}
+
+func (e *ProblemsError) Error() string {
+	return "the snapshot was saved, but with problems:\n  " + strings.Join(e.Problems, "\n  ")
+}
+
+// fetchAway brings in the data of every app that runs on another server (Fetch) and returns the
+// apps it couldn't reach, each with a line in problems. Such an app is NOT freshly backed up: the
+// snapshot still takes the volumes it has on this box — its data as of the last backup that
+// reached it — and whatever of it is in staging from then stays there with them.
+//
+// incomplete are those of them whose volumes here were being replaced when a fetch broke off, now
+// or on an earlier night (IncompleteMark): part old, part new, they are left out of the snapshot,
+// which says so. The other apps are backed up as ever, and the next fetch that goes through
+// fills the volumes again.
+func (s *Service) fetchAway(away map[string]string, staging string, problems *[]string) (stale, incomplete []string) {
+	for _, app := range layout.Apps() {
+		place := away[app]
+		if place == "" {
+			continue
+		}
+		if s.Fetch == nil {
+			fmt.Fprintf(s.Out, "%s runs on %s: this snapshot doesn't have its data there — only the copy it left "+
+				"on this server, while that's kept\n", app, place)
+			// A database staged before the move would pass for a fresh one beside that copy.
+			switch app {
+			case layout.NextcloudFolder:
+				_ = os.Remove(filepath.Join(staging, NextcloudDumpFile))
+			case layout.Vaultwarden:
+				_ = os.RemoveAll(filepath.Join(staging, layout.Vaultwarden))
+			}
+			continue
+		}
+		fmt.Fprintf(s.Out, "== %s runs on %s: fetching its data ==\n", app, place)
+		err := s.Fetch(app, staging)
+		if err == nil && fsutil.Exists(IncompleteMark(s.Repo, app)) {
+			// Nothing was fetched (the app has no volumes left on its server), and the copy here
+			// is still the one a fetch broke off in.
+			err = fmt.Errorf("nothing of it was fetched from %s", place)
+		}
+		if err != nil {
+			var warn *FetchWarning
+			if errors.As(err, &warn) {
+				// (Fetch has said it once already, when it happened.)
+				*problems = append(*problems, warn.Msg)
+				if err = warn.Err; err == nil {
+					continue
+				}
+			}
+			if fsutil.Exists(IncompleteMark(s.Repo, app)) {
+				msg := fmt.Sprintf("%s (on %s) is NOT in this snapshot: the copy of its data on this server is incomplete — replacing it "+
+					"with the data from %s broke off part-way, now or in an earlier backup — and this time: %s. An incomplete copy is "+
+					"left out rather than saved as the app's data; the earlier snapshots hold it. Fix what stopped it (a full disk?); "+
+					"the next backup that fetches its data from %s whole fills the copy again", app, place, place, FirstLine(err.Error()), place)
+				fmt.Fprintln(s.Err, msg)
+				*problems = append(*problems, msg)
+				stale, incomplete = append(stale, app), append(incomplete, app)
+				continue
+			}
+			msg := fmt.Sprintf("%s (on %s) is NOT freshly backed up: its data couldn't be fetched (%s). This snapshot has it as of the "+
+				"last backup that reached it. If %s is gone for good: sudo hsctl apps move %s --to homeserver --source-gone --latest",
+				app, place, FirstLine(err.Error()), place, app)
+			fmt.Fprintln(s.Err, msg)
+			*problems = append(*problems, msg)
+			stale = append(stale, app)
+		}
+	}
+	return stale, incomplete
+}
+
+// NetBirdStaging is the folder in staging that holds the control plane's databases.
+const NetBirdStaging = "netbird"
+
+// stageNetBirdDB copies the control plane's SQLite databases (the devices, the logins, the
+// events) into staging/netbird/ while netbird-server is stopped for that moment, and returns the
+// glob of the live ones to EXCLUDE from the volume backup. Read while the server writes them, a
+// database and its journal can be torn, and the restore would bring back a control plane that
+// doesn't open — every device joining again is what this backup is there to prevent. The files
+// are small, so the stop is a second or two: devices that are connected to each other stay so,
+// and the server's own connections come back by themselves.
+//
+// Best-effort, like stageVaultwardenDB: with the control plane elsewhere or stopped (its volume is
+// then at rest), or when a step fails, nothing is staged and it returns "" — the backup takes the
+// live volume whole. Put lays the staged files over the volume.
+func (s *Service) stageNetBirdDB(staging string) (exclude []string) {
+	// Last run's copy goes first, whatever happens next: laid over a newer volume it would undo it.
+	dest := filepath.Join(staging, NetBirdStaging)
+	if err := os.RemoveAll(dest); err != nil {
+		fmt.Fprintln(s.Err, "netbird: clearing staging dir:", err)
+		return nil
+	}
+	svc := layout.NetBirdServer
+	if s.Docker.ContainerState(svc) != "running" {
+		return nil
+	}
+	mp, err := s.Docker.VolumeMountpoint(layout.NetBirdVolume)
+	if err != nil {
+		return nil // a container of that name that isn't the bundle's
+	}
+	if err := fsutil.MkdirAllOwned(dest, 0700); err != nil {
+		fmt.Fprintln(s.Err, "netbird: staging mkdir:", err)
+		return nil
+	}
+	restart := func() error {
+		_, err := s.Docker.Output(s.Repo.Root, "start", svc)
+		return err
+	}
+	closeWindow := StopWindow(s.Err, svc, restart, func() bool { return s.Docker.ContainerState(svc) == "running" })
+	if _, err := s.Docker.Output(s.Repo.Root, "stop", svc); err != nil {
+		closeWindow()
+		_ = os.RemoveAll(dest)
+		fmt.Fprintf(s.Err, "netbird: stop failed, backing up its live volume as-is: %v\n", err)
+		return nil
+	}
+	// Always, even if the copy fails: the VPN's control plane is never left down.
+	defer func() {
+		if err := restart(); err != nil {
+			fmt.Fprintln(s.Err, "netbird: WARNING — failed to restart the control plane after the backup, start it: docker start "+svc+":", err)
+		}
+		closeWindow()
+	}()
+	var files []string
+	for _, name := range netBirdDBs {
+		glob := filepath.Join(mp, name+"*")
+		found, _ := filepath.Glob(glob)
+		files, exclude = append(files, found...), append(exclude, glob)
+	}
+	if len(files) == 0 {
+		_ = os.RemoveAll(dest)
+		return nil
+	}
+	for _, f := range files {
+		if err := fsutil.CopyFile(f, filepath.Join(dest, filepath.Base(f)), s.Err); err != nil {
+			_ = os.RemoveAll(dest)
+			fmt.Fprintln(s.Err, "netbird: copying its databases to staging failed, backing up its live volume as-is:", err)
+			return nil
+		}
+	}
+	fmt.Fprintf(s.Out, "netbird: copied its %d database file(s) while the control plane was stopped for a moment\n", len(files))
+	return exclude
+}
+
+// netBirdDBs are the SQLite databases the control plane writes (each with its journals: store.db,
+// store.db-wal, …): the devices and their keys, the logins, the event and access logs. What else
+// is in its volume is reference data it downloads — the GeoNames database is tens of megabytes,
+// and copying that too would stretch the stop.
+var netBirdDBs = []string{"store.db", "idp.db", "events.db", "access_logs.db"}
 
 // Replicate copies every snapshot the off-site replica doesn't have yet.
 func (s *Service) Replicate() error {
@@ -274,14 +538,15 @@ func (s *Service) Replicate() error {
 	if err != nil {
 		return err
 	}
-	return s.replicate(cfg)
+	return s.replicate(cfg, true)
 }
 
 // replicate copies every snapshot the off-site replica doesn't have yet from the primary repo
 // (`restic copy` — incremental and deduplicated), creating the replica repo on first run, then
 // applies the same retention there. Combined with the primary this gives 3-2-1 coverage: the
-// replica survives fire/theft/disk death at home.
-func (s *Service) replicate(cfg Settings) error {
+// replica survives fire/theft/disk death at home. Without prune the retention is left for another
+// run (see Run: an app that couldn't be fetched keeps its last good snapshot there too).
+func (s *Service) replicate(cfg Settings, prune bool) error {
 	if cfg.ReplicaRepo == "" {
 		return fmt.Errorf("no off-site replica configured. Set one first:\n"+
 			"  hsctl backup config --replica sftp:user@nas:/backups   (or s3:host/bucket, or a local path)\n"+
@@ -309,7 +574,7 @@ func (s *Service) replicate(cfg Settings) error {
 		return fmt.Errorf("copy to replica: %w", err)
 	}
 	s.stamp(paths.LastReplica)
-	if cfg.Retention != "" {
+	if prune && cfg.Retention != "" {
 		args, err := ForgetArgs(cfg.Retention)
 		if err != nil {
 			return fmt.Errorf("copied, but the replica was NOT pruned: %w", err)
@@ -366,32 +631,23 @@ func (s *Service) stageVaultwardenDB(staging string) (excludePath string) {
 	// would skip the deferred restart below and leave the password manager down — and stopped on
 	// purpose, so `restart: unless-stopped` wouldn't even bring it back after a reboot. Catch it,
 	// restart Vaultwarden, then exit.
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-	windowDone := make(chan struct{})
-	go func() {
-		select {
-		case sig := <-sigs:
-			fmt.Fprintf(s.Err, "\nvaultwarden: interrupted (%v) during the backup's brief stop — restarting it before exiting\n", sig)
-			_, _ = s.Docker.Output(s.Repo.Root, "start", svc)
-			os.Exit(130)
-		case <-windowDone:
-		}
-	}()
+	restart := func() error {
+		_, err := s.Docker.Output(s.Repo.Root, "start", svc)
+		return err
+	}
+	closeWindow := StopWindow(s.Err, svc, restart, func() bool { return s.Docker.ContainerState(svc) == "running" })
 	if _, err := s.Docker.Output(s.Repo.Root, "stop", svc); err != nil {
-		signal.Stop(sigs)
-		close(windowDone)
+		closeWindow()
 		_ = os.RemoveAll(dest)
 		fmt.Fprintf(s.Err, "vaultwarden: stop failed, backing up live volume as-is: %v\n", err)
 		return ""
 	}
 	// Always restart, even if the copy fails — never leave the password manager down.
 	defer func() {
-		if _, err := s.Docker.Output(s.Repo.Root, "start", svc); err != nil {
+		if err := restart(); err != nil {
 			fmt.Fprintln(s.Err, "vaultwarden: WARNING — failed to restart after backup, start it manually:", err)
 		}
-		signal.Stop(sigs)
-		close(windowDone)
+		closeWindow()
 	}()
 	if !fsutil.Exists(filepath.Join(mp, "db.sqlite3")) {
 		_ = os.RemoveAll(dest)
@@ -417,6 +673,20 @@ func (s *Service) stageVaultwardenDB(staging string) (excludePath string) {
 	// Exclude the live DB fileset from the volume backup — the consistent copy is in staging.
 	// restic matches this glob against each file's absolute path.
 	return filepath.Join(mp, "db.sqlite3*")
+}
+
+// StopWindow guards the stretch during which a backup has an app stopped on purpose, here or on
+// the server it runs on: an interrupt meanwhile restarts the app before the process exits (130) —
+// and keeps it started, should the stop still have been under way (running says whether it runs).
+// The caller stops the app after this and, when its copy is done, restarts it and calls the
+// function StopWindow returned.
+func StopWindow(errw io.Writer, what string, restart func() error, running func() bool) (closeWindow func()) {
+	return interrupt.On(func(sig os.Signal) {
+		fmt.Fprintf(errw, "\n%s: interrupted (%v) during the backup's brief stop — restarting it before exiting\n", what, sig)
+		if err := interrupt.StartAgain(restart, running); err != nil {
+			fmt.Fprintf(errw, "%s could NOT be started again (%v) — start it by hand\n", what, err)
+		}
+	})
 }
 
 // NextcloudDumpFile is the consistent Postgres dump inside the staging dir.

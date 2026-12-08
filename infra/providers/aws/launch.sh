@@ -1,0 +1,33 @@
+#!/bin/sh
+# First boot of the control-plane VPS. Lightsail runs this once, as root. It only prepares the box:
+# Docker, automatic security updates, and Docker access for the login user. hsctl copies the
+# NetBird bundle over SSH afterwards and waits for this script with `cloud-init status --wait`.
+set -eu
+export DEBIAN_FRONTEND=noninteractive
+
+apt-get update
+apt-get install -y ca-certificates curl unattended-upgrades
+
+# Docker from Docker's own Debian repository: Debian's packages lag behind the compose features the
+# bundle uses.
+install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+chmod a+r /etc/apt/keyrings/docker.asc
+. /etc/os-release
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian $VERSION_CODENAME stable" \
+  >/etc/apt/sources.list.d/docker.list
+apt-get update
+apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+
+# Security updates install themselves; the box reboots for one at 04:00 (UTC) if it has to. Devices
+# keep their tunnels through that; only new connections wait.
+cat >/etc/apt/apt.conf.d/52homeserver <<'EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-Time "04:00";
+EOF
+
+# The image's login user (uid 1000: "admin" on Debian) is the one hsctl's key logs in as.
+login=$(getent passwd 1000 | cut -d: -f1)
+usermod -aG docker "$login"

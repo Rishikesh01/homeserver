@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/envfile"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/images"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/infra"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/layout"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
 )
@@ -83,6 +85,24 @@ func (s *Service) Uninstall(data, all, yes bool) error {
 		fmt.Fprintln(s.Out, "\nKept: the app data volumes (your data) and the backups — restorable any time.")
 		fmt.Fprintln(s.Out, "(--data also deletes the volumes; --all deletes volumes and backups.)")
 	}
+	// What hsctl made outside this machine isn't touched by any tier, and a VPS keeps costing money.
+	if made := madeOutside(repo); len(made) > 0 {
+		fmt.Fprintln(s.Out, "\nNOT removed: what remote access set up outside this machine — a VPS (it keeps costing")
+		fmt.Fprintln(s.Out, "money) and the control plane's public DNS record. Tear those down FIRST, while hsctl and")
+		fmt.Fprintln(s.Out, "its tokens are still here:  hsctl infra destroy "+strings.Join(made, " ; hsctl infra destroy "))
+		fmt.Fprintln(s.Out, "(infra/state/, the only record of them, is kept either way.)")
+	}
+	// Apps that were moved to another server: nothing there is touched by any tier, and the copy
+	// of their data on this box — which the backups are taken from — is app data like the rest.
+	there, here := s.Elsewhere()
+	if len(there) > 0 {
+		fmt.Fprintln(s.Out, "\nNOT removed: what is on other servers — "+strings.Join(there, "; ")+".")
+		fmt.Fprintln(s.Out, "Bring those apps home first (sudo hsctl apps move <app> --to homeserver) and delete old copies")
+		fmt.Fprintln(s.Out, "(hsctl apps remove-old <app>), while hsctl still knows where they are.")
+	}
+	if data && len(here) > 0 {
+		fmt.Fprintln(s.Out, "\nDeleted with the app data: "+strings.Join(here, "; ")+".")
+	}
 	fmt.Fprintln(s.Out)
 
 	// Deleting data always demands a typed, interactive double confirmation — --yes
@@ -121,8 +141,23 @@ func (s *Service) Uninstall(data, all, yes bool) error {
 		}
 		for _, f := range appDirs {
 			fmt.Fprintf(s.Out, "-- %s\n", filepath.Base(filepath.Dir(f)))
+			// A bundle never set up on this box (the NetBird control plane, say) lacks the
+			// settings its compose file requires, and has nothing to remove.
+			if s.Docker.Quiet(filepath.Dir(f), "compose", "config", "--quiet") != nil {
+				fmt.Fprintln(s.Out, "   never set up here: nothing to remove")
+				continue
+			}
 			if err := s.Docker.Run(filepath.Dir(f), downArgs...); err != nil {
 				fmt.Fprintf(s.Out, "   warning: %v (continuing)\n", err)
+			}
+		}
+		// A switched-off overlay (VPN mode's Caddy, say) isn't part of the compose runs above, so
+		// its image — kept on disk so switching the mode back on works offline — would outlive us.
+		if pins, err := images.New(s.Repo, nil).Pins(); err == nil {
+			for _, p := range pins {
+				if filepath.Base(p.File) != "docker-compose.yml" && runQuiet("docker", "rmi", p.Image) == nil {
+					fmt.Fprintf(s.Out, "   removed image %s\n", p.Image)
+				}
 			}
 		}
 		fmt.Fprintln(s.Out, "-- sweeping orphaned app containers (renamed/removed dirs)")
@@ -215,4 +250,18 @@ func (s *Service) Uninstall(data, all, yes bool) error {
 	fmt.Fprintf(s.Out, "The repo checkout was kept%s; when you're sure, remove it with:  sudo rm -rf %s\n",
 		map[bool]string{true: "", false: " (it may hold your backups)"}[all], repo)
 	return nil
+}
+
+// madeOutside lists the Terraform roots that have made something outside this machine: the VPS
+// providers with a server standing, and the public DNS record.
+func madeOutside(repo string) []string {
+	states, _ := filepath.Glob(filepath.Join(repo, "infra", "state", "*", "terraform.tfstate"))
+	var out []string
+	for _, st := range states {
+		// NetBird's configuration lives on the control plane itself: it goes with the server.
+		if root := filepath.Base(filepath.Dir(st)); root != "netbird" && infra.Standing(st) {
+			out = append(out, root)
+		}
+	}
+	return out
 }

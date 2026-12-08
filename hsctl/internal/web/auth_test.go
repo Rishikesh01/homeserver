@@ -159,6 +159,9 @@ func TestThrottle(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			// Every wrong password costs the server's pause, and each case has a dashboard and a
+			// checkout of its own (the lockouts are the dashboard's): they run side by side.
+			t.Parallel()
 			got := tc.steps(newDash(t, itest.Repo(t), nil))
 			if fmt.Sprint(got) != fmt.Sprint(tc.want) {
 				t.Errorf("codes %v, want %v", got, tc.want)
@@ -220,6 +223,9 @@ func TestSameOrigin(t *testing.T) {
 		{"referer only, sibling", map[string]string{"Referer": "https://10.0.0.5:8447/x"}, false},
 		{"referer only, own", map[string]string{"Referer": "http://" + host + "/admin"}, true},
 		{"opaque origin", map[string]string{"Origin": "null"}, false},
+		// VPN mode: the dashboard is dash.<app domain>, and its sibling apps live on the same site.
+		{"own page over the VPN", map[string]string{"Origin": "https://dash.home.example.com", "X-Forwarded-Proto": "https", "Host": "dash.home.example.com"}, true},
+		{"sibling app over the VPN", map[string]string{"Origin": "https://vault.home.example.com", "X-Forwarded-Proto": "https", "Host": "dash.home.example.com"}, false},
 		{"no browser headers (curl)", nil, true},
 	}
 	for _, tc := range cases {

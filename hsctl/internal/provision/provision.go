@@ -5,6 +5,7 @@
 package provision
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -188,9 +189,10 @@ Step-by-step per device: see ONBOARDING.md
 
 // Apply writes the non-secret settings in c into the .env files that already exist, and returns a
 // line per value it changed. Secrets are never touched. Values hsctl doesn't own are left alone:
-// VW_DOMAIN and NC_TRUSTED_DOMAINS only have the old server IP swapped for the new one (so a
-// hand-set hostname survives), and HOME_UPSTREAM only follows the dashboard port while it still
-// points at the host gateway. Containers pick the changes up on the next `hsctl up`.
+// VW_DOMAIN only moves while it holds an address hsctl gave it (so a hand-set one survives),
+// NC_TRUSTED_DOMAINS only has hsctl's own entries swapped, and HOME_UPSTREAM only follows the
+// dashboard port while it still points at the host gateway. Containers pick the changes up on the
+// next `hsctl up`.
 func (s *Service) Apply(c config.Settings) ([]string, error) {
 	var changed []string
 	set := func(rel, key, val string) error {
@@ -217,7 +219,7 @@ func (s *Service) Apply(c config.Settings) ([]string, error) {
 	}
 
 	caddy, _ := envfile.Read(s.Repo.Path("caddy/.env"))
-	oldIP := caddy["SERVER_IP"]
+	oldIP, oldDomain := caddy["SERVER_IP"], caddy["APP_DOMAIN"]
 	vaultPort := caddy["VAULT_HTTPS"]
 	if vaultPort == "" {
 		vaultPort = "8443"
@@ -233,16 +235,56 @@ func (s *Service) Apply(c config.Settings) ([]string, error) {
 	if up := caddy["HOME_UPSTREAM"]; up == "" || strings.HasPrefix(up, "host.docker.internal:") {
 		steps = append(steps, step{"caddy/.env", "HOME_UPSTREAM", fmt.Sprintf("host.docker.internal:%d", c.UIPort)})
 	}
-	if oldIP != "" && oldIP != c.ServerIP {
-		if kv, err := envfile.Read(s.Repo.Path("vaultwarden/.env")); err == nil {
-			if d := kv["VW_DOMAIN"]; d == "https://"+oldIP+":"+vaultPort || d == "" {
-				steps = append(steps, step{"vaultwarden/.env", "VW_DOMAIN", "https://" + c.ServerIP + ":" + vaultPort})
+	// VPN mode: Caddy's compose run takes in its VPN overlay, with the domain and NetBird's range.
+	// Switched off, the overlay goes and the VPN values stay, so switching back on needs nothing
+	// re-entered. (The DNS token is a secret: `hsctl vpn enable` writes it, never this.)
+	if c.VPN {
+		files := layout.VPNComposeFiles
+		if fsutil.Exists(s.Repo.Path(layout.Proxy, layout.ComposeOverride)) {
+			files += ":" + layout.ComposeOverride
+		}
+		steps = append(steps,
+			step{"caddy/.env", "COMPOSE_FILE", files},
+			step{"caddy/.env", "APP_DOMAIN", c.AppDomain},
+			step{"caddy/.env", "VPN_RANGE", c.VPNRange})
+	} else if cur, ok := caddy["COMPOSE_FILE"]; ok {
+		if _, err := envfile.RemoveKeys(s.Repo.Path("caddy/.env"), "COMPOSE_FILE"); err != nil {
+			return changed, fmt.Errorf("update caddy/.env: %w", err)
+		}
+		changed = append(changed, fmt.Sprintf("caddy/.env: COMPOSE_FILE %s -> (unset)", cur))
+	}
+	// Where Vaultwarden says it lives — the links in its emails, and the origin passkeys are bound
+	// to: its VPN name in VPN mode, else its LAN address. It only moves while it holds one of the
+	// addresses hsctl gives it.
+	if kv, err := envfile.Read(s.Repo.Path("vaultwarden/.env")); err == nil {
+		lan := func(ip string) string { return "https://" + ip + ":" + vaultPort }
+		vpn := func(domain string) string { return "https://vault." + domain }
+		want := lan(c.ServerIP)
+		if c.VPN {
+			want = vpn(c.AppDomain)
+		}
+		cur := kv["VW_DOMAIN"]
+		ours := cur == "" || cur == lan(c.ServerIP) || (oldIP != "" && cur == lan(oldIP)) ||
+			(c.AppDomain != "" && cur == vpn(c.AppDomain)) || (oldDomain != "" && cur == vpn(oldDomain))
+		if ours {
+			steps = append(steps, step{"vaultwarden/.env", "VW_DOMAIN", want})
+		}
+	}
+	// Nextcloud's first-install trust list (a running Nextcloud keeps its own; `hsctl up` brings
+	// that in step): the server IP, plus its VPN name in VPN mode.
+	if kv, err := envfile.Read(s.Repo.Path("nextcloud/.env")); err == nil {
+		trusted := kv["NC_TRUSTED_DOMAINS"]
+		if oldIP != "" && oldIP != c.ServerIP {
+			trusted = swapField(trusted, oldIP, c.ServerIP)
+		}
+		if c.VPN {
+			old := "cloud." + oldDomain
+			if oldDomain == "" {
+				old = ""
 			}
+			trusted = swapField(trusted, old, "cloud."+c.AppDomain)
 		}
-		if kv, err := envfile.Read(s.Repo.Path("nextcloud/.env")); err == nil {
-			steps = append(steps, step{"nextcloud/.env", "NC_TRUSTED_DOMAINS",
-				swapField(kv["NC_TRUSTED_DOMAINS"], oldIP, c.ServerIP)})
-		}
+		steps = append(steps, step{"nextcloud/.env", "NC_TRUSTED_DOMAINS", trusted})
 	}
 	for _, st := range steps {
 		if err := set(st.rel, st.key, st.val); err != nil {
@@ -267,8 +309,9 @@ func swapField(list, old, new string) string {
 	return strings.Join(f, " ")
 }
 
-// CaddyEnv is the content of caddy/.env for c. It holds no secrets — just the server IP (cert
-// SAN), the ACME contact and where the host-side dashboard listens.
+// CaddyEnv is the content of caddy/.env for c. It holds the server IP (cert SAN), the ACME
+// contact and where the host-side dashboard listens — and no secret, until VPN mode adds the DNS
+// provider's token to the file (vpn.Enable), which Caddy needs for the app names' certificates.
 func CaddyEnv(c config.Settings) string {
 	return fmt.Sprintf(
 		"SERVER_IP=%s\nACME_EMAIL=%s\n"+
@@ -323,9 +366,9 @@ func (s *Service) MigrateSharedNetworkEnv() {
 	}
 }
 
-// TrustNextcloudIP adds a new server IP to a running Nextcloud's own trusted_domains: Nextcloud only
-// reads NC_TRUSTED_DOMAINS on its first install, so without this an IP change locks it behind
-// "access through untrusted domain".
+// TrustNextcloudIP adds a new server IP — or, in VPN mode, Nextcloud's VPN name — to a running
+// Nextcloud's own trusted_domains: Nextcloud only reads NC_TRUSTED_DOMAINS on its first install, so
+// without this an IP change locks it behind "access through untrusted domain".
 func (s *Service) TrustNextcloudIP(ip string) {
 	if s.Docker.ContainerState(layout.NextcloudApp) != "running" {
 		fmt.Fprintln(s.Out, "  (Nextcloud isn't running — `hsctl up` adds the new IP to its trusted domains.)")
@@ -338,26 +381,58 @@ func (s *Service) TrustNextcloudIP(ip string) {
 	}
 }
 
-// EnsureNextcloudTrusts makes sure ip is in Nextcloud's trusted_domains (via occ), reporting whether
-// it had to add it. It errors while Nextcloud isn't installed/ready yet.
+// EnsureNextcloudTrusts makes sure ip (an address or a hostname) is in Nextcloud's trusted_domains
+// (via occ), reporting whether it had to add it. It errors while Nextcloud isn't installed/ready yet.
 func (s *Service) EnsureNextcloudTrusts(ip string) (bool, error) {
+	return TrustNextcloud(func(args ...string) (string, error) { return s.Docker.Combined(s.Repo.Root, args...) }, ip)
+}
+
+// TrustNextcloud is EnsureNextcloudTrusts for a Nextcloud wherever it runs: docker runs a docker
+// command on that machine and returns what it printed.
+func TrustNextcloud(docker func(args ...string) (string, error), ip string) (bool, error) {
 	occ := func(args ...string) (string, error) {
-		return s.Docker.Combined(s.Repo.Root, append([]string{"exec", "-u", "www-data", layout.NextcloudApp, "php", "occ"}, args...)...)
+		return docker(append([]string{"exec", "-u", "www-data", layout.NextcloudApp, "php", "occ"}, args...)...)
 	}
-	out, err := occ("config:system:get", "trusted_domains")
+	// As JSON, so that a read that isn't the whole list (a warning on the first line, a Nextcloud
+	// still starting) fails here instead of looking like a short list: the new entry goes in at
+	// the first free index, and a short list would put it on top of an existing address.
+	out, err := occ("config:system:get", "trusted_domains", "--output=json")
 	if err != nil {
 		return false, fmt.Errorf("occ: %s", strings.TrimSpace(out))
 	}
-	domains := strings.Fields(out)
-	for _, d := range domains {
-		if d == ip {
-			return false, nil
-		}
+	next, has, err := trustedDomains(out, ip)
+	if err != nil {
+		return false, err
 	}
-	if out, err := occ("config:system:set", "trusted_domains", strconv.Itoa(len(domains)), "--value="+ip); err != nil {
+	if has {
+		return false, nil
+	}
+	if out, err := occ("config:system:set", "trusted_domains", strconv.Itoa(next), "--value="+ip); err != nil {
 		return false, fmt.Errorf("occ: %s", strings.TrimSpace(out))
 	}
 	return true, nil
+}
+
+// trustedDomains reads occ's JSON for trusted_domains: whether name is in it, and the first index
+// after every used one. Nextcloud prints a list, or an object keyed by index once an entry in the
+// middle was deleted, so counting the entries isn't enough.
+func trustedDomains(out, name string) (next int, has bool, err error) {
+	out = strings.TrimSpace(out)
+	var list []string
+	if json.Unmarshal([]byte(out), &list) == nil {
+		return len(list), slices.Contains(list, name), nil
+	}
+	var byIndex map[string]string
+	if err := json.Unmarshal([]byte(out), &byIndex); err != nil {
+		return 0, false, fmt.Errorf("Nextcloud's trusted domains can't be read yet: %.200s", out)
+	}
+	for k, v := range byIndex {
+		if i, err := strconv.Atoi(k); err == nil && i >= next {
+			next = i + 1
+		}
+		has = has || v == name
+	}
+	return next, has, nil
 }
 
 // MissingEnv lists what `up` needs but setup hasn't generated: the .env of every ENABLED core app,
