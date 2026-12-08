@@ -173,6 +173,16 @@ func (s *Service) Show() error {
 		fmt.Fprintf(s.Out, "%-28s %s\n", it.label+":", v)
 		any = true
 	}
+	// The owner of a NetBird control plane of your own, as hsctl made it: the login to NetBird's
+	// admin dashboard, and the one devices are signed in with.
+	if kv, err := envfile.Read(s.Repo.Path(paths.NetBirdOwner)); err == nil && kv["NB_OWNER_PASSWORD"] != "" {
+		fmt.Fprintf(s.Out, "%-28s %s  (user '%s': NetBird's admin dashboard, and signing devices in)\n",
+			"NetBird owner:", kv["NB_OWNER_PASSWORD"], kv["NB_OWNER_EMAIL"])
+		any = true
+	} else if err != nil && fsutil.Unreadable(s.Repo.Path(paths.NetBirdOwner)) {
+		fmt.Fprintf(s.Out, "%-28s (can't read %s)\n", "NetBird owner:", paths.NetBirdOwner)
+		blocked = append(blocked, paths.NetBirdOwner)
+	}
 	for _, f := range []struct{ label, rel, note string }{
 		{"Backup password:", paths.ResticPassword, " (keep a copy off this machine)"},
 		{"Dashboard:", paths.UIPassword, " (user 'admin')"},

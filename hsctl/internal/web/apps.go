@@ -76,6 +76,13 @@ type movePlan struct {
 	Places                        []movePlace // every place offered to at least one app
 	Servers                       []serverRow
 	Old                           []oldCopy
+	// Unsaved are the apps whose only move — back to their old copy — replaces data no backup has.
+	Unsaved []unsavedCopy
+}
+
+// unsavedCopy is an app whose old copy holds what was written to it after the snapshot it left with.
+type unsavedCopy struct {
+	App, Name, On string
 }
 
 type appsData struct {
@@ -161,6 +168,9 @@ func (s *Server) movePlan(tiles []stack.App) movePlan {
 			offered[id] = true
 		}
 		p.Apps = append(p.Apps, moveApp{Dir: at.App, Name: names[at.App], On: placeWords(at.On), To: to})
+		if at.Unsaved && slices.Contains(to, at.Previous) {
+			p.Unsaved = append(p.Unsaved, unsavedCopy{App: at.App, Name: names[at.App], On: placeWords(at.Previous)})
+		}
 	}
 	for _, m := range append([]movePlace{{relocate.Home, "This server"}}, away...) {
 		if offered[m.ID] {
@@ -260,6 +270,16 @@ func (s *Server) handleAppsMove(w http.ResponseWriter, r *http.Request) {
 	args := []string{"apps", "move", app, "--to", to}
 	if snap != "" {
 		args = append(args, "--snapshot", snap)
+	}
+	// Checked here as well as by hsctl, like the deletion of an old copy: the move back replaces
+	// the only copy of what was written to the app on that server.
+	if slices.ContainsFunc(plan.Unsaved, func(u unsavedCopy) bool { return u.App == app }) {
+		if strings.TrimSpace(r.FormValue("confirm")) != app {
+			http.Error(w, "The copy of "+app+" kept on "+placeWords(to)+" holds data no backup has, and this move replaces it. Type "+
+				app+" in the confirmation field to go ahead — nothing was started.", http.StatusForbidden)
+			return
+		}
+		args = append(args, "--confirm", app)
 	}
 	if j, ok := s.startJob(w, r, "apps-move", "Move "+app+" to "+placeWords(to), args); ok {
 		writeJobID(w, j)
@@ -407,6 +427,7 @@ const appsTmpl = `{{head "Apps"}}{{shell "apps"}}
 {{if .Old}}<section class="panel warn" id="old">
 <h2>Old copies</h2>
 <p>A moved app leaves a stopped copy, with its data, where it ran before. Moving the app back there undoes the move. Delete the copy once you're sure.</p>
+{{range .Unsaved}}<div class="note"><strong>{{.Name}}:</strong> the copy kept on {{.On}} holds what was written to the app there after the snapshot it came away with. No backup has it. Moving the app back there replaces that copy with a snapshot's data, and deleting the copy removes it: either way it is gone for good.</div>{{end}}
 {{range .Old}}<form method="post" action="/admin/apps/remove-old" data-job="1" data-reload="1" style="margin-top:16px">
   <input type="hidden" name="app" value="{{.App}}">
   <label class="lbl" for="old-{{.App}}">{{.Name}}: kept on {{.On}}{{if .Since}} since {{.Since}}{{end}}</label>
@@ -432,6 +453,9 @@ const appsTmpl = `{{head "Apps"}}{{shell "apps"}}
     <select class="in" id="mvsnap" name="snapshot"><option value="">A fresh backup taken now</option>{{range .Snapshots}}<option value="{{.ID}}">The snapshot of {{.Label}}</option>{{end}}</select>
     <p class="hint">{{if .SnapErr}}The older snapshots can't be listed: {{.SnapErr}}{{else}}With an older snapshot, what changed since then is not moved. From this server, it is in the backup the move takes first, and in the old copy here only until the next backup. From another server no backup is taken: it stays only in the old copy there.{{end}}</p></div>
   </div>
+  {{if .Unsaved}}<div class="field"><label for="mvconfirm">Confirmation (only needed for the apps named here)</label>
+    {{range .Unsaved}}<p class="hint" style="margin:0 0 8px">Moving {{.Name}} back to {{.On}} replaces the copy kept there, which holds data no backup has. To go ahead, type <code>{{.App}}</code>.</p>{{end}}
+    <input class="in" id="mvconfirm" name="confirm" autocomplete="off" style="max-width:20em"></div>{{end}}
   <button class="btn">Move</button>
 </form>{{else if not (or .RemoteOff .NoToken .NoServers)}}<p class="hint">No app can be moved right now: an app has to be switched on to move.</p>{{end}}
 

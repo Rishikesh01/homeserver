@@ -24,8 +24,18 @@ sudo hsctl backup restore latest --into-volumes     # or a snapshot ID from `hsc
 On the dashboard: **Backups → Restore from a backup…**, then type `RESTORE`.
 
 > [!WARNING]
-> This wipes every data volume and replaces it with the snapshot's contents. Anything newer
-> than the snapshot is lost. It asks for confirmation first (`--yes` skips that).
+> This wipes every data volume **on this server** and replaces it with the snapshot's
+> contents. Anything newer than the snapshot is lost. It asks for confirmation first
+> (`--yes` skips that).
+
+An app that was [moved to another server](moving-apps.md) is **not** rolled back by this: it
+keeps running there with the data it has, and the next backup overwrites its restored copy
+here with that data. The restore names each such app, before it asks and again at the end,
+with the command that rolls it back too:
+
+```bash
+sudo hsctl apps move vaultwarden --to homeserver --snapshot <id>    # or --latest
+```
 
 What it does, in order:
 

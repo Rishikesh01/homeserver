@@ -319,6 +319,7 @@ const updatesTmpl = `{{head "Updates"}}{{shell "updates"}}
   {{if .RoutineN}}<button class="btn green" data-post="/admin/updates/apply" data-body="name=all" data-reload="1" data-confirm="Apply all routine updates now? The updated apps will restart briefly. (Major upgrades are skipped.)">Apply all routine updates ({{.RoutineN}})</button>{{end}}</div>
 </div>
 {{if and .Busy (not .JobID)}}<div class="note" role="status">Running now: {{.Busy}}</div>{{end}}
+{{if .Away}}<div class="note">Not checked or updated from here, because {{if eq (len .Away) 1}}it runs{{else}}they run{{end}} on another server: {{range $i, $a := .Away}}{{if $i}}, {{end}}{{$a}}{{end}}. An app there keeps the versions it was moved with. To update it, move it back to this server on the <a href="/admin/apps#move">Apps page</a>, update it here, and move it there again.</div>{{end}}
 
 {{if .Checked}}
 <section class="panel">

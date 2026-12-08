@@ -284,6 +284,40 @@ func (r *Runner) PlanDestroy(root Root) (*Plan, error) {
 	return r.plan(root, true)
 }
 
+// PlanDestroyBut is PlanDestroy that leaves standing the resources keep picks by their address
+// (and tears down nothing they need). For the NetBird root: the login Terraform itself works
+// with can't be among what it deletes.
+func (r *Runner) PlanDestroyBut(root Root, keep func(address string) bool) (*Plan, error) {
+	if !fsutil.Exists(filepath.Join(r.StateDir(root), varsName)) {
+		return nil, fmt.Errorf("%s was never applied on this box, so there's nothing to tear down", root.Path())
+	}
+	if err := r.Init(root); err != nil {
+		return nil, err
+	}
+	out, err := r.capture(root, "state", "list")
+	if err != nil {
+		return nil, err
+	}
+	var targets []string
+	kept := false
+	for _, addr := range strings.Fields(string(out)) {
+		switch {
+		case strings.HasPrefix(addr, "data."):
+		case keep(addr):
+			kept = true
+		default:
+			targets = append(targets, "-target="+addr)
+		}
+	}
+	switch {
+	case !kept:
+		return r.plan(root, true)
+	case len(targets) == 0:
+		return &Plan{Root: root}, nil // only what is kept still stands
+	}
+	return r.plan(root, true, targets...)
+}
+
 func (r *Runner) plan(root Root, destroy bool, extra ...string) (*Plan, error) {
 	args := []string{"plan", "-no-color", "-input=false", "-var-file=" + stateMount + "/" + varsName,
 		"-out=" + stateMount + "/" + planName}

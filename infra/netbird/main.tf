@@ -240,6 +240,13 @@ resource "netbird_token" "hsctl" {
   user_id         = netbird_user.hsctl.id
   name            = "hsctl"
   expiration_days = var.token_days
+
+  # This is the token Terraform itself is logged in with when hsctl renews it (-replace): the new
+  # one is made first, with the old one, and the old one is deleted last. The other way round the
+  # create call would go out with a token that no longer exists.
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 # The owner exists before Terraform does (NetBird's setup call makes them), so it's imported.

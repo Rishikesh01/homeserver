@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/access"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/config"
@@ -442,7 +443,7 @@ func TestMoveStopsAfterTheSwitch(t *testing.T) {
 			}
 			// And the old place can still be gone back to.
 			w.dnsIP = map[string]string{"homeserver": homeIP, "vps": vpsIP}[c.start]
-			if err := s.Rollback(""); err != nil {
+			if err := s.Rollback("", false); err != nil {
 				t.Fatalf("Rollback = %v", err)
 			}
 			if got := store.Load().ControlPlane; got != c.start || !w.running[from[c.start]+"/controlplane"] {
@@ -495,13 +496,13 @@ func TestRemoveOld(t *testing.T) {
 			prep: func(s *access.Service) {
 				s.ServerBusy = func(ip string) error { return errors.New("the server at " + ip + " still holds an app") }
 			}, wantName: access.VPSName, wantErr: "the server at " + awsServer.IP + " still holds an app"},
-		// What the state calls old is where the settings say it runs: never deleted.
+		// What the state calls old is where the settings say it runs (a rebuild broke off): never deleted.
 		{name: "the copy on this server is the one in use", on: "homeserver",
 			st:       access.State{Previous: "homeserver"},
-			wantName: "homeserver", wantErr: "runs there right now"},
+			wantName: "homeserver", wantErr: "the settings still say it runs there"},
 		{name: "the VPS is the one in use", on: "vps", prov: "aws",
 			st:       access.State{Servers: map[string]access.Server{"aws": awsServer}, Previous: "vps", PreviousProvider: "aws"},
-			wantName: access.VPSName, wantErr: "runs there right now"},
+			wantName: access.VPSName, wantErr: "the settings still say it runs there"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, w, store := setup(t)
@@ -581,7 +582,7 @@ func TestRemoveOld(t *testing.T) {
 			if err := s.RemoveOld(c.wantName); err == nil || !strings.Contains(err.Error(), "no old control plane left") {
 				t.Errorf("a second removal = %v", err)
 			}
-			if err := s.Rollback(""); err == nil || !strings.Contains(err.Error(), "nothing to go back to") {
+			if err := s.Rollback("", false); err == nil || !strings.Contains(err.Error(), "nothing to go back to") {
 				t.Errorf("Rollback once the old place is gone = %v", err)
 			}
 		})
@@ -608,6 +609,37 @@ func appliedServers(w *world) []string {
 	}
 	slices.Sort(ids)
 	return ids
+}
+
+// TestDestroyedOldServer: once `hsctl infra destroy` has torn the control plane's old VPS down,
+// it is no longer the place to go back to: a rollback would make a new, empty server there.
+func TestDestroyedOldServer(t *testing.T) {
+	s, w, store := setup(t)
+	put(t, s, w, store, "homeserver", "", access.State{Servers: map[string]access.Server{"aws": awsServer},
+		Previous: "vps", PreviousProvider: "aws", MovedAt: "2026-12-01T10:00:00Z"})
+	// While it stands, nothing is forgotten.
+	if err := s.ForgetDestroyed("aws"); err != nil || s.LoadState().Previous != "vps" {
+		t.Fatalf("ForgetDestroyed with the server standing = %v, state %+v", err, s.LoadState())
+	}
+	delete(w.applied, "aws")
+	if err := s.ForgetDestroyed("aws"); err != nil {
+		t.Fatal(err)
+	}
+	if st := s.LoadState(); st.Previous != "" || st.PreviousProvider != "" || st.MovedAt != "" || len(st.Servers) != 0 {
+		t.Errorf("state after the old server was destroyed = %+v", st)
+	}
+	before := snapshot(s, w)
+	if err := s.Rollback("", false); err == nil || !strings.Contains(err.Error(), "nothing to go back to") {
+		t.Errorf("Rollback to a destroyed server = %v", err)
+	}
+	if log := w.logSince(before.steps); len(log) > 0 {
+		t.Errorf("the refused rollback did something: %v", log)
+	}
+	// One whose record of the server is gone already, with the old place still named.
+	put(t, s, w, store, "homeserver", "", access.State{Previous: "vps", PreviousProvider: "aws"})
+	if err := s.ForgetDestroyed("aws"); err != nil || s.LoadState().Previous != "" {
+		t.Errorf("ForgetDestroyed without a server record = %v, state %+v", err, s.LoadState())
+	}
 }
 
 // TestStrayServer: a server hsctl made that nothing uses any more would be left behind, costing
@@ -665,6 +697,7 @@ func TestStrayServer(t *testing.T) {
 					host = at[c.prov]
 				}
 				w.running[host+"/controlplane"], w.dataAt[host] = true, data
+				w.joined["home"] = true // this server is on the VPN it runs
 			}
 			for _, id := range c.standing {
 				w.applied[infra.Root(id)] = map[string]any{}
@@ -798,4 +831,283 @@ func TestMoveRecoveryHints(t *testing.T) {
 			t.Errorf("devices = %v, the VPS's client up: %v; want the VPS off the VPN once the control plane has left it", w.peers, w.joined["vps"])
 		}
 	})
+}
+
+// TestBrokenOffRebuild: a rebuild at NetBird Cloud that stopped after it had said goodbye to the
+// control plane — recorded as the old one, with the settings still naming it — isn't a dead end:
+// every other command says so, and the rebuild run again finishes.
+func TestBrokenOffRebuild(t *testing.T) {
+	for _, on := range []string{"homeserver", "vps"} {
+		t.Run(on, func(t *testing.T) {
+			s, w, store := setup(t)
+			st := access.State{Previous: on}
+			prov := ""
+			if on == "vps" {
+				prov = "aws"
+				st.Servers, st.PreviousProvider = map[string]access.Server{"aws": awsServer}, "aws"
+			}
+			put(t, s, w, store, on, prov, st)
+			before := snapshot(s, w)
+			for name, call := range map[string]func() error{
+				"setup": func() error { return s.Setup(access.SetupOptions{}) },
+				"move": func() error {
+					return s.Move(access.MoveOptions{To: map[string]string{"homeserver": "vps", "vps": "homeserver"}[on], Region: "eu-central-1"})
+				},
+				"rollback":   func() error { return s.Rollback("", false) },
+				"remove-old": func() error { return s.RemoveOld(s.OldName()) },
+			} {
+				if err := call(); err == nil || !strings.Contains(err.Error(), "hsctl controlplane setup --on cloud --rebuild") {
+					t.Errorf("%s = %v, want it to say how the rebuild is finished", name, err)
+				}
+			}
+			if after := snapshot(s, w); after.settings != before.settings || after.state != before.state {
+				t.Errorf("a refusal changed something: %v", w.logSince(before.steps))
+			}
+			if err := s.Setup(access.SetupOptions{On: "cloud", Rebuild: true}); err != nil {
+				t.Fatalf("the rebuild run again = %v\n%s", err, strings.Join(w.logSince(before.steps), "\n"))
+			}
+			if got := s.LoadState(); store.Load().ControlPlane != "cloud" || got.Previous != on || !w.joined["home"] {
+				t.Errorf("after the rebuild: control plane %q, old one %q, this server on the VPN: %v", store.Load().ControlPlane, got.Previous, w.joined["home"])
+			}
+			if err := s.RemoveOld(s.OldName()); err != nil {
+				t.Errorf("RemoveOld after the rebuild = %v", err)
+			}
+		})
+	}
+}
+
+// TestNoServerIsMadeToLeave: a move or a rollback away from a VPS that doesn't stand — it was torn
+// down, or never made — is refused before the server's Terraform is touched: applied, it would
+// make a new server that costs money and has nothing on it. Nor is one made to go back to.
+func TestNoServerIsMadeToLeave(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		on   string
+		st   access.State
+		gone string
+		call func(s *access.Service) error
+		want string
+	}{
+		{"a move away from it", "vps", access.State{Servers: map[string]access.Server{"aws": awsServer}}, "aws",
+			func(s *access.Service) error { return s.Move(access.MoveOptions{To: "homeserver"}) }, "no server stands there"},
+		{"a rollback away from it", "vps", access.State{Servers: map[string]access.Server{"aws": awsServer}, Previous: "homeserver"}, "aws",
+			func(s *access.Service) error { return s.Rollback("", false) }, "no server stands there"},
+		{"a rollback to it", "homeserver", access.State{Servers: map[string]access.Server{"aws": awsServer}, Previous: "vps", PreviousProvider: "aws"}, "aws",
+			func(s *access.Service) error { return s.Rollback("", false) }, "hsctl infra destroy aws"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, w, store := setup(t)
+			prov := ""
+			if tc.on == "vps" {
+				prov = "aws"
+			}
+			put(t, s, w, store, tc.on, prov, tc.st)
+			w.joined["home"], w.running["home/controlplane"] = true, tc.on == "homeserver"
+			delete(w.applied, infra.Root(tc.gone))
+			before := snapshot(s, w)
+			if err := tc.call(s); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("= %v, want a refusal with %q", err, tc.want)
+			}
+			after := snapshot(s, w)
+			if log := w.logSince(before.steps); after.settings != before.settings || after.state != before.state || after.backups != before.backups ||
+				len(log) > 0 || w.Applied(infra.Root(tc.gone)) || w.running["home/controlplane"] != (tc.on == "homeserver") {
+				t.Errorf("the refusal did something: %v", log)
+			}
+		})
+	}
+}
+
+// TestDestroyedControlPlaneServer: once the VPS the control plane runs on is torn down, what
+// belonged to that control plane is forgotten with it, so that a new setup gives the new one its
+// owner instead of knocking at it with a token it never issued.
+func TestDestroyedControlPlaneServer(t *testing.T) {
+	s, w, _ := setup(t)
+	w.dnsIP = vpsIP
+	if err := s.Setup(selfHosted("vps")); err != nil {
+		t.Fatal(err)
+	}
+	if infraEnv(t, s.Repo)["NB_PAT"] != hsctlPAT {
+		t.Fatal("no token of hsctl's own after the setup")
+	}
+	// hsctl infra destroy aws: the server goes, and the control plane and its owner with it.
+	delete(w.applied, "aws")
+	w.owner, w.running["vps/controlplane"], w.joined["vps"], w.dataAt["vps"] = false, false, false, ""
+	itest.WriteFile(t, s.Repo.Root, "infra/state/netbird/terraform.tfstate", `{"resources":[{"type":"netbird_group"}]}`)
+	if err := s.ForgetDestroyed("aws"); err != nil {
+		t.Fatal(err)
+	}
+	if kv := infraEnv(t, s.Repo); kv["NB_PAT"] != "" || fileExists(s.Repo.Path("infra", "state", "netbird", "terraform.tfstate")) || w.joined["home"] {
+		t.Errorf("after the control plane's server was destroyed: token %q, this server on its VPN: %v", kv["NB_PAT"], w.joined["home"])
+	}
+	if err := s.Start(); err == nil || !strings.Contains(err.Error(), "hsctl controlplane setup") {
+		t.Errorf("Start with no server = %v", err)
+	}
+	start := len(w.log)
+	if err := s.Setup(access.SetupOptions{}); err != nil {
+		t.Fatalf("the setup after the destroy = %v\n%s", err, strings.Join(w.logSince(start), "\n"))
+	}
+	if log := w.logSince(start); !slices.Contains(log, "api POST /api/setup") || !slices.Contains(log, "apply aws") {
+		t.Errorf("the new control plane was never given its owner:\n%s", strings.Join(log, "\n"))
+	}
+	if infraEnv(t, s.Repo)["NB_PAT"] != hsctlPAT || !w.joined["home"] || !w.running["vps/controlplane"] {
+		t.Error("the new control plane isn't set up")
+	}
+}
+
+// TestRemoveOldTakesTheRecord: once the control plane is NetBird Cloud's, nothing of yours answers
+// the old one's public name. Its record goes with the old place — before the address it names is
+// given back with the server — and is named among what is deleted.
+func TestRemoveOldTakesTheRecord(t *testing.T) {
+	s, w, _ := setup(t)
+	w.dnsIP = vpsIP
+	if err := s.Setup(selfHosted("vps")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetToken(access.NetBird, nbToken); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Setup(access.SetupOptions{On: "cloud", Rebuild: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !w.Applied(infra.DNS) {
+		t.Fatal("the record is gone before the old place is")
+	}
+	// A preview stores nothing, also when only Caddy has the Cloudflare token.
+	if _, err := envfile.RemoveKeys(s.Repo.Path("infra", ".env"), "CLOUDFLARE_API_TOKEN"); err != nil {
+		t.Fatal(err)
+	}
+	lines, err := s.PreviewRemoveOld()
+	if err != nil || !strings.Contains(strings.Join(lines, "\n"), "public DNS record") || infraEnv(t, s.Repo)["CLOUDFLARE_API_TOKEN"] != "" {
+		t.Fatalf("PreviewRemoveOld = %v, %v (token stored: %v)", lines, err, infraEnv(t, s.Repo)["CLOUDFLARE_API_TOKEN"] != "")
+	}
+	var ask *infra.ConfirmError
+	if err := s.RemoveOld(""); !errors.As(err, &ask) || len(ask.Losses) < 2 || w.Applied(infra.DNS) == false {
+		t.Fatalf("RemoveOld without its word = %v", err)
+	}
+	start := len(w.log)
+	if err := s.RemoveOld(s.OldName()); err != nil {
+		t.Fatal(err)
+	}
+	log := w.logSince(start)
+	dns, vps := slices.Index(log, "apply dns"), slices.Index(log, "apply aws")
+	if w.Applied(infra.DNS) || w.Applied("aws") || dns < 0 || vps < dns {
+		t.Errorf("the record must go, and before the server (apply dns at %d, apply aws at %d):\n%s", dns, vps, strings.Join(log, "\n"))
+	}
+}
+
+// TestRemoveOldKeepsTheRecordInUse: after a move the record names the control plane where it runs now.
+func TestRemoveOldKeepsTheRecordInUse(t *testing.T) {
+	s, w, store := setup(t)
+	put(t, s, w, store, "homeserver", "", access.State{Servers: map[string]access.Server{"aws": awsServer}, Previous: "vps", PreviousProvider: "aws"})
+	w.applied[infra.DNS] = map[string]any{"name": "netbird.example.com"}
+	if err := s.RemoveOld(s.OldName()); err != nil {
+		t.Fatal(err)
+	}
+	if !w.Applied(infra.DNS) || w.Applied("aws") {
+		t.Error("the record of the control plane in use was deleted, or the old server wasn't")
+	}
+}
+
+// TestRenewToken: hsctl's own token is renewed in the month before it runs out, by the nightly
+// run too, and left alone before that. Never at the price of the names that lead here.
+func TestRenewToken(t *testing.T) {
+	s, w, _ := setup(t)
+	w.dnsIP = homeIP
+	if err := s.Setup(selfHosted("homeserver")); err != nil {
+		t.Fatal(err)
+	}
+	start := len(w.log)
+	if err := s.RenewToken(); err != nil || len(w.logSince(start)) > 0 {
+		t.Fatalf("RenewToken with most of a year left = %v, did: %v", err, w.logSince(start))
+	}
+	// What hsctl noted when the token was made says when: Terraform isn't started to ask.
+	note := "infra/state/netbird/hsctl-token.json"
+	if !strings.Contains(itest.ReadFile(s.Repo.Path(note)), `"expires"`) {
+		t.Fatalf("no note of when the token runs out: %q", itest.ReadFile(s.Repo.Path(note)))
+	}
+	w.tokenLeft = 20 * 24 * time.Hour
+	itest.WriteFile(t, s.Repo.Root, note, `{"expires":"`+time.Now().Add(w.tokenLeft).Format(time.RFC3339)+`"}`)
+	w.joined["home"] = false
+	if err := s.RenewToken(); err == nil || !strings.Contains(err.Error(), "no address on the VPN") {
+		t.Errorf("RenewToken with this server off the VPN = %v", err)
+	}
+	if w.index("apply netbird") >= start {
+		t.Fatal("NetBird's configuration was applied without this server's address")
+	}
+	w.joined["home"] = true
+	if err := s.RenewToken(); err != nil {
+		t.Fatal(err)
+	}
+	if log := w.logSince(start); !slices.Contains(log, "replace netbird netbird_token.hsctl") || !slices.Contains(log, "apply netbird") {
+		t.Errorf("the token wasn't renewed:\n%s", strings.Join(log, "\n"))
+	}
+	start = len(w.log)
+	if err := s.RenewToken(); err != nil || len(w.logSince(start)) > 0 {
+		t.Errorf("RenewToken right after a renewal = %v, did: %v", err, w.logSince(start))
+	}
+}
+
+// TestRenewalBrokenOff: a renewal deletes the stored token inside the apply. One that breaks off
+// before the new token is stored is finished by the next apply, which takes the token from
+// Terraform's state before it logs in anywhere.
+func TestRenewalBrokenOff(t *testing.T) {
+	s, w, _ := setup(t)
+	w.dnsIP = homeIP
+	if err := s.Setup(selfHosted("homeserver")); err != nil {
+		t.Fatal(err)
+	}
+	note := "infra/state/netbird/hsctl-token.json"
+	itest.WriteFile(t, s.Repo.Root, note, `{"expires":"2020-01-01T00:00:00Z","renewing":true}`)
+	if err := envfile.Upsert(s.Repo.Path("infra", ".env"), "NB_PAT", "nbp_deletedTokenDeletedToken00000"); err != nil {
+		t.Fatal(err)
+	}
+	var seen []string
+	w.onAPI = func(token string) { seen = append(seen, token) }
+	if err := s.Setup(access.SetupOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if infraEnv(t, s.Repo)["NB_PAT"] != hsctlPAT || strings.Contains(itest.ReadFile(s.Repo.Path(note)), "renewing") {
+		t.Errorf("after the next apply: token %q, note %s", infraEnv(t, s.Repo)["NB_PAT"], itest.ReadFile(s.Repo.Path(note)))
+	}
+	if slices.ContainsFunc(seen, func(tok string) bool { return strings.Contains(tok, "deletedToken") }) {
+		t.Error("the API was asked with the token the renewal had deleted")
+	}
+}
+
+// TestStateFollowsTheDatabase: Terraform's state of NetBird's configuration describes one
+// database. A move takes that database along; a rollback starts the older one again, and gets
+// the state that was kept for it — not the one that has since followed the newer database.
+func TestStateFollowsTheDatabase(t *testing.T) {
+	s, w, _ := setup(t)
+	w.dnsIP = vpsIP
+	if err := s.Setup(selfHosted("vps")); err != nil {
+		t.Fatal(err)
+	}
+	w.dataAt["vps"] = data
+	state := s.Repo.Path("infra", "state", "netbird", "terraform.tfstate")
+	itest.WriteFile(t, s.Repo.Root, "infra/state/netbird/terraform.tfstate", "as on the VPS")
+	w.dnsIP = homeIP
+	if err := s.Move(access.MoveOptions{To: "homeserver"}); err != nil {
+		t.Fatal(err)
+	}
+	if itest.ReadFile(state) != "as on the VPS" || itest.ReadFile(state+".at-vps-aws") != "as on the VPS" {
+		t.Fatalf("after the move: state %q, kept for the VPS %q", itest.ReadFile(state), itest.ReadFile(state+".at-vps-aws"))
+	}
+	// Life goes on at home: the state follows the database there.
+	itest.WriteFile(t, s.Repo.Root, "infra/state/netbird/terraform.tfstate", "as at home, later")
+	w.dnsIP = vpsIP
+	start := len(w.log)
+	if err := s.Rollback("", false); err != nil {
+		t.Fatalf("%v\n%s", err, strings.Join(w.logSince(start), "\n"))
+	}
+	if itest.ReadFile(state) != "as on the VPS" || itest.ReadFile(state+".at-homeserver") != "as at home, later" || fileExists(state+".at-vps-aws") {
+		t.Errorf("after the rollback: state %q, kept for this server %q, still kept for the VPS: %v",
+			itest.ReadFile(state), itest.ReadFile(state+".at-homeserver"), fileExists(state+".at-vps-aws"))
+	}
+	if err := s.RemoveOld("homeserver"); err != nil {
+		t.Fatal(err)
+	}
+	if fileExists(state + ".at-homeserver") {
+		t.Error("the state of a database that was deleted is still kept")
+	}
 }

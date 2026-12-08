@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -80,14 +81,18 @@ func (s *Service) Restore(o RestoreOptions) error {
 
 	if o.IntoVolumes {
 		if !o.Yes {
-			fmt.Fprintln(s.Out, "\n--into-volumes will STOP the stack, WIPE each data volume, and overwrite it")
+			fmt.Fprintln(s.Out, "\n--into-volumes will STOP the stack, WIPE each data volume on this server, and overwrite it")
 			fmt.Fprintln(s.Out, "with the snapshot's contents (Vaultwarden from its staged copy), then start the stack.")
+			s.sayAway(snap, false)
 			if !s.Ask.CanAsk() || !s.Ask.YesNo("Proceed with this destructive restore?", false) {
 				fmt.Fprintln(s.Out, "aborted — the snapshot is still extracted at", target)
 				return nil
 			}
 		}
 		err := s.IntoVolumes(target)
+		if err == nil {
+			s.sayAway(snap, true)
+		}
 		// The extraction holds plaintext copies of every secret and database; whether the put-back
 		// worked or not, the snapshot still has it all, so the copy goes. (A --target you chose is
 		// yours to keep.)
@@ -287,6 +292,36 @@ func (s *Service) IntoVolumes(target string) (err error) {
 	}
 	fmt.Fprintf(s.Out, "\nrestored %d volume(s). starting the stack...\n\n== starting the stack ==\n", len(done))
 	return s.Stack.Up()
+}
+
+// sayAway says what a put-back on this server doesn't reach: the apps that run on another one.
+// Only their stopped copies here are rolled back, and the next backup overwrites those with the
+// apps' data from their servers. done: the put-back is through.
+func (s *Service) sayAway(snap string, done bool) {
+	away := s.Away()
+	if len(away) == 0 {
+		return
+	}
+	apps := make([]string, 0, len(away))
+	for app := range away {
+		apps = append(apps, app)
+	}
+	sort.Strings(apps)
+	which := "--snapshot " + snap
+	if snap == "latest" {
+		which = "--latest"
+	}
+	verb := "is NOT rolled back by this"
+	if done {
+		verb = "was NOT rolled back"
+	}
+	fmt.Fprintln(s.Out)
+	for _, app := range apps {
+		fmt.Fprintf(s.Out, "!! %s runs on %s and %s: it keeps running there with the data it has. Only its stopped copy on this\n"+
+			"   server is replaced, and the next backup overwrites that copy with the app's data from %s.\n"+
+			"   To roll %s back to this snapshot as well, bring it here from it: sudo hsctl apps move %s --to homeserver %s\n",
+			app, away[app], verb, away[app], app, app, which)
+	}
 }
 
 // Put writes the data a plan describes into the volumes at to, and returns the volumes it

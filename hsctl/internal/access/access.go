@@ -28,9 +28,11 @@ import (
 	"time"
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/config"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/controlplane"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/envfile"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/fsutil"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/infra"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/interrupt"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/layout"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/provider"
@@ -50,6 +52,7 @@ type Terraform interface {
 	Plan(root infra.Root, vars any) (*infra.Plan, error)
 	PlanReplacing(root infra.Root, vars any, addrs ...string) (*infra.Plan, error)
 	PlanDestroy(root infra.Root) (*infra.Plan, error)
+	PlanDestroyBut(root infra.Root, keep func(address string) bool) (*infra.Plan, error)
 	Apply(root infra.Root, confirm string) error
 	Outputs(root infra.Root) (map[string]any, error)
 	Applied(root infra.Root) bool
@@ -97,6 +100,9 @@ type Service struct {
 	CheckCert func(addr, host string) error
 	// Resolve asks public DNS for host's addresses.
 	Resolve func(host string) ([]string, error)
+	// CheckToken asks the NetBird API at url whether it accepts token (controlplane.ErrNoToken
+	// when it doesn't).
+	CheckToken func(url, token string) error
 	// ServerBusy says why the VPS at ip can't be deleted yet (an app was moved onto it), nil when
 	// nothing but the control plane lives there.
 	ServerBusy func(ip string) error
@@ -110,6 +116,10 @@ type Service struct {
 	// certificates get.
 	JoinWait, Settle time.Duration
 
+	// onInterrupt has a function run when the process is told to stop, until the function it
+	// returns is called (interrupt.On).
+	onInterrupt func(func(os.Signal)) func()
+
 	Out, Err io.Writer
 }
 
@@ -119,6 +129,7 @@ func New(repo paths.Repo, store Store, tf Terraform, dk Docker, mode VPNMode) *S
 		PublicIP: publicIP, JoinWait: 2 * time.Minute, Settle: 10 * time.Minute,
 		Out: os.Stdout, Err: os.Stderr}
 	s.Local = remote.Local{Root: repo.Root, CLI: dk}
+	s.onInterrupt = interrupt.On
 	s.ServerBusy = func(string) error { return nil }
 	s.Servers = func(place string) (AppServer, func(), error) {
 		return nil, nil, fmt.Errorf("hsctl has no way to reach %s", place)
@@ -134,6 +145,10 @@ func New(repo paths.Repo, store Store, tf Terraform, dk Docker, mode VPNMode) *S
 	}
 	s.Resolve = func(host string) ([]string, error) {
 		return vpn.PublicLookup("1.1.1.1:53", host)
+	}
+	s.CheckToken = func(url, token string) error {
+		api := &controlplane.Client{AdminURL: strings.TrimRight(url, "/"), HTTP: &http.Client{Timeout: 20 * time.Second}}
+		return api.CheckToken(token)
 	}
 	return s
 }
@@ -209,6 +224,11 @@ func (s *Service) SetToken(t Token, value string) error {
 	case Cloudflare:
 		if err := config.ValidDNSToken("cloudflare", value); err != nil {
 			return err
+		}
+		// The other way round too: the servers' token must not become this box's own.
+		if value == s.env()[envServers] {
+			return errors.New("that is the token stored for the other servers. This server keeps one of its own, " +
+				"so that taking theirs away takes nothing from it")
 		}
 		// Caddy proves the certificates with the same token.
 		if p := s.Repo.Path(layout.Proxy, ".env"); fsutil.Exists(p) {
@@ -416,10 +436,97 @@ func (s *Service) Providers() []ProviderStatus {
 
 // AddProvider installs a provider of your own from a folder's files (name -> content).
 func (s *Service) AddProvider(id string, files map[string][]byte, replace bool) (provider.Provider, error) {
+	// The name first, before it is used for anything: it becomes a folder and a Terraform root,
+	// and "dns" and "netbird" are roots of hsctl's own (ValidID refuses them).
+	if err := provider.ValidID(id); err != nil {
+		return provider.Provider{}, err
+	}
 	if s.TF.Applied(infra.Root(id)) {
 		return provider.Provider{}, fmt.Errorf("a server made by %s is still standing — delete it before changing the code that manages it: hsctl infra destroy %s", id, id)
 	}
 	return provider.Install(s.providersDir(), id, files, replace)
+}
+
+// ForgetDestroyed drops what is recorded of a provider's server once it has been torn down: its
+// address, and its pinned SSH host key — the next server may get the same address. When it was
+// the control plane's old place, there is no old place any more: a rollback would make a new,
+// empty server there and stop the control plane that works for it.
+func (s *Service) ForgetDestroyed(id string) error {
+	if s.TF.Applied(infra.Root(id)) {
+		return nil
+	}
+	st := s.LoadState()
+	srv, known := st.Servers[id]
+	old := st.Previous == config.OnVPS && st.PreviousProvider == id
+	if !known && !old {
+		return nil
+	}
+	if srv.IP != "" {
+		s.keys().Forget(srv.IP)
+	}
+	delete(st.Servers, id)
+	if old {
+		st.Previous, st.PreviousProvider, st.MovedAt = "", "", ""
+		was := s.settings()
+		was.ControlPlane, was.VPSProvider = config.OnVPS, id
+		_ = os.Remove(s.stateAt(was)) // Terraform's state of the database that went with the server
+	}
+	c := s.settings()
+	current := c.ControlPlane == config.OnVPS && c.VPSProvider == id
+	// The copy the control plane left at its last move is what there is to go back to.
+	kept := current && st.Previous != "" && !st.leftAlready(c)
+	if known && current && !kept {
+		// Nothing runs where the settings say: a setup may put the control plane somewhere else.
+		st.Unfinished = true
+	}
+	if err := s.saveState(st); err != nil {
+		return err
+	}
+	switch {
+	case known && kept:
+		// Its network lives on in that copy: the token, Terraform's record and this box's identity
+		// are what a rollback picks up again.
+		s.say("The control plane ran on that server and is gone with it. The copy it left at its last move is still kept (%s): "+
+			"go back to it with: hsctl controlplane rollback --unreachable", s.oldWords(st))
+	case known && current:
+		// The control plane itself went with the server, and its network with it: hsctl's token
+		// for it, Terraform's record of its groups and keys, and this box's identity on it mean
+		// nothing to the one a new setup makes — which, with the token still stored, would never
+		// be given its owner.
+		if err := s.forgetNetwork(false); err != nil {
+			return err
+		}
+		s.say("The control plane ran on that server and is gone with it. A new one, here or anywhere else: " +
+			"hsctl controlplane setup --on " + strings.Join(config.ControlPlanes, "|") + " (every device signs in again).")
+	}
+	if s.TF.Applied(infra.DNS) && (current || old && !c.SelfHosted()) {
+		s.say("The public DNS record %s still names the address that was just given back. A new setup points it at the new server; "+
+			"to delete it instead: hsctl infra destroy dns", c.NetBirdDomain)
+	}
+	return nil
+}
+
+// CheckDestroy says what tearing down provider id's server takes along besides the server, for
+// `hsctl infra destroy` to show before it asks: the control plane, when it runs there. It refuses
+// while the copy the control plane left at its last move is still kept: that copy is the way back,
+// and it would be of no use once this server's network is forgotten.
+func (s *Service) CheckDestroy(id string) (warning string, err error) {
+	c := s.settings()
+	st := s.LoadState()
+	if c.ControlPlane != config.OnVPS || c.VPSProvider != id || !s.TF.Applied(infra.Root(id)) {
+		return "", nil
+	}
+	if st.Previous != "" && !st.leftAlready(c) {
+		return "", fmt.Errorf("the control plane runs on the server at %s, and the copy it left at its last move is still kept (%s). "+
+			"Go back to that copy first — hsctl controlplane rollback, with --unreachable if this server can't be reached — "+
+			"and then delete this server with: hsctl controlplane remove-old.\n"+
+			"To give up this control plane with everything on it instead, delete the kept copy first "+
+			"(hsctl controlplane remove-old --confirm %s), then run this again", id, s.oldWords(st), s.OldName())
+	}
+	if st.Unfinished {
+		return "", nil // nothing has joined it yet
+	}
+	return "The control plane runs on this server and goes with it: after a new setup, every person signs each device in again", nil
 }
 
 // RemoveProvider deletes a provider of your own, and its stored keys. It refuses while a server
@@ -513,6 +620,13 @@ type State struct {
 	// PublicBind are the addresses the control plane's public listener keeps to on its VPS while an
 	// app's front door has port 443 on the VPS's NetBird address. Empty: every address, as always.
 	PublicBind []string `json:"public_bind,omitempty"`
+
+	// Unfinished is set while remote access has never been set up to the end at the place the
+	// settings name: a first setup or a rebuild that hasn't finished yet, or one whose server was
+	// torn down. Nothing there is worth moving, so a setup may choose another place instead, and
+	// start a control plane afresh that no longer accepts hsctl's token. An install from before
+	// this was recorded has it unset, and counts as finished.
+	Unfinished bool `json:"unfinished,omitempty"`
 }
 
 // Server is one VPS: where it is, and what it was made with.
@@ -633,8 +747,14 @@ func (s *Service) VPS() (ip, user string, ok bool) {
 
 func (s *Service) connectVPS(ip, user string) (remote.Host, func(), error) {
 	h := &remote.SSH{Addr: net.JoinHostPort(ip, "22"), User: user, Base: "homeserver", Keys: s.keys()}
+	// A server that was just made takes minutes to answer; one that doesn't answer at all is
+	// waited for as long. Said, so the wait isn't a silent one.
+	s.say("reaching the server at %s over SSH (this waits up to 5 minutes for it to answer)…", ip)
 	if err := h.Connect(5 * time.Minute); err != nil {
-		return nil, nil, err
+		// The server's firewall lets SSH in from this line's public address only, as it was when
+		// hsctl last told it.
+		return nil, nil, fmt.Errorf("%w\n(the server only accepts SSH from this line's public address as it was when hsctl last "+
+			"told its firewall. If your internet provider has changed that address since, bring the firewall up to date: hsctl controlplane setup)", err)
 	}
 	// A new server is still installing Docker (the provider's launch.sh) when SSH first answers.
 	if out, err := h.Output("cloud-init status --wait >/dev/null 2>&1; docker compose version"); err != nil {

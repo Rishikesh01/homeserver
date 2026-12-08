@@ -10,6 +10,7 @@
 package interrupt
 
 import (
+	"errors"
 	"os"
 	"os/signal"
 	"sync"
@@ -73,9 +74,8 @@ func listen(c chan os.Signal) {
 		mu.Lock()
 		run := append([]*func(os.Signal){}, todo...)
 		mu.Unlock()
-		if len(run) == 0 {
-			continue // the last one was taken back as the signal came: it's not ours any more
-		}
+		// With nothing said any more — the last was taken back as the signal came — the signal
+		// still means what it meant: the process ends.
 		for i := len(run) - 1; i >= 0; i-- {
 			(*run[i])(sig)
 		}
@@ -103,3 +103,57 @@ func StartAgain(start func() error, running func() bool) error {
 const stopGrace = 12
 
 var pause = time.Second
+
+// ErrStopped is what an operation that watches for interrupts (Watch) returns for having been
+// told to stop: it has undone what it had begun.
+var ErrStopped = errors.New("interrupted")
+
+// Watch is for an operation with a stretch that mustn't be cut off inside a step — a half-made
+// copy, a service stopped in one place and not yet started in the other — and that knows best
+// how to undo it. Its handler (On) only raises the watch and waits (Settle); the operation looks
+// at it between steps, undoes what it has done the way it does after any failure, and returns.
+//
+// The operation says which phase it is in with Enter, so that the handler knows what the
+// interrupt met: a phase it can deal with by itself, or one the operation has to unwind.
+type Watch struct {
+	mu     sync.Mutex
+	raised bool
+	phase  int
+}
+
+// Enter moves the operation into phase and reports true — unless it was told to stop: then the
+// phase stays what the handler saw, and the operation must not go on.
+func (w *Watch) Enter(phase int) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.raised {
+		return false
+	}
+	w.phase = phase
+	return true
+}
+
+// Stopped reports whether the operation was told to stop.
+func (w *Watch) Stopped() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.raised
+}
+
+// Raise is the handler's: it marks the operation as told to stop and returns the phase it is in.
+func (w *Watch) Raise() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.raised = true
+	return w.phase
+}
+
+// Grace is how long the operation's caller gets to print how it ended before the process exits.
+var Grace = 2 * time.Second
+
+// Settle is the handler waiting for the operation to have unwound and returned (it closes ended
+// on its way out), and a moment more for what it returned to be printed.
+func Settle(ended <-chan struct{}) {
+	<-ended
+	time.Sleep(Grace)
+}

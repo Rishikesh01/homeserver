@@ -28,7 +28,9 @@ sudo hsctl controlplane move --to vps --provider digitalocean --region fra1   # 
 Before you start:
 
 - **Backups must be set up** ([Backups](backups.md)). A move takes a backup first and
-  doesn't start if that fails. That is also why the command needs `sudo`.
+  doesn't start if that fails. That is also why the command needs `sudo`. The backup is of
+  **this server**: a control plane that runs on a VPS is not in it. What protects that one
+  during a move is that the old place is kept, with its data.
 - `--provider` and `--region` are only needed when a new VPS is made.
 - **Moving onto this server** needs the same router setup as running it here from the
   start: a public IPv4 address of your own, TCP 443 and UDP 3478 forwarded, and NAT
@@ -58,8 +60,17 @@ public name stays the same. So users, devices, their VPN addresses, policies and
 zone all carry over. **Nobody signs in again, and no device has to do anything.**
 
 The control plane is unavailable from step 3 until each device has noticed the new address.
-NetBird's app remembers the old one for about five minutes, so allow up to ten. Connections
-that are already up keep working throughout.
+NetBird's app remembers the old one for about five minutes, so allow up to ten. Direct
+connections that are already up keep working throughout. Connections that go through the
+relay (devices that can't reach each other directly) drop until then.
+
+**Ctrl-C** during a move doesn't cut it off inside a step. Before step 3 nothing was
+stopped, and the move just ends. Between step 3 and 4 it finishes the step it is in, stops
+the new place again and tells you to start the old one (`hsctl controlplane up`). After
+step 4 the control plane runs at the new place; `hsctl controlplane setup` finishes the rest.
+
+If a move made a new VPS and then failed, the error names the server: it costs money until
+the move is run again or the server is deleted (`hsctl infra destroy <provider>`).
 
 If a move stops part-way, the error says what to run:
 [Troubleshooting](troubleshooting.md#a-move-stopped-half-way).
@@ -76,6 +87,20 @@ move. You then do one of two things:
 
 > [!WARNING]
 > An old VPS keeps costing money until you delete it.
+
+**If the VPS the control plane runs on is down or gone**, the ordinary undo can't stop it
+first. Go back without it:
+
+```sh
+hsctl controlplane rollback --unreachable
+```
+
+(Dashboard: **Undo the move — the VPS can't be reached**.) The control plane starts from
+the copy kept at the last move, and the VPS becomes the old place. If the VPS comes back,
+don't leave its control plane running beside the one here: delete it with
+`hsctl controlplane remove-old`. While a copy is kept, `hsctl infra destroy <provider>`
+refuses to delete the VPS the control plane runs on, because that would leave the undo as
+the only way back; it says so and names both commands.
 
 Only one old place is kept. While it is there:
 
@@ -95,6 +120,9 @@ again, and this server gets a new VPN address.
 hsctl controlplane setup --on vps --rebuild …      # the new choice, with its usual flags
 ```
 
+The control plane you leave is kept as the old place. If that is a VPS, it keeps costing
+money until you delete it: `hsctl controlplane remove-old`. The rebuild says so when it ends.
+
 ## Tearing it down
 
 `sudo hsctl uninstall` removes nothing outside this machine. Before uninstalling, or to
@@ -108,6 +136,11 @@ hsctl infra destroy netbird       # the groups, policies, setup keys and the VPN
 
 Each asks for a name to confirm. This is terminal-only on purpose. To delete only the old
 server after a move, use `hsctl controlplane remove-old` instead.
+
+- Deleting the VPS the control plane runs on takes the control plane with it. hsctl says so
+  before it asks. After a new setup, every person signs each device in again.
+- `hsctl infra destroy netbird` needs the control plane to be running and reachable, so run
+  it before the VPS is deleted. It keeps hsctl's own login to the control plane.
 
 ## After restoring a backup
 

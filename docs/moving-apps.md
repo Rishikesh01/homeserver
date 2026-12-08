@@ -33,6 +33,13 @@ Afterwards:
   dashboard's tile leads to the VPN name.
 - **The old copy is kept**, stopped, where the app ran before. Moving the app back undoes
   the move. Delete the copy with `hsctl apps remove-old` once you are sure.
+- **Ctrl-C during a move undoes it.** The move finishes the step it is in (copying a large
+  app can take a while), removes what it made at the new place and starts the app again
+  where it was. Don't close the terminal before it says so.
+- **Updates don't reach it.** `hsctl updates` and the Updates page check and update only
+  the apps on the homeserver, and say which apps they skip. An app on another server keeps
+  the image versions it was moved with. To update it: move it back, update it, move it
+  there again.
 - **Backups keep covering it.** See [Backups](#backups).
 
 ## Before the first move
@@ -160,7 +167,10 @@ is not moved. Where that newer data stays depends on where the app runs:
   retention keeps that snapshot. The old copy at home has it too, but only until the next
   backup, which replaces that copy with the app's data from the other server.
 - **From another server**, no backup is taken. It stays only in the old copy on that
-  server, and `apps remove-old` deletes it for good.
+  server. hsctl remembers that: `apps remove-old` deletes it for good, and **moving the app
+  back to that server replaces the copy with a snapshot's data**. Both say so and ask you to
+  type the app's name first (`--confirm APP`; the dashboard has a field for it). If you need
+  that data, copy it off the server's Docker volumes by hand before either.
 
 `--latest` is for bringing an app back from another server as the newest snapshot has it.
 For an app that runs on the homeserver it is refused: name the snapshot.

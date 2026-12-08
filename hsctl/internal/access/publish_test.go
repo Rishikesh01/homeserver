@@ -132,6 +132,10 @@ func TestServersToken(t *testing.T) {
 	if err := s.SetToken(access.CloudflareServers, serversToken); err != nil {
 		t.Fatal(err)
 	}
+	// The other way round too: the servers' token can't become this server's own.
+	if err := s.SetToken(access.Cloudflare, serversToken); err == nil || !strings.Contains(err.Error(), "the token stored for the other servers") {
+		t.Errorf("storing the servers' token as this server's own = %v", err)
+	}
 	if kv := infraEnv(t, s.Repo); kv["CF_SERVERS_API_TOKEN"] != serversToken || kv["CLOUDFLARE_API_TOKEN"] != cfToken {
 		t.Errorf("infra/.env = %v, want the servers' token beside this server's own", kv)
 	}
@@ -169,6 +173,9 @@ func TestReadyRefusals(t *testing.T) {
 		{"the VPS isn't on the VPN", config.OnVPS, "vps", func(_ *testing.T, _ *access.Service, w *world) {
 			w.joined["vps"] = false
 		}, []string{"the control plane's VPS isn't on the VPN", "hsctl controlplane setup"}},
+		{"this server's NetBird client is down", config.OnHomeserver, "nas", func(_ *testing.T, _ *access.Service, w *world) {
+			w.joined["home"] = false
+		}, []string{"no address on the VPN right now", "hsctl up", "nothing was changed"}},
 		{"the server can't be reached", config.OnHomeserver, "nas", func(_ *testing.T, _ *access.Service, w *world) {
 			w.offline["nas"] = true
 		}, []string{"nas can't be reached"}},
@@ -380,7 +387,7 @@ func TestPublishOnTheVPS(t *testing.T) {
 	before := snapshot(s, w)
 	for name, call := range map[string]func() error{
 		"move":     func() error { return s.Move(access.MoveOptions{To: config.OnHomeserver}) },
-		"rollback": func() error { return s.Rollback("") },
+		"rollback": func() error { return s.Rollback("", false) },
 	} {
 		err := call()
 		if name == "rollback" && err != nil && !strings.Contains(err.Error(), "vaultwarden") {
@@ -509,5 +516,96 @@ func TestUnpublishUnreachable(t *testing.T) {
 	if len(st.Names) != 0 || len(st.Doors) != 0 || records(w) != "map[]" || appServers(w) != "[]" || len(w.moved) != 0 ||
 		slices.Contains(w.peers, "app-server-nas") {
 		t.Errorf("state %+v, NetBird %v, Caddy %v, devices %v", st, w.applied[infra.NetBird], w.moved, w.peers)
+	}
+}
+
+// TestRejoinWithoutAnAddress: a rejoin is for the very state in which this server has no address
+// on the VPN. The names that lead here go for the moment it takes to join and come back with the
+// new address: nothing to ask the operator about — the dashboard's button couldn't answer.
+func TestRejoinWithoutAnAddress(t *testing.T) {
+	s, w := hosting(t, config.OnHomeserver)
+	gone := infra.Change{Address: `netbird_dns_record.app["vault"]`, Type: "netbird_dns_record", Action: infra.Delete,
+		Before: map[string]any{"name": "vault.home.example.com"}}
+	for name, call := range map[string]func() error{
+		"Rejoin": func() error { return s.Rejoin("") },
+		"Setup":  func() error { return s.Setup(access.SetupOptions{}) },
+	} {
+		w.joined["home"] = false
+		w.losses[infra.NetBird] = []infra.Change{gone}
+		if err := call(); err != nil {
+			t.Fatalf("%s with this server off the VPN = %v", name, err)
+		}
+		if !w.joined["home"] || w.applied[infra.NetBird]["homeserver_ip"] != homeVPN {
+			t.Errorf("after %s: joined %v, the names point at %v", name, w.joined["home"], w.applied[infra.NetBird]["homeserver_ip"])
+		}
+	}
+}
+
+// TestComingHomeNeedsAnAddress: an app whose name leads away can only come home while this server
+// has its address on the VPN, and that is said before the app is touched (Ready), not after it
+// was stopped, restored and started.
+func TestComingHomeNeedsAnAddress(t *testing.T) {
+	s, w := hosting(t, config.OnHomeserver)
+	if err := s.Publish("vaultwarden", "nas"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Ready(config.OnHomeserver); err != nil {
+		t.Fatalf("Ready(homeserver) on the VPN = %v", err)
+	}
+	w.joined["home"] = false
+	before := snapshot(s, w)
+	for name, call := range map[string]func() error{
+		"Ready":   func() error { return s.Ready(config.OnHomeserver) },
+		"Publish": func() error { return s.Publish("vaultwarden", config.OnHomeserver) },
+	} {
+		if err := call(); err == nil || !strings.Contains(err.Error(), "no address on the VPN right now") {
+			t.Errorf("%s = %v", name, err)
+		}
+	}
+	if after := snapshot(s, w); after.state != before.state || len(w.logSince(before.steps)) > 0 {
+		t.Errorf("a refusal did something: %v", w.logSince(before.steps))
+	}
+}
+
+// TestUnpublishPointsTheNameBack: a name still recorded as leading to a server the app isn't on
+// (a move there failed, and so did pointing the name back) is pointed back in NetBird's zone as
+// well when it's cleared there, also while other apps keep the server's front door.
+func TestUnpublishPointsTheNameBack(t *testing.T) {
+	s, w := hosting(t, config.OnHomeserver)
+	for _, app := range []string{"vaultwarden", "nextcloud"} {
+		if err := s.Publish(app, "nas"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !strings.Contains(records(w), "vault:") {
+		t.Fatalf("records = %s", records(w))
+	}
+	start := len(w.log)
+	if err := s.Unpublish("vaultwarden", "nas"); err != nil {
+		t.Fatalf("%v\n%s", err, strings.Join(w.logSince(start), "\n"))
+	}
+	if st := s.LoadState(); st.Names["vault"] != "" || st.Names["cloud"] != "nas" {
+		t.Errorf("names = %v", st.Names)
+	}
+	if strings.Contains(records(w), "vault:") || !strings.Contains(records(w), "cloud:") {
+		t.Errorf("NetBird's zone still sends vault to the server it left, or lost cloud: %s", records(w))
+	}
+	if _, away := w.moved["vaultwarden"]; away || w.moved["nextcloud"] != "nas" {
+		t.Errorf("this server's Caddy: away = %v", w.moved)
+	}
+	if cf := w.pushed["nas/front-door"]["Caddyfile"]; strings.Contains(cf, "import vpn_vault") || !strings.Contains(cf, "import vpn_cloud") {
+		t.Errorf("the front door must serve Nextcloud only now:\n%s", cf)
+	}
+	// Without this server's address the name isn't dropped from the record either.
+	if err := s.Publish("vaultwarden", "nas"); err != nil {
+		t.Fatal(err)
+	}
+	w.joined["home"] = false
+	before := snapshot(s, w)
+	if err := s.Unpublish("vaultwarden", "nas"); err == nil || !strings.Contains(err.Error(), "no address on the VPN") {
+		t.Errorf("Unpublish with this server off the VPN = %v", err)
+	}
+	if after := snapshot(s, w); after.state != before.state {
+		t.Error("the name was dropped from the record though the zone couldn't follow")
 	}
 }

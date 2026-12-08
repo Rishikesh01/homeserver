@@ -44,7 +44,8 @@ func (a *app) controlplaneCmd() *cobra.Command {
 		Short: "Remote access over NetBird: set it up, and choose or change where its control plane runs",
 		Long: "Remote access makes every app reachable from anywhere over NetBird, at its own name with a publicly\n" +
 			"trusted certificate, while https://<lan-ip>:<port> keeps working at home. NetBird's control plane runs\n" +
-			"on this server, on a VPS hsctl creates, or at NetBird Cloud; the apps and their data always stay here.",
+			"on this server, on a VPS hsctl creates, or at NetBird Cloud. The apps and their data stay on this\n" +
+			"server unless you move one yourself (hsctl apps move).",
 		Args: cobra.NoArgs, RunE: a.inRepo(status)}
 
 	setup := &cobra.Command{Use: "setup", Short: "Set remote access up (or finish a setup that stopped half-way)",
@@ -74,13 +75,17 @@ func (a *app) controlplaneCmd() *cobra.Command {
 	sf.String("email", "", "your email: the control plane's owner login and the certificates' contact (homeserver or vps)")
 	sf.String("provider", "", "where the VPS is made (default "+config.DefaultVPSProvider+"); the choices: hsctl infra providers (vps)")
 	sf.String("region", "", "the VPS's region at that provider — pick one near home (vps)")
-	sf.String("plan", "", "the VPS's plan (default: the provider's smallest that fits) (vps)")
+	sf.String("plan", "", "the VPS's plan (default: the provider's own default) (vps)")
 	sf.String("url", "", "the management API of a control plane you don't run (default NetBird Cloud's) (cloud)")
 	sf.Bool("rebuild", false, "switch between NetBird Cloud and your own control plane: every device signs in again")
 	sf.String("confirm", "", "the name to type for a step that deletes or replaces something")
 
-	move := &cobra.Command{Use: "move", Short: "Move the control plane to a VPS, to this server, or to a VPS at another provider; devices notice nothing",
-		Args: cobra.NoArgs, RunE: a.inRepo(a.locked("controlplane move", 0, func(c *cobra.Command, _ []string) error {
+	move := &cobra.Command{Use: "move", Long: "Moves the control plane with its database, keys and certificate; its public name stays. Nobody signs in\n" +
+		"again and no device has to do anything. While it moves — allow up to ten minutes — no device can newly\n" +
+		"connect, and connections that go through the control plane's relay drop; direct ones stay up.\n" +
+		"A backup is taken first, and the old place is kept, stopped, until `hsctl controlplane remove-old`.",
+		Short: "Move the control plane to a VPS, to this server, or to a VPS at another provider; nobody signs in again",
+		Args:  cobra.NoArgs, RunE: a.inRepo(a.locked("controlplane move", 0, func(c *cobra.Command, _ []string) error {
 			// The backup a move starts with reads Docker's volume files: without root it would save
 			// an incomplete snapshot and only then stop.
 			if err := backup.RequireRoot("controlplane move", "it takes a backup first, which reads Docker's volume files"); err != nil {
@@ -104,9 +109,11 @@ func (a *app) controlplaneCmd() *cobra.Command {
 
 	rollback := &cobra.Command{Use: "rollback", Short: "Undo the last move: back to where the control plane was, as it was then",
 		Args: cobra.NoArgs, RunE: a.inRepo(a.locked("controlplane rollback", 0, func(c *cobra.Command, _ []string) error {
-			return a.confirmed(c, a.access.Rollback)
+			unreachable, _ := c.Flags().GetBool("unreachable")
+			return a.confirmed(c, func(confirm string) error { return a.access.Rollback(confirm, unreachable) })
 		}))}
 	rollback.Flags().String("confirm", "", "the name to type for a step that deletes or replaces something")
+	rollback.Flags().Bool("unreachable", false, "the VPS the control plane runs on can't be reached any more: go back without stopping anything there")
 
 	removeOld := &cobra.Command{Use: "remove-old", Short: "Delete the control plane's old place after a move (the old VPS, or the stopped copy here)",
 		Args: cobra.NoArgs, RunE: a.inRepo(a.locked("controlplane remove-old", 0, func(c *cobra.Command, _ []string) error {
@@ -191,7 +198,8 @@ func (a *app) infraCmd() *cobra.Command {
 		Long: "Tears down what a Terraform root made, with the variables it was last applied with:\n" +
 			"  <provider>  the VPS made at that provider (aws, digitalocean, …), with its address, firewall and key\n" +
 			"  dns         the control plane's public DNS record\n" +
-			"  netbird     the groups, policies, setup keys and the VPN-only DNS zone\n" +
+			"  netbird     the groups, policies, setup keys and the VPN-only DNS zone (hsctl's own login at\n" +
+			"              NetBird and the group people's devices are in stay: a setup makes the rest again)\n" +
 			"To delete only the old server after a move, use: hsctl controlplane remove-old",
 		Args: cobra.ExactArgs(1),
 		RunE: a.inRepo(a.locked("infra destroy", 0, func(c *cobra.Command, args []string) error {
@@ -201,12 +209,26 @@ func (a *app) infraCmd() *cobra.Command {
 					return fmt.Errorf("unknown root %q — dns, netbird, or a VPS provider (hsctl infra providers)", args[0])
 				}
 			}
+			if root == infra.NetBird {
+				// Terraform is logged in to NetBird as hsctl's own user, with that user's token:
+				// deleted in the same run, they'd take its login away half-way through, and the
+				// next setup would have none. The owner's account and the group their devices are in
+				// stay as well: NetBird deletes neither. (And a control plane of your own is only
+				// reached through its machine: access opens that way for the run.)
+				return a.confirmed(c, a.access.DestroyNetBird)
+			}
+			// What goes with a server besides the server, said before the name is asked for.
+			warning := ""
 			if root.IsProvider() {
 				// The server goes with everything on it, an app that was moved there included.
 				if ip := a.access.LoadState().Servers[args[0]].IP; ip != "" {
 					if err := a.move.Busy(ip); err != nil {
 						return err
 					}
+				}
+				var err error
+				if warning, err = a.access.CheckDestroy(args[0]); err != nil {
+					return err
 				}
 			}
 			p, err := a.infra.PlanDestroy(root)
@@ -215,9 +237,26 @@ func (a *app) infraCmd() *cobra.Command {
 			}
 			if p.Empty() {
 				fmt.Printf("%s has nothing left to tear down.\n", root.Path())
+				if root.IsProvider() {
+					// Torn down some other way: what hsctl still records of the server goes too.
+					return a.access.ForgetDestroyed(args[0])
+				}
 				return nil
 			}
-			return a.confirmed(c, func(confirm string) error { return a.infra.Apply(root, confirm) })
+			if err := a.confirmed(c, func(confirm string) error {
+				err := a.infra.Apply(root, confirm)
+				var ce *infra.ConfirmError
+				if warning != "" && errors.As(err, &ce) {
+					ce.Losses = append(ce.Losses, warning)
+				}
+				return err
+			}); err != nil {
+				return err
+			}
+			if root.IsProvider() {
+				return a.access.ForgetDestroyed(args[0])
+			}
+			return nil
 		}))}
 	destroy.Flags().String("confirm", "", "the name to type to confirm")
 

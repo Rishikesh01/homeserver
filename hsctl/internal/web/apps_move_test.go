@@ -660,3 +660,48 @@ func TestAppsMoveReal(t *testing.T) {
 		})
 	}
 }
+
+// TestAppsMoveOverUnsavedCopy: an app whose old copy holds data no backup has is only moved back
+// over that copy once its name was typed, and the page says why.
+func TestAppsMoveOverUnsavedCopy(t *testing.T) {
+	itest.NeedDocker(t)
+	repo := configured(t)
+	d := newDash(t, repo, nil)
+	d.login()
+	remoteAccess(t, repo, true)
+	serversTokenStored(t, repo, true)
+	jr := &fakeJobs{}
+	d.s.Jobs = jr
+	d.s.Move = &fakeMover{servers: []relocate.ServerStatus{server("nas", "ops", "nas.example.net", 0)},
+		apps: map[string]relocate.Placement{"it-tools": {On: "homeserver", Previous: "nas", Unsaved: true}}}
+
+	_, page := d.get("/admin/apps")
+	for _, want := range []string{"holds what was written to the app there", `name="confirm" autocomplete="off" style`, "To go ahead, type <code>it-tools</code>"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the page lacks %q:\n%s", want, oldPanel.FindString(page)+movePanel.FindString(page))
+		}
+	}
+	for _, typed := range []string{"", "nas", "IT-TOOLS", "it-tools --source-gone"} {
+		resp, body := d.post("/admin/apps/move", url.Values{"app": {"it-tools"}, "to": {"nas"}, "confirm": {typed}})
+		if resp.StatusCode != 403 || !strings.Contains(body, "holds data no backup has") || !strings.Contains(body, "nothing was started") {
+			t.Errorf("move back with %q typed: %d %q", typed, resp.StatusCode, body)
+		}
+	}
+	if len(jr.started) != 0 {
+		t.Fatalf("a refused move started a job: %+v", jr.started)
+	}
+	if resp, body := d.post("/admin/apps/move", url.Values{"app": {"it-tools"}, "to": {"nas"}, "confirm": {" it-tools "}}); resp.StatusCode != 200 {
+		t.Fatalf("the confirmed move: %d %q", resp.StatusCode, body)
+	}
+	if want := []string{"apps", "move", "it-tools", "--to", "nas", "--confirm", "it-tools"}; len(jr.started) != 1 || !slices.Equal(jr.started[0].args, want) {
+		t.Errorf("started %+v, want %v", jr.started, want)
+	}
+	// Another app's move asks for nothing, and passes nothing typed on.
+	jr.started = nil
+	if resp, body := d.post("/admin/apps/move", url.Values{"app": {"imagetools"}, "to": {"nas"}, "confirm": {"anything"}}); resp.StatusCode != 200 {
+		t.Fatalf("another app's move: %d %q", resp.StatusCode, body)
+	}
+	if want := []string{"apps", "move", "imagetools", "--to", "nas"}; len(jr.started) != 1 || !slices.Equal(jr.started[0].args, want) {
+		t.Errorf("started %+v, want %v", jr.started, want)
+	}
+}

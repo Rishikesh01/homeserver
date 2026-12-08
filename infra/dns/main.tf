@@ -29,8 +29,8 @@ variable "name" {
   type        = string
 
   validation {
-    condition     = endswith(var.name, ".${var.zone}")
-    error_message = "The name must be inside the zone (e.g. netbird.example.com in example.com)."
+    condition     = var.name == var.zone || endswith(var.name, ".${var.zone}")
+    error_message = "The name must be the zone itself or inside it (e.g. netbird.example.com in example.com)."
   }
 }
 

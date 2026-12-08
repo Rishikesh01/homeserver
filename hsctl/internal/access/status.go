@@ -45,6 +45,11 @@ type Overview struct {
 	Provider  string
 	// Link is this server's connection to the VPN as its client reports it right now.
 	Link Link
+	// Unfinished: the setup at the place the settings name never got to the end (State.Unfinished).
+	Unfinished bool
+	// Stray are the providers where a server hsctl made stands that nothing uses: neither the
+	// control plane nor its kept old copy is on it. It costs money all the same.
+	Stray []string
 }
 
 // Link is this server's live connection to the VPN: what its NetBird client says when asked, not
@@ -153,9 +158,15 @@ func (s *Service) Overview() Overview {
 	}
 	o.Providers = s.Providers()
 	o.Provider = c.VPSProvider
+	o.Unfinished = st.Unfinished
 	for _, p := range o.Providers {
 		if p.Chosen {
 			o.Provider = p.Name
+		}
+		current := c.ControlPlane == config.OnVPS && p.ID == c.VPSProvider
+		old := st.Previous == config.OnVPS && p.ID == st.PreviousProvider
+		if p.InUse && !current && !old {
+			o.Stray = append(o.Stray, p.ID)
 		}
 	}
 	if c.ControlPlane == "" {
@@ -179,10 +190,20 @@ func (s *Service) Overview() Overview {
 // Status prints the overview.
 func (s *Service) Status() error {
 	o := s.Overview()
+	stray := func() {
+		for _, id := range o.Stray {
+			s.say("\nA server hsctl made stands at %s and nothing uses it. It costs money until it's deleted: hsctl infra destroy %s", id, id)
+		}
+	}
 	if o.Where == "" {
 		s.say("Remote access isn't set up: the apps are on the home network only.")
 		s.say("Set it up on the dashboard's Remote access page, or with: hsctl controlplane setup --on %s", strings.Join(config.ControlPlanes, "|"))
+		stray()
 		return nil
+	}
+	if o.Unfinished {
+		s.say("Remote access is NOT set up yet: the setup of the control plane %s never got to the end.", o.Where)
+		s.say("Finish it, or choose another place for it: hsctl controlplane setup --on %s\n", strings.Join(config.ControlPlanes, "|"))
 	}
 	s.say("The NetBird control plane runs %s.", o.Where)
 	s.say("  devices connect to:   %s", o.URL)
@@ -217,6 +238,7 @@ func (s *Service) Status() error {
 		s.say("  go back to it:  hsctl controlplane rollback")
 		s.say("  delete it:      hsctl controlplane remove-old --confirm %s", o.OldName)
 	}
+	stray()
 	s.say("\nThe app names and their certificates: hsctl vpn status")
 	return nil
 }
@@ -242,6 +264,11 @@ func (s *Service) power(on bool) error {
 	}
 	st := s.LoadState()
 	if c.ControlPlane == config.OnVPS {
+		// Starting or stopping never makes a server: one that isn't there costs money once it is.
+		if !s.TF.Applied(infra.Root(c.VPSProvider)) {
+			return fmt.Errorf("the settings put the control plane on a VPS at %s, but no server stands there: there's nothing to start "+
+				"or stop. To make one: hsctl controlplane setup", c.VPSProvider)
+		}
 		var err error
 		if st, err = s.ensureVPS(c, ""); err != nil {
 			return err
@@ -279,17 +306,17 @@ func (s *Service) Rejoin(confirm string) error {
 	if err := s.needTokens(NetBird); err != nil {
 		return err
 	}
-	out, err := s.applyNetBird(c, target, s.joinedAddr(c), confirm, "netbird_setup_key.homeserver")
+	// Without an address (the very state this is for) the names that lead here go for the moment
+	// it takes to join: that is this command's own doing, and nothing to ask about.
+	out, err := s.applyJoining(c, target, confirm, "netbird_setup_key.homeserver")
 	if err != nil {
 		return err
 	}
 	_ = s.Local.Docker(layout.NetBirdClient, nil, s.Out, s.Err, "compose", "down", "-v")
 	// The place this box had is gone with its identity: left behind, it would stay in NetBird's
 	// list as a device that never comes back, and the new one would get a numbered name.
-	if target.site != nil {
-		if _, err := target.site.API().RemovePeer(s.env()[envNetBird], "homeserver"); err != nil {
-			return err
-		}
+	if _, err := s.peers(c, target).RemovePeer(s.token(), "homeserver"); err != nil {
+		return err
 	}
 	key, _ := out["homeserver_setup_key"].(string)
 	addr, err := s.joinFresh(c.ManagementURL(), key)
@@ -356,8 +383,12 @@ func (s *Service) Preview() (map[infra.Root][]string, error) {
 			out[infra.DNS] = []string{err.Error()}
 		case ip == "":
 			out[infra.DNS] = []string{fmt.Sprintf("Create the public DNS record %s → the VPS's address, once the VPS exists", c.NetBirdDomain)}
-		case s.needTokens(Cloudflare) != nil:
-			out[infra.DNS] = []string{s.needTokens(Cloudflare).Error()}
+		// (Not needTokens: that hands Caddy's token to Terraform, and a preview writes nothing.)
+		case !s.HasToken(Cloudflare):
+			out[infra.DNS] = []string{"missing: " + tokenHelp[Cloudflare]}
+		case s.env()[envCloudflare] == "":
+			out[infra.DNS] = []string{"can't be planned yet: the Cloudflare token is stored for Caddy only so far. " +
+				"hsctl controlplane setup hands it to Terraform as well"}
 		default:
 			p, err := s.TF.Plan(infra.DNS, dnsVars(c, ip))
 			note(infra.DNS, p, err)

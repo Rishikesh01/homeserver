@@ -24,6 +24,7 @@ import (
 	"github.com/Rishikesh01/homeserver/hsctl/internal/access"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/backup"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/config"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/controlplane"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/envfile"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/fsutil"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/infra"
@@ -45,6 +46,7 @@ const (
 	homeVPN  = "100.92.0.10"  // this box on the VPN
 	vpsVPN   = "100.92.0.20"  // the VPS on the VPN
 	hsctlPAT = "nbp_hsctlServiceUserToken0123456789"
+	setupPAT = "nbp_setupTokenSetupTokenSetupToken" // the day-long token the setup call hands out
 )
 
 // world is everything outside the code under test: Terraform, the two machines, the control
@@ -61,6 +63,10 @@ type world struct {
 	pending map[infra.Root]*infra.Plan
 	tearing map[infra.Root]bool           // the pending plan is a teardown
 	losses  map[infra.Root][]infra.Change // what the next plan of a root loses
+	// onAPI sees the token of every request to NetBird's API.
+	onAPI func(token string)
+	// tokenLeft is how long hsctl's own token still lasts; zero means most of its year.
+	tokenLeft time.Duration
 
 	// The control plane: one database that follows the data wherever it's copied.
 	api     *httptest.Server
@@ -100,6 +106,16 @@ type world struct {
 	backups  int
 	// backupErr is what the backup before a move ends with.
 	backupErr error
+
+	// planErr makes the plan of a root fail (a token or a zone Terraform can't use).
+	planErr map[infra.Root]error
+	// wipeOwner: deleting the bundle's data on a machine takes the owner along (the one database
+	// of this world is the one being deleted), and with it every token it refused.
+	wipeOwner bool
+	// badToken is a token the control plane refuses: run out, or another database's.
+	badToken string
+	// onStep sees every docker command a machine is given, before it runs.
+	onStep func(key, line string)
 }
 
 func (w *world) note(format string, a ...any) {
@@ -117,6 +133,9 @@ func (w *world) index(prefix string) int {
 // ---- Terraform ----
 
 func (w *world) Plan(root infra.Root, vars any) (*infra.Plan, error) {
+	if err := w.planErr[root]; err != nil {
+		return nil, err
+	}
 	b, _ := json.Marshal(vars)
 	var m map[string]any
 	_ = json.Unmarshal(b, &m)
@@ -147,6 +166,9 @@ func (w *world) PlanReplacing(root infra.Root, vars any, addrs ...string) (*infr
 		p.Changes = append(p.Changes, infra.Change{Address: a, Type: "netbird_setup_key", Action: infra.Replace,
 			Before: map[string]any{"name": "key"}, After: map[string]any{"name": "key"}})
 	}
+	if slices.Contains(addrs, "netbird_token.hsctl") {
+		w.tokenLeft = 0 // the new one lasts its year
+	}
 	w.note("replace %s %s", root, strings.Join(addrs, ","))
 	return p, err
 }
@@ -161,6 +183,20 @@ func (w *world) PlanDestroy(root infra.Root) (*infra.Plan, error) {
 	}
 	p.Changes = []infra.Change{{Address: p.Provider.Server + ".control_plane",
 		Type: p.Provider.Server, Action: infra.Delete, Before: before}}
+	w.pending[root], w.tearing[root] = p, true
+	w.note("plan-destroy %s", root)
+	return p, nil
+}
+
+// PlanDestroyBut is a teardown of what NetBird's root made, less what is kept to log in with.
+func (w *world) PlanDestroyBut(root infra.Root, keep func(string) bool) (*infra.Plan, error) {
+	p := w.newPlan(root)
+	for _, addr := range []string{"netbird_group.homeserver", "netbird_token.hsctl", "netbird_group.family"} {
+		if !keep(addr) {
+			p.Changes = append(p.Changes, infra.Change{Address: addr, Type: "netbird_group", Action: infra.Delete,
+				Before: map[string]any{"name": "homeserver"}})
+		}
+	}
 	w.pending[root], w.tearing[root] = p, true
 	w.note("plan-destroy %s", root)
 	return p, nil
@@ -194,8 +230,12 @@ func (w *world) Outputs(root infra.Root) (map[string]any, error) {
 		for _, name := range servers {
 			keys[fmt.Sprint(name)] = "KEY-" + fmt.Sprint(name)
 		}
+		left := w.tokenLeft
+		if left == 0 {
+			left = 300 * 24 * time.Hour
+		}
 		return map[string]any{"homeserver_setup_key": "KEY-HOME", "controlplane_setup_key": "KEY-VPS", "app_server_setup_keys": keys,
-			"hsctl_token": hsctlPAT, "hsctl_token_expires": time.Now().Add(300 * 24 * time.Hour).Format(time.RFC3339)}, nil
+			"hsctl_token": hsctlPAT, "hsctl_token_expires": time.Now().Add(left).Format(time.RFC3339)}, nil
 	}
 	return map[string]any{}, nil
 }
@@ -244,6 +284,9 @@ func (h host) Docker(dir string, stdin io.Reader, stdout, _ io.Writer, args ...s
 	line := strings.Join(args, " ")
 	key := h.name + "/" + dir
 	h.w.note("%s: %s", key, line)
+	if h.w.onStep != nil {
+		h.w.onStep(key, line)
+	}
 	if h.w.failOn != "" && strings.HasPrefix(key+": "+line, h.w.failOn) {
 		return errors.New("the daemon refused")
 	}
@@ -292,6 +335,9 @@ func (h host) Docker(dir string, stdin io.Reader, stdout, _ io.Writer, args ...s
 		}
 		if dir == "controlplane" && strings.Contains(line, "-v") {
 			h.w.dataAt[h.name] = ""
+			if h.w.wipeOwner {
+				h.w.owner, h.w.badToken = false, ""
+			}
 		}
 	}
 	return nil
@@ -345,15 +391,20 @@ func (h host) VPNAddr() (string, error) {
 func (w *world) serveAPI(rw http.ResponseWriter, r *http.Request) {
 	w.note("api %s %s", r.Method, r.URL.Path)
 	authed := r.Header.Get("Authorization") != ""
+	if w.onAPI != nil {
+		w.onAPI(r.Header.Get("Authorization"))
+	}
 	switch {
 	case r.URL.Path == "/api/setup":
 		if w.owner {
 			rw.WriteHeader(http.StatusPreconditionFailed)
 			return
 		}
-		w.owner = true
-		fmt.Fprint(rw, `{"user_id":"owner-1","personal_access_token":"nbp_setupTokenSetupTokenSetupToken"}`)
+		w.owner, w.badToken = true, "" // a new database: it refuses none of the tokens it hands out
+		fmt.Fprint(rw, `{"user_id":"owner-1","personal_access_token":"`+setupPAT+`"}`)
 	case !authed:
+		rw.WriteHeader(http.StatusUnauthorized)
+	case w.badToken != "" && strings.HasSuffix(r.Header.Get("Authorization"), " "+w.badToken):
 		rw.WriteHeader(http.StatusUnauthorized)
 	case r.URL.Path == "/api/users":
 		fmt.Fprint(rw, `[{"id":"owner-1","role":"owner","is_service_user":false},{"id":"svc","role":"admin","is_service_user":true}]`)
@@ -475,6 +526,14 @@ func setup(t *testing.T) (*access.Service, *world, *config.Store) {
 	}
 	s.Resolve = func(string) ([]string, error) { return []string{w.dnsIP}, nil }
 	s.CheckCert = func(addr, name string) error { w.note("cert %s %s", name, addr); return w.certErr }
+	// NetBird Cloud knows the token the operator made there, and no control plane's own.
+	s.CheckToken = func(url, token string) error {
+		w.note("token asked at %s", url)
+		if token != nbToken {
+			return controlplane.ErrNoToken
+		}
+		return nil
+	}
 	s.JoinWait, s.Settle = 200*time.Millisecond, 200*time.Millisecond
 	for tok, v := range map[access.Token]string{access.Cloudflare: cfToken, "aws": awsKey, access.NetBird: nbToken} {
 		if err := s.SetToken(tok, v); err != nil {
@@ -904,7 +963,7 @@ func TestMove(t *testing.T) {
 	t.Run("undo", func(t *testing.T) {
 		w.dnsIP = homeIP
 		w.dataAt["vps"] = "changed since the move"
-		if err := s.Rollback(""); err != nil {
+		if err := s.Rollback("", false); err != nil {
 			t.Fatalf("%v\n%s", err, strings.Join(w.log, "\n"))
 		}
 		if c := store.Load(); c.ControlPlane != "homeserver" {
@@ -944,7 +1003,7 @@ func TestMove(t *testing.T) {
 		if st := s.LoadState(); st.Previous != "" || len(st.Servers) != 0 || w.Applied("aws") {
 			t.Errorf("state = %+v", st)
 		}
-		if err := s.Rollback(""); err == nil || !strings.Contains(err.Error(), "nothing to go back to") {
+		if err := s.Rollback("", false); err == nil || !strings.Contains(err.Error(), "nothing to go back to") {
 			t.Errorf("Rollback after the old place is gone = %v", err)
 		}
 	})
@@ -1060,7 +1119,7 @@ func TestMoveBetweenProviders(t *testing.T) {
 	t.Run("undo", func(t *testing.T) {
 		w.dnsIP = vpsIP
 		w.dataAt["vps2"] = "changed since the move"
-		if err := s.Rollback(""); err != nil {
+		if err := s.Rollback("", false); err != nil {
 			t.Fatalf("%v\n%s", err, strings.Join(w.log, "\n"))
 		}
 		if c := store.Load(); c.VPSProvider != "aws" || c.VPSRegion != "eu-central-1" || c.ControlPlane != "vps" {

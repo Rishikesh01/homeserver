@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -518,10 +519,13 @@ output "name" { value = var.name }
 		_, page := d.get("/admin/remote")
 		for _, want := range []string{"runs on a VPS", "203.0.113.7", "Move to this server", "Undo the move", "Delete the old control plane",
 			"Type <code>homeserver</code>", `value="eu-west-1" selected`, "https://netbird-admin.home.example.com",
-			"as it was at the move (1 Dec 2026, ", `value="digitalocean" form="setup" disabled`, "To have it at another, use <b>Move the control plane</b>"} {
+			"as it was at the move (1 Dec 2026, ", `value="digitalocean" form="setup" data-name="DigitalOcean"`, "Undo the move — the VPS can't be reached", "To have it at another, use <b>Move the control plane</b>"} {
 			if !strings.Contains(page, want) {
 				t.Errorf("the page lacks %q", want)
 			}
+		}
+		if m := setupRadio.FindAllStringSubmatch(page, -1); !slices.ContainsFunc(m, func(r []string) bool { return r[1] == "digitalocean" && r[3] != "" }) {
+			t.Errorf("the other provider's card isn't switched off while the control plane runs on a VPS: %v", m)
 		}
 		if strings.Contains(page, "Move to a VPS") {
 			t.Error("it's on a VPS already, but the page offers moving it to one")

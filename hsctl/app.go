@@ -94,7 +94,7 @@ func newApp(repo paths.Repo) *app {
 	a.install.Elsewhere = a.move.Elsewhere
 	// The stack and the backup leave an app alone that runs on another server.
 	away := func() map[string]string { return relocate.Away(repo) }
-	a.stack.Away, a.backup.Away = away, away
+	a.stack.Away, a.backup.Away, a.vpn.Away, a.updates.Away = away, away, away, away
 	return a
 }
 

@@ -71,7 +71,7 @@ type world struct {
 	status   int                 // and with what
 
 	restic *fakeRestic
-	out    strings.Builder
+	out    safeBuffer
 
 	svc    *relocate.Service
 	backup *backup.Service
@@ -84,6 +84,35 @@ type world struct {
 	// pubFail makes one call of the Publisher fail: "publish vaultwarden nas".
 	pubFail map[string]error
 	vps     string // the host of the control plane's VPS, "" when it doesn't run on one
+	// onDocker sees every docker command a server is given, before it runs.
+	onDocker func(host, dir string, args []string)
+	// onBackup is called as a backup starts; onUnpublish as a name is cleared at a place.
+	onBackup, onUnpublish func()
+}
+
+// safeBuffer is the output of everything under test: an interrupt's handler writes to it beside
+// the move it interrupts.
+type safeBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (b *safeBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.Write(p)
+}
+
+func (b *safeBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.String()
+}
+
+func (b *safeBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.b.Reset()
 }
 
 // newWorld is a homeserver with its apps running and data in them, VPN mode on, a backup
@@ -296,6 +325,9 @@ func (m *machine) Write(dir string, files map[string]string) error {
 }
 
 func (m *machine) Docker(dir string, stdin io.Reader, stdout, stderr io.Writer, args ...string) error {
+	if m.w.onDocker != nil {
+		m.w.onDocker(m.host, dir, args)
+	}
 	c := m.command(filepath.Join(relocate.Base, dir), "docker", args...)
 	c.Stdin, c.Stdout, c.Stderr = stdin, stdout, stderr
 	return c.Run()
@@ -383,6 +415,9 @@ func (r *fakeRestic) Run(_ string, args ...string) error {
 	switch args[0] {
 	case "backup":
 		r.w.note("restic backup")
+		if r.w.onBackup != nil {
+			r.w.onBackup()
+		}
 		if r.failBackup != nil {
 			return r.failBackup
 		}
@@ -531,5 +566,8 @@ func (p publisher) Unpublish(app, place string) error {
 	call := "unpublish " + app + " " + place
 	p.w.pub = append(p.w.pub, call)
 	p.w.note("%s", call)
+	if p.w.onUnpublish != nil {
+		p.w.onUnpublish()
+	}
 	return p.w.pubFail[call]
 }

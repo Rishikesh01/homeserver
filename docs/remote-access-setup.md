@@ -87,11 +87,26 @@ hsctl controlplane setup --on cloud --app-domain home.example.com
 ## What setup does
 
 A first run takes several minutes. Setup creates what is missing and leaves alone what is
-already right, so **if it stops half-way, run it again**.
+already right, so **if it stops half-way, run it again**. That also works days later.
 
-> [!WARNING]
-> For a control plane of your own, setup prints the owner's login **once**. Save it. That
-> login is for NetBird's admin dashboard and for signing devices in.
+Until a setup has got to the end once, you can also **choose another place** instead: run it
+with a different `--on` (or pick another place on the page). A control plane that people
+have signed in to is never switched that way; that one is [moved](remote-access-move.md).
+
+- For a VPS, your Cloudflare token and zone are tried **before** the server is made, so a
+  wrong token costs nothing.
+- If a setup on a VPS fails after the server was made, the error says so. The server costs
+  money until you finish the setup or delete it with `hsctl infra destroy <provider>`.
+  Switching to another place is refused until it is deleted.
+- `hsctl controlplane status` and the Remote access page say when a setup never finished,
+  and name any server hsctl made that nothing uses.
+
+> [!NOTE]
+> For a control plane of your own, setup prints the owner's login. That login is for
+> NetBird's admin dashboard and for signing devices in. `hsctl secrets show` (dashboard:
+> **Run a command → Show logins**) prints it again. It is kept in
+> `infra/state/netbird-owner.env`, readable by you only and not in backups. If you change
+> the password in NetBird's dashboard, hsctl doesn't know the new one.
 
 If a run would delete or replace something it didn't expect to, it stops and says which name
 to type. In a terminal it asks for it. On the page, type it under **Rarely needed →

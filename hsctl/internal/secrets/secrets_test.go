@@ -70,6 +70,11 @@ func TestShow(t *testing.T) {
 			itest.WriteFile(t, repo.Root, "pihole/.env", "PIHOLE_PASSWORD=change-me\n")
 			return repo
 		}, []string{"change-me   <- a PLACEHOLDER from the .env.example"}, nil},
+		{"the NetBird owner hsctl made", func(t *testing.T) paths.Repo {
+			repo := itest.Repo(t)
+			itest.WriteFile(t, repo.Root, paths.NetBirdOwner, "NB_OWNER_EMAIL='you@example.org'\nNB_OWNER_PASSWORD='Abcdef123456-Ghijkl789012'\n")
+			return repo
+		}, []string{"NetBird owner:", "Abcdef123456-Ghijkl789012  (user 'you@example.org'"}, []string{"No logins found"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

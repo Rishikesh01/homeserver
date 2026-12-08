@@ -1,6 +1,9 @@
 package main
 
 import (
+	"fmt"
+	"os"
+
 	"github.com/Rishikesh01/homeserver/hsctl/internal/backup"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
 	"github.com/spf13/cobra"
@@ -32,7 +35,16 @@ func (a *app) backupCmd() *cobra.Command {
 			// on the dashboard and, if configured, sends a notification.
 			err := backup.RequireRoot("backup run", "it reads Docker's volume files")
 			if err == nil {
-				err = a.locked("backup run", wait, func(*cobra.Command, []string) error { return a.backup.Run() })(cmd, args)
+				err = a.locked("backup run", wait, func(*cobra.Command, []string) error {
+					err := a.backup.Run()
+					// The nightly run is also what keeps hsctl's login at NetBird from running out on
+					// an install nobody changes for a month. Its trouble isn't the backup's.
+					if rerr := a.access.RenewToken(); rerr != nil {
+						fmt.Fprintf(os.Stderr, "\nhsctl's NetBird token couldn't be checked or renewed (it lasts a year, and is renewed in its last month): %v\n"+
+							"It's tried again at the next backup; to do it now: hsctl controlplane setup\n", rerr)
+					}
+					return err
+				})(cmd, args)
 			}
 			a.backup.RecordRun(err)
 			return err

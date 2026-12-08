@@ -140,6 +140,18 @@ func (c *Client) RemoveDefaultPolicy(token string) (bool, error) {
 	return false, nil
 }
 
+// StatusError is NetBird's API answering a request with anything but success.
+type StatusError struct {
+	Method, Path string
+	Code         int    // the HTTP status code
+	Status       string // and its line, e.g. "401 Unauthorized"
+	Body         string
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("NetBird's API (%s %s) answered %s: %s", e.Method, e.Path, e.Status, e.Body)
+}
+
 func (c *Client) api(token, method, path string, out any) error {
 	req, err := http.NewRequest(method, c.AdminURL+path, nil)
 	if err != nil {
@@ -154,7 +166,7 @@ func (c *Client) api(token, method, path string, out any) error {
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("NetBird's API (%s %s) answered %s: %s", method, path, resp.Status, strings.TrimSpace(string(b)))
+		return &StatusError{Method: method, Path: path, Code: resp.StatusCode, Status: resp.Status, Body: strings.TrimSpace(string(b))}
 	}
 	if out != nil {
 		return json.Unmarshal(b, out)

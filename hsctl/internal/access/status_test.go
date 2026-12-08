@@ -95,6 +95,8 @@ func TestStartStop(t *testing.T) {
 		{name: "NetBird Cloud", on: "cloud", wantErr: "there's no control plane of your own to start or stop"},
 		{name: "on this server", on: "homeserver", wantAt: "home"},
 		{name: "on a VPS", on: "vps", prov: "aws", st: access.State{Servers: map[string]access.Server{"aws": awsServer}}, wantAt: "vps"},
+		// Starting or stopping never makes a (billable) server that isn't there.
+		{name: "on a VPS that doesn't stand", on: "vps", prov: "digitalocean", wantErr: "no server stands there"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, w, store := setup(t)
@@ -130,7 +132,7 @@ func TestStartStop(t *testing.T) {
 					}
 				}
 			}
-			if c.on == "vps" && w.index("ssh admin@"+vpsIP) < 0 {
+			if c.on == "vps" && c.wantErr == "" && w.index("ssh admin@"+vpsIP) < 0 {
 				t.Errorf("the VPS wasn't reached over SSH as its record says:\n%s", strings.Join(w.log, "\n"))
 			}
 		})
@@ -163,6 +165,12 @@ func TestPreview(t *testing.T) {
 					}
 				}
 			}, want: map[infra.Root]string{infra.DNS: "the Cloudflare API token (cloudflare)"}},
+		{name: "on this server, the Cloudflare token only in Caddy's settings", on: "homeserver",
+			prep: func(s *access.Service, _ *world) {
+				if _, err := envfile.RemoveKeys(s.Repo.Path("infra", ".env"), "CLOUDFLARE_API_TOKEN"); err != nil {
+					t.Fatal(err)
+				}
+			}, want: map[infra.Root]string{infra.DNS: "stored for Caddy only so far"}},
 		{name: "on a VPS that stands", on: "vps", prov: "aws", st: access.State{Servers: map[string]access.Server{"aws": awsServer}},
 			want: map[infra.Root]string{"aws": "providers/aws", infra.DNS: "infra/dns"}},
 		{name: "on a VPS that isn't made yet", on: "vps", prov: "aws",
@@ -186,8 +194,11 @@ func TestPreview(t *testing.T) {
 			if c.prep != nil {
 				c.prep(s, w)
 			}
-			before := snapshot(s, w)
+			before, envBefore := snapshot(s, w), itest.ReadFile(s.Repo.Path("infra", ".env"))
 			got, err := s.Preview()
+			if env := itest.ReadFile(s.Repo.Path("infra", ".env")); env != envBefore {
+				t.Errorf("a preview wrote to infra/.env:\n%s", env)
+			}
 			if c.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), c.wantErr) {
 					t.Fatalf("Preview = %v, want an error with %q", err, c.wantErr)
@@ -238,6 +249,16 @@ func TestRebuild(t *testing.T) {
 		t.Fatal("the refused switch already dropped something")
 	}
 
+	// A rebuild that is refused for something it lacks has dropped nothing either.
+	onVPS := selfHosted("vps")
+	onVPS.Provider, onVPS.Rebuild = "digitalocean", true
+	if err := s.Setup(onVPS); err == nil || store.Load().ControlPlane != "cloud" {
+		t.Fatalf("a rebuild onto a VPS without the provider's keys = %v (settings: %s)", err, store.Load().ControlPlane)
+	}
+	if !fileExists(state) || !w.joined["home"] {
+		t.Fatal("the refused rebuild already took this server off the VPN")
+	}
+
 	start := len(w.log)
 	w.dnsIP = homeIP
 	o.Rebuild = true
@@ -272,11 +293,53 @@ func TestRebuild(t *testing.T) {
 	}
 
 	t.Run("back to NetBird Cloud", func(t *testing.T) {
+		// The token that is stored is hsctl's own for the control plane here: NetBird Cloud is
+		// asked before anything is left, and doesn't know it.
+		before := snapshot(s, w)
+		err := s.Setup(access.SetupOptions{On: "cloud", Rebuild: true})
+		if err == nil || !strings.Contains(err.Error(), "isn't NetBird Cloud's") || !strings.Contains(err.Error(), "hsctl infra token netbird") {
+			t.Fatalf("a rebuild at NetBird Cloud with the old control plane's token = %v", err)
+		}
+		if after := snapshot(s, w); after.settings != before.settings || after.state != before.state ||
+			!w.running["home/controlplane"] || !w.joined["home"] {
+			t.Fatalf("the refused rebuild already left the control plane: %v", w.logSince(before.steps))
+		}
 		if err := s.SetToken(access.NetBird, nbToken); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.Setup(access.SetupOptions{On: "cloud", Rebuild: true}); err != nil {
 			t.Errorf("Setup at NetBird Cloud with its token stored = %v", err)
+		}
+		// The control plane that was replaced is stopped, and is the old one remove-old deletes.
+		if w.running["home/controlplane"] {
+			t.Error("the control plane on this server runs on beside NetBird Cloud")
+		}
+		if st := s.LoadState(); st.Previous != "homeserver" {
+			t.Errorf("recorded as the old control plane: %q, want homeserver", st.Previous)
+		}
+		// The hint is one that works: the kept copy has an owner hsctl has no token for.
+		err = s.Rollback("", false)
+		if err == nil || !strings.Contains(err.Error(), "a rebuild isn't undone by a move") || !strings.Contains(err.Error(), "hsctl controlplane remove-old") {
+			t.Errorf("Rollback from NetBird Cloud = %v", err)
+		}
+		// Nor is the old copy returned to, or forgotten, by another rebuild: it's deleted first.
+		before = snapshot(s, w)
+		back := selfHosted("homeserver")
+		back.Rebuild = true
+		err = s.Setup(back)
+		if err == nil || !strings.Contains(err.Error(), "old copy is still kept (on this server)") ||
+			!strings.Contains(err.Error(), "hsctl controlplane remove-old --confirm homeserver") {
+			t.Errorf("a rebuild with the old copy still kept = %v", err)
+		}
+		if after := snapshot(s, w); after.settings != before.settings || after.state != before.state || !w.joined["home"] {
+			t.Errorf("the refused rebuild did something: %v", w.logSince(before.steps))
+		}
+		if err := s.RemoveOld("homeserver"); err != nil {
+			t.Fatal(err)
+		}
+		w.owner = false // its data went with it, and the owner in it
+		if err := s.Setup(back); err != nil {
+			t.Errorf("a rebuild once the old copy is deleted = %v", err)
 		}
 	})
 }

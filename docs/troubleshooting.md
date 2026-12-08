@@ -225,14 +225,20 @@ Cloudflare, then finish with `hsctl controlplane setup`.
 ### Setup stopped half-way
 
 Run `hsctl controlplane setup` again. It creates what is missing and leaves alone what is
-already right. Specific stops:
+already right. Until a setup has finished once you can also choose another place for the
+control plane: run it with a different `--on`. `hsctl controlplane status` says when a setup
+never finished. Specific stops:
 
 | Message | Fix |
 |---|---|
 | `missing: the keys for …` or `missing: …` | Store what it names: the Remote access page, or `hsctl infra token <name> --file <file>` |
 | `VPS_REGION … isn't one of …'s regions` | Pick one from the list it prints (`hsctl infra providers`) |
 | It stops and names something to type | The run would delete or replace something. Type the name when asked, or pass `--confirm <name>` |
-| `this control plane already has an owner, but hsctl has no token for it` | Create an access token in NetBird's admin dashboard and store it: `hsctl infra token netbird --file <file>` |
+| `this control plane already has an owner, and hsctl has no token that it accepts` | Sign in to NetBird's admin dashboard as the owner (`hsctl secrets show` prints that login), create an access token and store it: `hsctl infra token netbird --file <file>`. A setup that never finished doesn't stop here: it starts the control plane afresh by itself |
+| `… couldn't be planned in the zone …, so no server was made` | The Cloudflare token or the zone is wrong. Nothing was created. Fix what the message names and run setup again |
+| `The setup didn't finish … A server was made at …` | The server costs money while it stands. Fix what the error names and run setup again, or delete the server: `hsctl infra destroy <provider>` |
+| `the setup on a VPS at … never finished, but a server was made there` | You chose another place while that server still stands. Delete it first: `hsctl infra destroy <provider>` |
+| It waits at `reaching the server at … over SSH` and then fails | The server only accepts SSH from your home line's public address. If your internet provider changed that address, run `hsctl controlplane setup`: it brings the server's firewall up to date |
 | `… got no VPN address within …` | The server's client didn't join. Read `docker logs netbird-client`, then run setup again |
 | `a server hsctl made earlier still stands at …, and nothing uses it` | Delete it first: `hsctl infra destroy <provider>` |
 
@@ -259,13 +265,20 @@ What to do depends on where it stopped. The error says which.
 | `the control plane isn't answering where it runs now` | Nothing changed | Start it (`hsctl controlplane up`), then move again |
 | `the control plane's old copy from the last move is still kept` | Nothing changed | Delete the old copy with the command it prints (`hsctl controlplane remove-old --confirm <name>`), or move back to it |
 | An error followed by `The control plane is stopped. Its data on … is untouched` | The control plane is down. The old place still has everything | Run `hsctl controlplane up` to start it where it was. The move can be run again once it is up |
+| `interrupted`, after Ctrl-C | Before the control plane was stopped: nothing changed. After: the new place was stopped again and the message ends like the row above. Run `hsctl controlplane up` |
+| The VPS can't be reached (`If that server is gone or stays out of reach …`) | Go back to the copy kept from the last move without it: `hsctl controlplane rollback --unreachable`. With no copy kept, the control plane is lost with the server: `hsctl infra destroy <provider>`, then set up again |
+| The error ends with `A server was made at …` | A new VPS exists and costs money. Run the move again to use it, or delete it: `hsctl infra destroy <provider>` |
 | After the switch: `public DNS still doesn't give …`, or `… doesn't answer … with a public certificate` | The control plane runs at the new place and the settings say so. The old place is still kept | Fix what the message names, then run `hsctl controlplane setup` to finish. If it can't be fixed (this server is behind CGNAT), go back to the old place: `hsctl controlplane rollback` |
 
-Devices keep the tunnels they already have during all of this. Only new connections wait.
+Devices keep the direct tunnels they already have during all of this. New connections wait,
+and connections that go through the relay drop until the control plane is back.
 
 ### A VPS is still costing money
 
-- After a move, the old VPS is kept until you delete it: `hsctl controlplane remove-old`.
+- After a move, or a rebuild to NetBird Cloud, the old VPS is kept until you delete it:
+  `hsctl controlplane remove-old`.
+- A setup or a move that failed after making a server leaves it standing.
+  `hsctl controlplane status` names a server nothing uses: `hsctl infra destroy <provider>`.
 - Before uninstalling: `hsctl infra destroy <provider>` and `hsctl infra destroy dns`
   ([Tearing it down](remote-access-move.md#tearing-it-down)).
 - If `infra/state/` was lost, hsctl no longer knows the VPS. Delete it at the provider, and

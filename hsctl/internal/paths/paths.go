@@ -20,8 +20,11 @@ const (
 	PiholeList     = "pihole/custom.list"
 	Services       = "services.json"
 	// AppsState records which apps were moved to another server, and the servers.
-	AppsState  = "infra/state/apps.json"
-	Onboarding = "ONBOARDING.md"
+	AppsState = "infra/state/apps.json"
+	// NetBirdOwner holds the login of the owner hsctl made on a control plane of your own, as it
+	// was made (`hsctl secrets show` prints it). Like the tokens beside it, it isn't in backups.
+	NetBirdOwner = "infra/state/netbird-owner.env"
+	Onboarding   = "ONBOARDING.md"
 
 	Backups     = "backups"
 	Staging     = "backups/staging"
