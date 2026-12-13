@@ -308,7 +308,9 @@ func verify(phc, token string) bool {
 // so many words. The dashboard's "Show logins" isn't that: it gets the fingerprint.
 func TestShowKeepsTheSSHKeyOutOfTheOutput(t *testing.T) {
 	s, out := newSecrets(itest.Repo(t))
-	s.SSHKey = func() (string, string, error) { return "-----BEGIN OPENSSH PRIVATE KEY-----\nTHEKEY\n", "SHA256:print", nil }
+	s.SSHKey = func() (string, string, error) {
+		return "-----BEGIN OPENSSH PRIVATE KEY-----\nTHEKEY\n", "SHA256:print", nil
+	}
 	if err := s.Show(); err != nil {
 		t.Fatal(err)
 	}
