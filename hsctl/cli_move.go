@@ -31,6 +31,13 @@ func (a *app) addMoveCmds(apps *cobra.Command) {
 				if url != "" && leads != p.On {
 					astray = append(astray, fmt.Sprintf("%s runs on %s but its name leads to %s", p.App, p.On, leads))
 				}
+				if p.Unfinished != "" && p.Named {
+					astray = append(astray, fmt.Sprintf("a move of %s to %s was cut off after the app was started there: it may be in use there, and "+
+						"no backup covers it until the move is finished (sudo hsctl apps move %s --to %s)", p.App, p.Unfinished, p.App, p.Unfinished))
+				} else if p.Unfinished != "" {
+					astray = append(astray, fmt.Sprintf("a move of %s to %s was cut off before the app ran there; %s is still on %s (if it is "+
+						"stopped: sudo hsctl up, or run the move again)", p.App, p.Unfinished, p.App, p.On))
+				}
 				if addr != "" {
 					leads += " (" + addr + ")"
 				}
@@ -40,6 +47,10 @@ func (a *app) addMoveCmds(apps *cobra.Command) {
 				return err
 			}
 			for _, l := range astray {
+				if strings.Contains(l, "was cut off") {
+					fmt.Printf("\n!! %s\n", l)
+					continue
+				}
 				fmt.Printf("\n!! %s — moving it again puts that right (sudo hsctl apps move)\n", l)
 			}
 			return nil
@@ -82,7 +93,7 @@ func (a *app) addMoveCmds(apps *cobra.Command) {
 				return a.move.Move(o)
 			})
 		}))}
-	move.Flags().String("confirm", "", "the app's name, when the move replaces an old copy that holds data no backup has (the move says so and asks)")
+	move.Flags().String("confirm", "", "the app's name, when the move replaces a copy that may hold data no backup has (the move says so and asks)")
 	move.Flags().String("to", "", "where to: a server's name (hsctl server list), vps, or homeserver")
 	move.Flags().String("snapshot", "", "restore this older snapshot's data instead of the app as it is now (ids: hsctl backup list)")
 	move.Flags().Bool("latest", false, "from a server: restore the newest snapshot there is, without fetching what changed on the server since")

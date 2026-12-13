@@ -368,7 +368,11 @@ func (s *Service) onVPN(c config.Settings, st *State, target apiTarget, place st
 		addr, _ := srv.VPNAddr()
 		return addr, nil
 	}
-	if addr, _ := srv.VPNAddr(); addr != "" {
+	if s.joinedElsewhere(srv, c.ManagementURL()) {
+		// It joined while the control plane had another public name: its client is set to that
+		// one, and joins again below.
+		_ = srv.Docker(layout.NetBirdClient, nil, s.Out, s.Err, "compose", "down", "-v")
+	} else if addr, _ := srv.VPNAddr(); addr != "" {
 		return addr, nil // it joined at an earlier move (canJoin: with hsctl's own client)
 	}
 	s.say("== %s joins the VPN ==", place)

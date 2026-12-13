@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -32,6 +33,9 @@ import (
 // pullScratch is where an app's data lands before it replaces the mirror (under backups/, which
 // git ignores): plaintext copies, deleted when the pull ends. The mirror is only replaced once
 // everything has arrived, so a connection that drops half-way leaves the last good copy whole.
+// fetchTries is how often a volume's copy is tried before the app counts as not fetched.
+const fetchTries = 3
+
 func (s *Service) pullScratch() string { return s.Repo.Path(paths.Backups, "pull") }
 
 // Pull fetches the current data of an app that runs on another server into this box's volumes
@@ -56,9 +60,34 @@ func (s *Service) Pull(app, staging string) error {
 // pull is Pull; warning is what it left wrong on the app's server, whether or not it went through.
 func (s *Service) pull(app, staging string) (warning string, err error) {
 	st := s.LoadState()
-	place := st.Apps[app].place()
+	a := st.Apps[app]
+	if s.atRest == app {
+		// A move's own backup of the copy the app just left here, stopped: that copy is what the
+		// snapshot is to hold, and nothing is fetched over it.
+		s.say("  nothing is fetched: the copy %s left on this server, stopped, is backed up as it lies", app)
+		return warning, nil
+	}
+	if p := a.Pending; p != nil && p.Named {
+		// Which of its two copies is the app can't be told until the move is finished: nothing is
+		// fetched over either.
+		return warning, fmt.Errorf("a move of %s to %s was broken off after the app was started there, and was never recorded. "+
+			"Until it is finished nothing of %s is fetched or replaced — finish it: sudo hsctl apps move %s --to %s",
+			app, placeWords(p.To), app, app, p.To)
+	}
+	place := a.place()
 	if place == Home {
 		return warning, nil
+	}
+	// The fetch empties the app's volumes on this box and fills them with its data from its server.
+	// Run here as well (started by hand, or by a move that never got recorded), the app would have
+	// its data replaced under it, and what was written to it here would be in no snapshot.
+	if up, err := s.runningHere(app); err != nil {
+		return warning, err
+	} else if len(up) > 0 {
+		return warning, fmt.Errorf("%s is recorded as running on %s, but it runs on this server too (%s). Its data here is NOT replaced by "+
+			"the copy from %s, and is not what the snapshot is taken of as the app either. If this server is where it should run, "+
+			"move it here properly (sudo hsctl apps move %s --to homeserver); if not, stop it here: docker stop %s",
+			app, place, strings.Join(up, ", "), place, app, strings.Join(up, " "))
 	}
 	srv, err := s.lookup(st, place)
 	if err != nil {
@@ -83,6 +112,16 @@ func (s *Service) pull(app, staging string) (warning string, err error) {
 		}
 		return warning, nil
 	}
+	// One of its volumes gone there, the rest present: the copy of that one on this box would go
+	// into the snapshot beside today's data of the others, as if it were the app's.
+	if here, herr := s.home().allVolumes(app); herr == nil {
+		for _, v := range backup.AppVolumes(here, app) {
+			if !slices.Contains(vols, v) {
+				return warning, fmt.Errorf("%s has no volume %s on %s any more, though it has one on this server: its data wasn't fetched. "+
+					"Look at it there (docker volume ls)", app, v, place)
+			}
+		}
+	}
 
 	scratch := s.pullScratch()
 	// A run that is interrupted leaves no plaintext copy behind. (While Vaultwarden is stopped
@@ -96,9 +135,41 @@ func (s *Service) pull(app, staging string) (warning string, err error) {
 	data := func(vol string) string {
 		return filepath.Join(scratch, "var", "lib", "docker", "volumes", vol, "_data")
 	}
+	// An app that isn't running on the server it is recorded on is copied as it lies — and said:
+	// nothing else would, and it would stay down there behind backups that pass. (Stopped by the
+	// move this backup is part of, it is as it should be.)
+	if s.moving != app {
+		var down []string
+		for _, c := range layout.AppContainers(app) {
+			on, err := x.running(c)
+			if err != nil {
+				return warning, fmt.Errorf("whether %s runs on %s couldn't be seen, so its data wasn't fetched: %w", app, place, err)
+			}
+			if !on {
+				down = append(down, c)
+			}
+		}
+		if len(down) > 0 {
+			notUp := fmt.Sprintf("%s is NOT RUNNING on %s (%s): its data was copied as it lies there — start it there: %s",
+				app, place, strings.Join(down, ", "), startHint(place, app))
+			defer func() { warning = strings.TrimSpace(warning + "\n" + notUp) }()
+		}
+	}
 	for _, vol := range vols {
-		if err := x.fetch(vol, "tar -C /data -cf - .", data(vol)); err != nil {
-			return warning, fmt.Errorf("fetching %s from %s: %w", vol, place, err)
+		// A volume is copied while the app writes to it, and tar gives up on a file that goes away
+		// under it (a database's temporary file, an upload's chunk): tried again, from nothing.
+		for try := 1; ; try++ {
+			err := x.fetch(vol, "tar -C /data -cf - .", data(vol))
+			if err == nil {
+				break
+			}
+			if try == fetchTries {
+				return warning, fmt.Errorf("fetching %s from %s: %w", vol, place, err)
+			}
+			s.say("  fetching %s from %s didn't go through (%s) — once more", vol, place, firstLine(err.Error()))
+			if err := os.RemoveAll(data(vol)); err != nil {
+				return warning, err
+			}
 		}
 		s.say("  fetched %s from %s", vol, place)
 	}
@@ -182,10 +253,36 @@ func removeFor(dir string) {
 	}
 }
 
-// running reports whether a container runs at the site.
-func (x *site) running(container string) bool {
-	out, err := x.docker("", "inspect", "-f", "{{.State.Status}}", container)
-	return err == nil && strings.TrimSpace(out) == "running"
+// running reports whether a container runs at the site. A container that isn't there doesn't; one
+// that can't be asked about is an error, never "stopped": taken for at rest, a database that runs
+// would be copied as it is written to.
+func (x *site) running(container string) (bool, error) {
+	out, err := x.docker("", "ps", "-a", "--format", "{{.Names}}")
+	if err != nil {
+		return false, err
+	}
+	if !slices.Contains(strings.Fields(out), container) {
+		return false, nil
+	}
+	if out, err = x.docker("", "inspect", "-f", "{{.State.Status}}", container); err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(out) == "running", nil
+}
+
+// runningHere lists the app's containers that run on this box.
+func (s *Service) runningHere(app string) ([]string, error) {
+	var up []string
+	for _, c := range layout.AppContainers(app) {
+		on, err := s.home().running(c)
+		if err != nil {
+			return nil, err
+		}
+		if on {
+			up = append(up, c)
+		}
+	}
+	return up, nil
 }
 
 // fetch runs script in a throwaway container on the server with the volume at /data (read-only)
@@ -237,7 +334,9 @@ const vaultwardenDB = `cd /data && set -- db.sqlite3*; [ -e "$1" ] || exit 0; ta
 // warning is set when the copy went well but Vaultwarden couldn't be started there again: the
 // backup must end with that, or the password manager stays down unnoticed.
 func (x *site) fetchVaultwardenDB(dir string) (warning string, err error) {
-	if !x.running(layout.Vaultwarden) {
+	if on, err := x.running(layout.Vaultwarden); err != nil {
+		return "", fmt.Errorf("whether Vaultwarden runs on %s couldn't be seen, so its database wasn't copied: %w", x.name, err)
+	} else if !on {
 		return "", nil
 	}
 	restart := func() error {
@@ -245,7 +344,7 @@ func (x *site) fetchVaultwardenDB(dir string) (warning string, err error) {
 		return err
 	}
 	// As at home: an interrupt during the stop restarts the password manager before hsctl exits.
-	defer backup.StopWindow(x.s.Err, layout.Vaultwarden+" on "+x.name, restart, func() bool { return x.running(layout.Vaultwarden) })()
+	defer backup.StopWindow(x.s.Err, layout.Vaultwarden+" on "+x.name, restart, func() bool { on, _ := x.running(layout.Vaultwarden); return on })()
 	down := func(err error) string {
 		msg := fmt.Sprintf("vaultwarden is DOWN on %s: it couldn't be started again after the backup's brief stop (%v) — start it there: %s",
 			x.name, firstLine(err.Error()), startHint(x.name, layout.Vaultwarden))
@@ -291,7 +390,9 @@ func (x *site) fetchVaultwardenDB(dir string) (warning string, err error) {
 // fetched while Postgres ran). With the database stopped there's nothing to dump — its volume is
 // at rest — and it returns "".
 func (x *site) dumpNextcloud(dir string) (string, error) {
-	if !x.running(layout.NextcloudDB) {
+	if on, err := x.running(layout.NextcloudDB); err != nil {
+		return "", fmt.Errorf("whether Nextcloud's database runs on %s couldn't be seen, so it wasn't dumped: %w", x.name, err)
+	} else if !on {
 		return "", nil
 	}
 	user, db := "nextcloud", "nextcloud"

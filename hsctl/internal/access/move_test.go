@@ -1111,3 +1111,118 @@ func TestStateFollowsTheDatabase(t *testing.T) {
 		t.Error("the state of a database that was deleted is still kept")
 	}
 }
+
+// TestBrokenCopyLeavesTheOldCopy: a move back to the old place replaces the copy kept there with
+// today's data. When that copy breaks off half-way, the old copy must still be whole: it is what
+// `hsctl controlplane rollback` would start.
+func TestBrokenCopyLeavesTheOldCopy(t *testing.T) {
+	const today = "today's data: a tablet joined"
+	s, w, store := setup(t)
+	w.dnsIP = homeIP
+	if err := s.Setup(selfHosted("homeserver")); err != nil {
+		t.Fatal(err)
+	}
+	w.dataAt["home"] = data
+	w.dnsIP = vpsIP
+	if err := s.Move(access.MoveOptions{To: "vps", Region: "eu-central-1"}); err != nil {
+		t.Fatal(err)
+	}
+	w.dataAt["vps"] = today
+	w.cutCopy = true
+	w.dnsIP = homeIP
+	start := len(w.log)
+	err := s.Move(access.MoveOptions{To: "homeserver"})
+	if err == nil || !strings.Contains(err.Error(), "hsctl controlplane up") {
+		t.Fatalf("Move whose copy breaks off = %v, want how to start the control plane where it is", err)
+	}
+	log := w.logSince(start)
+	if w.dataAt["home"] != data || len(w.staged) != 0 {
+		t.Errorf("the copy kept on this server = %q (unpacked beside it: %v), want it as it was and nothing left over\n%s",
+			w.dataAt["home"], w.staged, strings.Join(log, "\n"))
+	}
+	if slices.ContainsFunc(log, func(l string) bool {
+		return strings.HasPrefix(l, "home/controlplane:") && strings.Contains(l, ": commit;")
+	}) {
+		t.Errorf("half a copy took the old copy's place:\n%s", strings.Join(log, "\n"))
+	}
+	if st := s.LoadState(); st.Previous != "homeserver" || store.Load().ControlPlane != "vps" || w.dataAt["vps"] != today {
+		t.Errorf("after the failed move: previous %q, control plane %q, data on the VPS %q", st.Previous, store.Load().ControlPlane, w.dataAt["vps"])
+	}
+	// The whole copy takes its place.
+	w.cutCopy = false
+	w.running["vps/controlplane"] = true // hsctl controlplane up
+	if err := s.Move(access.MoveOptions{To: "homeserver"}); err != nil {
+		t.Fatal(err)
+	}
+	if w.dataAt["home"] != today {
+		t.Errorf("after the move the data here = %q", w.dataAt["home"])
+	}
+}
+
+// TestMoveKilledWhileRecorded: where the control plane runs is written in two files. A move or a
+// rollback killed between them, or before the first, is recorded to the end by the next command:
+// the settings name the new place, the place left is the kept copy, and it can be gone back to
+// or deleted.
+func TestMoveKilledWhileRecorded(t *testing.T) {
+	for _, point := range []string{"recorded", "settings"} {
+		t.Run("killed after "+point, func(t *testing.T) {
+			s, w, store := setup(t)
+			w.dnsIP = homeIP
+			if err := s.Setup(selfHosted("homeserver")); err != nil {
+				t.Fatal(err)
+			}
+			w.dataAt["home"] = data
+			w.dnsIP = vpsIP
+			s.CutOffAt(point)
+			if err := s.Move(access.MoveOptions{To: "vps", Region: "eu-central-1"}); err == nil {
+				t.Fatal("the move wasn't cut off")
+			}
+			s.NoCutOff()
+			if !w.running["vps/controlplane"] || w.running["home/controlplane"] {
+				t.Fatalf("running = %v, want the control plane on the VPS only", w.running)
+			}
+			if st := s.LoadState(); st.Switching == nil || st.Previous != "" {
+				t.Fatalf("state after the kill = %+v, want the switch written down and nothing else", st)
+			}
+
+			var said strings.Builder
+			s.Err = &said
+			if err := s.FinishSwitch(); err != nil {
+				t.Fatal(err)
+			}
+			if c := store.Load(); c.ControlPlane != "vps" || c.VPSProvider != "aws" || c.VPSRegion != "eu-central-1" {
+				t.Errorf("settings = %s at %s (%s), want the VPS the control plane runs on", c.ControlPlane, c.VPSProvider, c.VPSRegion)
+			}
+			st := s.LoadState()
+			if st.Switching != nil || st.Previous != "homeserver" || st.MovedAt == "" || s.OldName() != "homeserver" {
+				t.Errorf("state = %+v, want this server as the kept old place", st)
+			}
+			if !strings.Contains(said.String(), "cut off while it was being recorded") || !strings.Contains(said.String(), "hsctl controlplane setup") {
+				t.Errorf("said %q", said.String())
+			}
+			// Nothing more to finish, and nothing said, the next time.
+			said.Reset()
+			if err := s.FinishSwitch(); err != nil || said.Len() != 0 {
+				t.Errorf("a second FinishSwitch = %v, said %q", err, said.String())
+			}
+
+			// The setup finishes the move, and the way back is open.
+			if err := s.Setup(access.SetupOptions{}); err != nil {
+				t.Fatalf("the setup that finishes the move = %v\n%s", err, strings.Join(w.log, "\n"))
+			}
+			if w.applied[infra.DNS]["ipv4"] != vpsIP || !w.joined["vps"] {
+				t.Errorf("the record = %v, on the VPN = %v", w.applied[infra.DNS], w.joined)
+			}
+			w.dnsIP = homeIP
+			if err := s.Rollback("", false); err != nil {
+				t.Fatalf("Rollback = %v", err)
+			}
+			if c := store.Load(); c.ControlPlane != "homeserver" || !w.running["home/controlplane"] || w.running["vps/controlplane"] {
+				t.Errorf("after the rollback: settings %s, running %v", c.ControlPlane, w.running)
+			}
+			if w.dataAt["home"] != data {
+				t.Errorf("data at home = %q, want it as it was left", w.dataAt["home"])
+			}
+		})
+	}
+}

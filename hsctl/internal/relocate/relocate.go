@@ -15,12 +15,14 @@
 package relocate
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -105,6 +107,12 @@ type Service struct {
 	StartWait, Poll time.Duration
 	// Now is the clock, for the time a move is recorded with.
 	Now func() time.Time
+	// atRest is the app whose stopped copy on this box a move is backing up as it lies: Pull
+	// fetches nothing over it.
+	atRest string
+	// moving is the app a move is under way for: stopped on its server by that move, it isn't
+	// reported as down there.
+	moving string
 	// onInterrupt has a function run when the process is told to stop, until the function it
 	// returns is called (interrupt.On).
 	onInterrupt func(func(os.Signal)) func()
@@ -179,6 +187,35 @@ type App struct {
 	// from that server as an older snapshot has it, with no backup taken of it as it was there.
 	// What was written to it there after that snapshot is in that copy alone.
 	Unsaved bool `json:"unsaved,omitempty"`
+	// Pending is a move of the app that was started and isn't recorded as finished yet.
+	Pending *Pending `json:"pending,omitempty"`
+}
+
+// Pending is a move under way, written down before the new place is touched. A move that ends —
+// done, failed or undone — takes it away again; one that is cut off (the power, a kill) leaves it,
+// and with it what the copy at the new place is.
+type Pending struct {
+	// To is the place the app is being made at.
+	To string `json:"to"`
+	// Snapshot is the snapshot whose data it gets there.
+	Snapshot string `json:"snapshot,omitempty"`
+	// Named is set before the app's name is pointed at the new place. From then on that copy may be
+	// the one in use, and hold what nothing else does: it is never cleared as a leftover, and the
+	// move is finished instead of started over.
+	Named bool `json:"named,omitempty"`
+	// Unsaved is what the finished move records for the copy the app leaves (App.Unsaved).
+	Unsaved bool `json:"unsaved,omitempty"`
+	// SourceGone: the move was told the app's server can't be reached any more.
+	SourceGone bool `json:"source_gone,omitempty"`
+}
+
+// put records an app, or takes it out of the record when it is as on a box no app ever left.
+func (st State) put(app string, a App) {
+	if a.place() == Home && a.Previous == "" && a.Pending == nil {
+		delete(st.Apps, app)
+		return
+	}
+	st.Apps[app] = a
 }
 
 // place is where the app runs: this box unless a move said otherwise.
@@ -256,6 +293,10 @@ func Away(repo paths.Repo) map[string]string {
 	for app, a := range Load(repo).Apps {
 		if a.place() != Home {
 			out[app] = a.place()
+		} else if p := a.Pending; p != nil && p.Named && p.To != Home {
+			// A move away that was cut off once the app ran at its new place under its name: the
+			// copy here must not be started beside it, nor pass for the app in a snapshot.
+			out[app] = p.To
 		}
 	}
 	return out
@@ -276,6 +317,9 @@ func (st State) uses(place string) []string {
 		if a.Previous == place {
 			out = append(out, "the old copy of "+app+" is kept there")
 		}
+		if a.Pending != nil && a.Pending.To == place && place != a.place() {
+			out = append(out, "a move of "+app+" there was started and isn't finished")
+		}
 	}
 	return out
 }
@@ -290,6 +334,11 @@ type Placement struct {
 	// Unsaved: the old copy holds data no snapshot has (App.Unsaved); replacing or deleting it
 	// asks for the app's name.
 	Unsaved bool
+	// Unfinished is the place a move of the app was started to and never recorded as done or
+	// undone ("" when there is none); Named whether the app was started there under its name
+	// before the move was cut off, so that the copy there may be the one in use.
+	Unfinished string
+	Named      bool
 }
 
 // Where lists every app and where it runs, in the stack's order.
@@ -298,13 +347,22 @@ func (s *Service) Where() []Placement {
 	var out []Placement
 	for _, app := range layout.Apps() {
 		a := st.Apps[app]
-		out = append(out, Placement{App: app, On: a.place(), Previous: a.Previous, MovedAt: a.MovedAt, Snapshot: a.Snapshot, Unsaved: a.Unsaved && a.Previous != ""})
+		p := Placement{App: app, On: a.place(), Previous: a.Previous, MovedAt: a.MovedAt, Snapshot: a.Snapshot, Unsaved: a.Unsaved && a.Previous != ""}
+		if a.Pending != nil && a.Pending.To != a.place() {
+			p.Unfinished, p.Named = a.Pending.To, a.Pending.Named
+		}
+		out = append(out, p)
 	}
 	return out
 }
 
 // Busy says why the server at host can't be taken away (an app runs on it, or left its old copy
 // there), nil when nothing of the apps is on it. Whoever deletes a server asks first.
+//
+// A server an app is on counts as the one at host when it is recorded under that address, under a
+// name that resolves to it, or with the same pinned SSH host key (a machine registered a second
+// time, by name). Without an address to go by (host is ""), no server can be told apart from the
+// ones that hold an app: it refuses while any does.
 func (s *Service) Busy(host string) error {
 	st := s.LoadState()
 	var names []string
@@ -313,15 +371,39 @@ func (s *Service) Busy(host string) error {
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		if st.Servers[name].Host != host {
+		uses := st.uses(name)
+		if len(uses) == 0 {
 			continue
 		}
-		if uses := st.uses(name); len(uses) > 0 {
-			return fmt.Errorf("the server at %s still holds an app: %s. Move it away (sudo hsctl apps move <app> --to homeserver) "+
-				"or delete its old copy (hsctl apps remove-old <app>) first", host, uses[0])
+		if host == "" {
+			return fmt.Errorf("hsctl has no address on record for the server to delete, so it can't tell it from %s, which still holds "+
+				"an app: %s. Move it away (sudo hsctl apps move <app> --to homeserver) or delete its old copy (hsctl apps remove-old <app>) first",
+				name, uses[0])
 		}
+		if !s.isAt(st.Servers[name], host) {
+			continue
+		}
+		return fmt.Errorf("the server at %s still holds an app: %s. Move it away (sudo hsctl apps move <app> --to homeserver) "+
+			"or delete its old copy (hsctl apps remove-old <app>) first", host, uses[0])
 	}
 	return nil
+}
+
+// lookupHost resolves a server's name to its addresses; none when it can't be resolved.
+var lookupHost = func(name string) []string {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	addrs, _ := net.DefaultResolver.LookupHost(ctx, name)
+	return addrs
+}
+
+// isAt reports whether srv is the machine at the address host: recorded under it, pinned with the
+// same SSH host key as the server hsctl reaches there, or recorded under a name that resolves to it.
+func (s *Service) isAt(srv Server, host string) bool {
+	if srv.Host == host || s.sameMachine(srv, Server{Host: host}) {
+		return true
+	}
+	return net.ParseIP(srv.Host) == nil && slices.Contains(lookupHost(srv.Host), host)
 }
 
 // Open connects to a place an app can run on besides this box — "vps", or a registered server —
@@ -352,7 +434,17 @@ func (s *Service) Elsewhere() (there, here []string) {
 		}
 		if a.place() != Home {
 			there = append(there, fmt.Sprintf("%s runs on %s", app, a.place()))
-			here = append(here, fmt.Sprintf("the copy of %s's data kept on this server (%s itself runs on %s, and stays there)", app, app, a.place()))
+			copy := fmt.Sprintf("the copy of %s's data kept on this server (%s itself runs on %s, and stays there)", app, app, a.place())
+			// The copy here is the one place for what was written to the app before it left, when
+			// it left as an older snapshot has it (App.Unsaved).
+			if a.Previous == Home && a.Unsaved {
+				copy = fmt.Sprintf("the old copy of %s kept on this server, which holds data NO backup has: %s went to %s as an older "+
+					"snapshot has it, and what was written to it here after that snapshot is in this copy alone", app, app, a.place())
+			}
+			here = append(here, copy)
+		}
+		if p := a.Pending; p != nil && p.Named && p.To != a.place() && p.To != Home {
+			there = append(there, fmt.Sprintf("%s may run on %s: a move there was cut off after the app was started", app, p.To))
 		}
 		if a.Previous != "" && a.Previous != Home {
 			there = append(there, fmt.Sprintf("the old copy of %s is kept on %s", app, a.Previous))

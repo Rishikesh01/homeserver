@@ -376,3 +376,33 @@ func TestAwayAppsAreLeftAlone(t *testing.T) {
 		}
 	}
 }
+
+// TestControlPlaneElsewhereIsLeftAlone: after the control plane moved to a VPS, its containers
+// here are the stopped copy kept for a rollback. They are neither checked nor updated: an update
+// would start them, a second control plane beside the one that runs.
+func TestControlPlaneElsewhereIsLeftAlone(t *testing.T) {
+	itest.NeedDocker(t)
+	repo := itest.Repo(t)
+	var out bytes.Buffer
+	dk := docker.New(repo.Root)
+	dk.Stdout, dk.Stderr = &out, &out
+	names := func() ([]string, error) {
+		return []string{"netbird-server", "netbird-dashboard", "nb-proxy", "it-tools"}, nil
+	}
+	c := updates.New(repo, dk, registry.New(), names, nil)
+	c.Out = &out
+	if sts, err := c.Check(nil); err != nil || len(sts) != 4 {
+		t.Fatalf("with the control plane here: %+v, %v", sts, err)
+	}
+	c.PlaneHere = func() bool { return false }
+	sts, err := c.Check(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sts) != 1 || sts[0].Container != "it-tools" {
+		t.Errorf("checked %+v, want only the app", sts)
+	}
+	if err := c.Run([]string{"netbird-server"}, true); err == nil || !strings.Contains(err.Error(), "doesn't run on this server") {
+		t.Errorf("Run --apply netbird-server = %v", err)
+	}
+}

@@ -36,7 +36,15 @@ type Service struct {
 	// DashboardActive reports whether the dashboard runs as a service (and so must be restarted
 	// to pick up a new password).
 	DashboardActive func() bool
-	Out             io.Writer
+	// SSHKey returns hsctl's private SSH key and its fingerprint, when it has made one: the key
+	// that logs in to the VPS and to the servers apps are moved to. nil: there is none to show.
+	SSHKey func() (key, fingerprint string, err error)
+	// ShowSSHKey has Show print that key itself, not only its fingerprint: asked for in so many
+	// words at a terminal, never by the dashboard, whose output stays in the browser and the job log.
+	ShowSSHKey bool
+	// Away lists the apps that run on another server (app -> the server's name); nil: none.
+	Away func() map[string]string
+	Out  io.Writer
 }
 
 // New returns the secrets service for repo.
@@ -101,6 +109,15 @@ func (s *Service) SetUIPassword(pw string) error {
 // the plaintext is never on disk), prints the plaintext once, and recreates the container so it
 // takes effect. Heeds Vaultwarden's "don't use a plaintext ADMIN_TOKEN" warning.
 func (s *Service) RotateVWAdmin() error {
+	// Moved to another server, the container here is the stopped copy it left: recreated, a second
+	// Vaultwarden would run on the data left here, and the token would be for that one.
+	if s.Away != nil {
+		if on := s.Away()[layout.Vaultwarden]; on != "" {
+			return fmt.Errorf("Vaultwarden runs on %s, not on this server: its admin token can't be changed from here, and nothing was. "+
+				"Move it back first (sudo hsctl apps move %s --to homeserver), change the token, and move it there again",
+				on, layout.Vaultwarden)
+		}
+	}
 	envPath := s.Repo.Path("vaultwarden", ".env")
 	if !fsutil.Exists(envPath) {
 		return fmt.Errorf("%s not found — run: hsctl setup", envPath)
@@ -196,6 +213,23 @@ func (s *Service) Show() error {
 		} else if fsutil.Unreadable(path) {
 			fmt.Fprintf(s.Out, "%-28s (can't read %s)\n", f.label, f.rel)
 			blocked = append(blocked, f.rel)
+		}
+	}
+	if s.SSHKey != nil {
+		if key, print, err := s.SSHKey(); err == nil {
+			fmt.Fprintf(s.Out, "\n%-28s %s\n", "hsctl's SSH key:", print)
+			fmt.Fprintln(s.Out, "It logs in to the VPS and to every server an app was moved to, and it is NOT in backups. Save it")
+			fmt.Fprintln(s.Out, "(in Vaultwarden, and in one place off this server): on a rebuilt homeserver, put it back with")
+			fmt.Fprintln(s.Out, "`hsctl infra ssh-key --file <file>` and those servers are reached again. A new one: hsctl secrets rotate-ssh-key")
+			if s.ShowSSHKey {
+				fmt.Fprintln(s.Out)
+				fmt.Fprint(s.Out, key)
+			} else {
+				fmt.Fprintln(s.Out, "Only its fingerprint is shown here. To print the key itself, in a terminal on this server: hsctl secrets show --ssh-key")
+			}
+			any = true
+		} else if !os.IsNotExist(err) {
+			fmt.Fprintf(s.Out, "%-28s (can't read it: %v)\n", "hsctl's SSH key:", err)
 		}
 	}
 	if len(blocked) > 0 {

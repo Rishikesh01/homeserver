@@ -29,6 +29,7 @@ import (
 	"github.com/Rishikesh01/homeserver/hsctl/internal/fsutil"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/infra"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/itest"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/layout"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/provider"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/remote"
@@ -73,6 +74,9 @@ type world struct {
 	owner   bool
 	peers   []string
 	dataAt  map[string]string // host -> what its volumes hold
+	volume  map[string]bool   // host -> the database's volume exists there
+	staged  map[string]string // host -> a copy unpacked beside its data, not yet in its place
+	cutCopy bool              // a copy breaks off before all of it arrived
 	running map[string]bool   // host/project -> up
 	joined  map[string]bool   // host -> on the VPN
 	pushed  map[string]map[string]string
@@ -311,18 +315,48 @@ func (h host) Docker(dir string, stdin io.Reader, stdout, _ io.Writer, args ...s
 		return json.NewEncoder(stdout).Encode(h.w.trusted)
 	case strings.Contains(line, "occ config:system:set trusted_domains"):
 		h.w.trusted = append(h.w.trusted, line[strings.Index(line, "--value=")+len("--value="):])
+	case strings.Contains(line, ": save;"):
+		// The databases and the certificate, as a tar stream.
+		return savedTar(stdout, h.w.dataAt[h.name])
+	case line == "inspect -f {{.State.Running}} netbird-server":
+		_, err := fmt.Fprintln(stdout, h.w.running[h.name+"/controlplane"])
+		return err
+	case line == "stop netbird-server":
+		h.w.running[h.name+"/controlplane"] = false
+	case line == "start netbird-server":
+		h.w.running[h.name+"/controlplane"] = true
 	case strings.Contains(line, "tar -C /data -cf"):
 		_, err := io.WriteString(stdout, h.w.dataAt[h.name])
 		return err
-	case strings.Contains(line, "tar -C /data -xf"):
+	case line == "volume inspect "+layout.NetBirdVolume:
+		// The database's volume is there from the bundle's first start until it is deleted.
+		if !h.w.volume[h.name] {
+			return errors.New("no such volume")
+		}
+	case strings.Contains(line, ": stage;"):
+		// Unpacked beside the machine's data, which stays as it is.
 		b, err := io.ReadAll(stdin)
-		h.w.dataAt[h.name] = string(b)
+		if err != nil || h.w.cutCopy {
+			return errors.New("tar: short read")
+		}
+		// (A backup's copy comes as a real tar stream; a move's is this world's one string.)
+		if db, ok := savedDB(b); ok {
+			b = []byte(db)
+		}
+		h.w.staged[h.name] = string(b)
+	case strings.Contains(line, ": commit;"):
+		h.w.dataAt[h.name], h.w.volume[h.name] = h.w.staged[h.name], true
+		delete(h.w.staged, h.name)
 		if h.w.onImport != nil {
 			h.w.onImport()
 		}
-		return err
+	case strings.Contains(line, ": discard;"):
+		delete(h.w.staged, h.name)
 	case strings.HasPrefix(line, "compose up"):
 		h.w.running[key] = true
+		if dir == "controlplane" {
+			h.w.volume[h.name] = true
+		}
 		if dir == "netbird-client" {
 			h.w.joined[h.name] = true
 		}
@@ -334,7 +368,7 @@ func (h host) Docker(dir string, stdin io.Reader, stdout, _ io.Writer, args ...s
 			h.w.joined[h.name] = false
 		}
 		if dir == "controlplane" && strings.Contains(line, "-v") {
-			h.w.dataAt[h.name] = ""
+			h.w.dataAt[h.name], h.w.volume[h.name] = "", false
 			if h.w.wipeOwner {
 				h.w.owner, h.w.badToken = false, ""
 			}
@@ -475,6 +509,7 @@ func setup(t *testing.T) (*access.Service, *world, *config.Store) {
 	}
 	w := &world{t: t, repo: repo, vars: map[infra.Root]map[string]any{}, applied: map[infra.Root]map[string]any{},
 		pending: map[infra.Root]*infra.Plan{}, tearing: map[infra.Root]bool{}, losses: map[infra.Root][]infra.Change{}, dataAt: map[string]string{},
+		volume: map[string]bool{}, staged: map[string]string{},
 		running: map[string]bool{}, joined: map[string]bool{}, pushed: map[string]map[string]string{},
 		public: map[string]string{}, offline: map[string]bool{},
 		peers: []string{"homeserver", "phone", "laptop"}}
@@ -785,7 +820,7 @@ func TestSetupVPS(t *testing.T) {
 	if kv := infraEnv(t, s.Repo); kv["NB_PAT"] != hsctlPAT || !strings.HasPrefix(kv["NB_MANAGEMENT_URL"], "http://127.0.0.1:") {
 		t.Errorf("infra/.env = %v, want hsctl's own token and the API through a local forward", kv)
 	}
-	if st := s.LoadState(); st.Servers["aws"] != (access.Server{IP: vpsIP, User: "admin", Name: access.VPSName, Region: "eu-central-1"}) || st.Previous != "" {
+	if st := s.LoadState(); st.Servers["aws"] != (access.Server{IP: vpsIP, User: "admin", Name: access.VPSName, Region: "eu-central-1", SSHFrom: homeIP}) || st.Previous != "" {
 		t.Errorf("state = %+v", st)
 	}
 	o := s.Overview()

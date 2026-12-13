@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/Rishikesh01/homeserver/hsctl/internal/access"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/backup"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/relocate"
 	"github.com/spf13/cobra"
 )
 
@@ -26,17 +28,29 @@ func (a *app) backupCmd() *cobra.Command {
 		RunE: a.inRepo(a.locked("backup init", 0, func(*cobra.Command, []string) error { return a.backup.Init() }))}
 
 	runCmd := &cobra.Command{Use: "run", Short: "Take a snapshot (DB dump + data volumes + config) [root]", Args: cobra.NoArgs,
-		RunE: a.inRepo(func(cmd *cobra.Command, args []string) error {
+		RunE: a.inCheckout(func(cmd *cobra.Command, args []string) error {
 			// The nightly timer passes --wait, so it waits out a dashboard job or a terminal
 			// command instead of skipping the night's backup.
 			wait, _ := cmd.Flags().GetDuration("wait")
 			// Record every outcome — including a run refused before it started (another operation
 			// holding the lock, disk not mounted, no password) — so a failing nightly backup shows
 			// on the dashboard and, if configured, sends a notification.
-			err := backup.RequireRoot("backup run", "it reads Docker's volume files")
+			// That goes for the record of the moved apps too (inRepo's check, made here so that its
+			// refusal is recorded): which apps run elsewhere decides what a backup has to fetch, so a
+			// record that can't be read fails the run, and the failure is seen.
+			err := relocate.Check(a.repo)
 			if err == nil {
+				err = backup.RequireRoot("backup run", "it reads Docker's volume files")
+			}
+			if err == nil {
+				// Remote access's own record is bookkeeping about the VPN: no backup waits for it.
+				accessErr := access.Check(a.repo)
 				err = a.locked("backup run", wait, func(*cobra.Command, []string) error {
 					err := a.backup.Run()
+					if accessErr != nil {
+						fmt.Fprintf(os.Stderr, "\nThe backup didn't wait for it, but every other command does: %v\n", accessErr)
+						return err
+					}
 					// The nightly run is also what keeps hsctl's login at NetBird from running out on
 					// an install nobody changes for a month. Its trouble isn't the backup's.
 					if rerr := a.access.RenewToken(); rerr != nil {

@@ -107,6 +107,24 @@ func (a *app) controlplaneCmd() *cobra.Command {
 	move.Flags().String("plan", "", "the VPS's plan")
 	move.Flags().String("confirm", "", "the name to type for a step that deletes or replaces something")
 
+	restore := &cobra.Command{Use: "restore", Short: "Put a control plane on a VPS back from a backup, onto its server or a new one; nobody signs in again",
+		Long: "While the control plane runs on a VPS, every backup fetches a copy of its database. This puts that copy\n" +
+			"back: onto the server, or onto a new one that is made when the old one is gone. Devices the control plane\n" +
+			"knew at that backup reconnect by themselves; one that joined later joins again.",
+		Args: cobra.NoArgs, RunE: a.inRepo(a.locked("controlplane restore", 0, func(c *cobra.Command, _ []string) error {
+			if err := backup.RequireRoot("controlplane restore", "it reads the backup repository"); err != nil {
+				return err
+			}
+			var o access.RestoreOptions
+			o.Snapshot, _ = c.Flags().GetString("snapshot")
+			return a.confirmed(c, func(confirm string) error {
+				o.Confirm = confirm
+				return a.access.Restore(o)
+			})
+		}))}
+	restore.Flags().String("snapshot", "", "the snapshot to take the copy from (default: the newest); the ids: hsctl backup list")
+	restore.Flags().String("confirm", "", "the name to type for a step that deletes or replaces something")
+
 	rollback := &cobra.Command{Use: "rollback", Short: "Undo the last move: back to where the control plane was, as it was then",
 		Args: cobra.NoArgs, RunE: a.inRepo(a.locked("controlplane rollback", 0, func(c *cobra.Command, _ []string) error {
 			unreachable, _ := c.Flags().GetBool("unreachable")
@@ -128,7 +146,7 @@ func (a *app) controlplaneCmd() *cobra.Command {
 	check := &cobra.Command{Use: "status", Short: "Where the control plane runs, and this server's place on the VPN",
 		Args: cobra.NoArgs, RunE: a.inRepo(status)}
 
-	cmd.AddCommand(setup, move, rollback, removeOld, up, down, check)
+	cmd.AddCommand(setup, move, rollback, restore, removeOld, up, down, check)
 	return cmd
 }
 
@@ -220,9 +238,11 @@ func (a *app) infraCmd() *cobra.Command {
 			// What goes with a server besides the server, said before the name is asked for.
 			warning := ""
 			if root.IsProvider() {
-				// The server goes with everything on it, an app that was moved there included.
-				if ip := a.access.LoadState().Servers[args[0]].IP; ip != "" {
-					if err := a.move.Busy(ip); err != nil {
+				// The server goes with everything on it, an app that was moved there included. (With
+				// no address on record for it, Busy refuses while any server holds an app.)
+				// (A root with nothing standing has no server to lose.)
+				if a.infra.Applied(root) {
+					if err := a.move.Busy(a.access.LoadState().Servers[args[0]].IP); err != nil {
 						return err
 					}
 				}
@@ -362,7 +382,28 @@ func (a *app) infraCmd() *cobra.Command {
 	prov.AddCommand(add, remove)
 
 	providers.Flags().Bool("refresh", false, "ask every provider for its regions and plans now, however recent the last answer")
-	cmd.AddCommand(token, plan, destroy, providers, prov)
+	sshKey := &cobra.Command{Use: "ssh-key", Short: "Put a saved copy of hsctl's SSH key back (after rebuilding this server)",
+		Long: "hsctl logs in to the VPS and to the servers apps were moved to with its own SSH key, which is not in\n" +
+			"backups. With a copy of it saved (hsctl secrets show prints it), this puts it back on a rebuilt\n" +
+			"homeserver, and those servers are reached again without touching them.",
+		Args: cobra.NoArgs, RunE: a.inRepo(a.locked("infra ssh-key", 0, func(c *cobra.Command, _ []string) error {
+			path, _ := c.Flags().GetString("file")
+			if path == "" {
+				return errors.New("give the file the key is in: --file <file>")
+			}
+			b, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			print, err := access.Keys(a.repo).Install(b)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("hsctl's SSH key is now %s. Delete %s: the key is kept in the homeserver folder.\n", print, path)
+			return nil
+		}))}
+	sshKey.Flags().String("file", "", "the file that holds the private key")
+	cmd.AddCommand(token, plan, destroy, providers, prov, sshKey)
 	return cmd
 }
 

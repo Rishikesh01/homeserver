@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/fsutil"
@@ -25,6 +26,8 @@ import (
 // own console is the way onto the server.
 type Keys struct {
 	Dir string
+	// only, when set, is the one key file to log in with (a rotation trying its new key).
+	only string
 }
 
 const keyFile = "id_ed25519"
@@ -36,6 +39,44 @@ func (k Keys) Public() (string, error) {
 		return "", err
 	}
 	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey()))) + " hsctl", nil
+}
+
+// signers are the keys a login is tried with: hsctl's key, and during a rotation that hasn't
+// reached every server yet the one it is replacing — the servers still to be told accept only
+// that one.
+func (k Keys) signers() ([]ssh.Signer, error) {
+	if k.only != "" {
+		b, err := os.ReadFile(filepath.Join(k.Dir, k.only))
+		if err != nil {
+			return nil, err
+		}
+		s, err := ssh.ParsePrivateKey(b)
+		return []ssh.Signer{s}, err
+	}
+	main, err := k.signer()
+	if err != nil {
+		return nil, err
+	}
+	out := []ssh.Signer{main}
+	if b, err := os.ReadFile(filepath.Join(k.Dir, oldKeyFile)); err == nil {
+		if old, err := ssh.ParsePrivateKey(b); err == nil {
+			out = append(out, old)
+		}
+	}
+	return out, nil
+}
+
+// Offered are the public keys a login is tried with, in OpenSSH format without a comment.
+func (k Keys) Offered() ([]string, error) {
+	signers, err := k.signers()
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, s := range signers {
+		out = append(out, strings.TrimSpace(string(ssh.MarshalAuthorizedKey(s.PublicKey()))))
+	}
+	return out, nil
 }
 
 func (k Keys) signer() (ssh.Signer, error) {
@@ -141,20 +182,21 @@ type SSH struct {
 
 // Connect opens the connection, retrying until timeout: a new server takes a minute to boot.
 func (s *SSH) Connect(timeout time.Duration) error {
-	signer, err := s.Keys.signer()
+	signers, err := s.Keys.signers()
 	if err != nil {
 		return err
 	}
-	cfg := &ssh.ClientConfig{User: s.User, Auth: []ssh.AuthMethod{ssh.PublicKeys(signer)},
+	cfg := &ssh.ClientConfig{User: s.User, Auth: []ssh.AuthMethod{ssh.PublicKeys(signers...)},
 		HostKeyCallback: s.Keys.hostKey(s.Addr), Timeout: 10 * time.Second}
 	deadline := time.Now().Add(timeout)
 	for {
-		c, err := ssh.Dial("tcp", s.Addr, cfg)
+		c, heard, err := dial(s.Addr, cfg)
 		if err == nil {
 			s.mu.Lock()
 			s.client = c
 			s.mu.Unlock()
 			go s.forgetWhenCut(c)
+			go keepAlive(c, heard)
 			return nil
 		}
 		// A changed host key never gets better by waiting.
@@ -162,6 +204,84 @@ func (s *SSH) Connect(timeout time.Duration) error {
 			return fmt.Errorf("SSH to %s@%s: %w", s.User, s.Addr, err)
 		}
 		time.Sleep(3 * time.Second)
+	}
+}
+
+// dial is ssh.Dial with a limit on the handshake too: a machine that is frozen still accepts the
+// connection (its kernel does), and then never says a word.
+//
+// heard says when the server was last heard from on the connection.
+func dial(addr string, cfg *ssh.ClientConfig) (*ssh.Client, *heardConn, error) {
+	raw, err := net.DialTimeout("tcp", addr, cfg.Timeout)
+	if err != nil {
+		return nil, nil, err
+	}
+	conn := &heardConn{Conn: raw}
+	conn.last.Store(time.Now().UnixNano())
+	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+	c, chans, reqs, err := ssh.NewClientConn(conn, addr, cfg)
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	_ = conn.SetDeadline(time.Time{})
+	return ssh.NewClient(c, chans, reqs), conn, nil
+}
+
+// heardConn is a connection that notes when something last arrived over it.
+type heardConn struct {
+	net.Conn
+	last atomic.Int64 // UnixNano
+}
+
+func (c *heardConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if n > 0 {
+		c.last.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+// quietFor is how long nothing has arrived.
+func (c *heardConn) quietFor() time.Duration {
+	return time.Since(time.Unix(0, c.last.Load()))
+}
+
+// The pace of keepAlive: how often the server is asked, and how long it has to answer.
+var aliveEvery, aliveWait = 15 * time.Second, 45 * time.Second
+
+// keepAlive asks the server for a sign of life every few seconds and closes the connection when
+// none comes: a server that froze, lost power or dropped off the network would otherwise leave
+// whatever is running over the connection — a move, a backup's fetch — waiting for ever, with an
+// app stopped for it. Closed, the command fails, and what was started is undone or reported.
+//
+// The question queues behind whatever is being sent: during a large upload on a slow line its
+// answer can take longer than the wait. A server that is heard from meanwhile (it acknowledges
+// what it receives) is alive, and the connection stays.
+func keepAlive(c *ssh.Client, heard *heardConn) {
+	t := time.NewTicker(aliveEvery)
+	defer t.Stop()
+	for range t.C {
+		answered := make(chan error, 1)
+		go func() {
+			_, _, err := c.SendRequest("keepalive@openssh.com", true, nil)
+			answered <- err
+		}()
+		for waiting := true; waiting; {
+			select {
+			case err := <-answered:
+				if err != nil {
+					return // the connection has ended
+				}
+				waiting = false
+			case <-time.After(aliveWait):
+				if heard != nil && heard.quietFor() < aliveWait {
+					continue // no answer yet, but the server is talking
+				}
+				_ = c.Close()
+				return
+			}
+		}
 	}
 }
 
@@ -268,6 +388,13 @@ func (s *SSH) Write(dir string, files map[string]string) error {
 
 func (s *SSH) Docker(dir string, stdin io.Reader, stdout, stderr io.Writer, args ...string) error {
 	return s.Run("cd "+Quote(s.folder(dir))+" && docker "+QuoteAll(args...), stdin, stdout, stderr)
+}
+
+// Script runs a shell script on the server, in the project folder dir. It is one command to the
+// server: what the script sets up to happen at its end (a trap) happens there, also when this
+// connection is cut while it runs.
+func (s *SSH) Script(dir, script string, stdin io.Reader, stdout, stderr io.Writer) error {
+	return s.Run("cd "+Quote(s.folder(dir))+" && "+script, stdin, stdout, stderr)
 }
 
 func (s *SSH) Dial(addr string) (net.Conn, error) {

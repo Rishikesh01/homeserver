@@ -30,6 +30,9 @@ type Overview struct {
 	VPNAddr string
 	// Client and Server are the containers' states ("running", "exited", "" when there is none).
 	Client, Server string
+	// AddressChanged says that this line's public address is no longer the one the VPS accepts
+	// SSH from, in words for the operator; "" when it is, or when that can't be told.
+	AddressChanged string
 	// VPSIP is the address of the VPS the control plane runs on, when it runs on one.
 	VPSIP string
 	// Old is the VPS the control plane left at the last move, and OldProvider where that is.
@@ -156,6 +159,7 @@ func (s *Service) Overview() Overview {
 	if c.ControlPlane == config.OnVPS {
 		o.VPSIP = st.Servers[c.VPSProvider].IP
 	}
+	o.AddressChanged = s.addressChangedLately()
 	o.Providers = s.Providers()
 	o.Provider = c.VPSProvider
 	o.Unfinished = st.Unfinished
@@ -204,6 +208,9 @@ func (s *Service) Status() error {
 	if o.Unfinished {
 		s.say("Remote access is NOT set up yet: the setup of the control plane %s never got to the end.", o.Where)
 		s.say("Finish it, or choose another place for it: hsctl controlplane setup --on %s\n", strings.Join(config.ControlPlanes, "|"))
+	}
+	if o.AddressChanged != "" {
+		s.say("!! %s\n", o.AddressChanged)
 	}
 	s.say("The NetBird control plane runs %s.", o.Where)
 	s.say("  devices connect to:   %s", o.URL)

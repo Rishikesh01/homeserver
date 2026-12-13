@@ -181,6 +181,14 @@ func (s *Service) Down(volumes, keepProxy bool) error {
 	}
 	for _, svc := range StopOrder(keepProxy) {
 		if away[svc] != "" {
+			// Nothing of it should run here — unless a move was cut off and left it running: then
+			// it stops with the rest. Its data is never deleted on the way past.
+			if up := s.runningHere(svc); len(up) > 0 {
+				fmt.Fprintf(s.Out, "== down: %s (recorded on %s, but still running here: %s) ==\n", svc, away[svc], strings.Join(up, ", "))
+				if err := s.Docker.Run(s.Repo.Path(svc), "compose", "down"); err != nil {
+					return fmt.Errorf("%s: %w", svc, err)
+				}
+			}
 			continue
 		}
 		fmt.Fprintf(s.Out, "== down: %s ==\n", svc)
@@ -208,6 +216,18 @@ func (s *Service) Down(volumes, keepProxy bool) error {
 		fmt.Fprintln(s.Out, "Stopped containers stay stopped after a reboot too.")
 	}
 	return nil
+}
+
+// runningHere lists the containers of an app that run on this box.
+func (s *Service) runningHere(app string) []string {
+	var up []string
+	for _, c := range layout.AppContainers(app) {
+		// (Combined: a container that isn't there is the usual answer, and no error to show.)
+		if out, err := s.Docker.Combined(s.Repo.Root, "inspect", "-f", "{{.State.Status}}", c); err == nil && strings.TrimSpace(out) == "running" {
+			up = append(up, c)
+		}
+	}
+	return up
 }
 
 // sayAway names the apps that run on another server, so their absence here isn't a surprise.

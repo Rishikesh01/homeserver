@@ -41,7 +41,7 @@ These exist only once [remote access](remote-access.md) is set up.
 | The owner login of a control plane hsctl set up (`hsctl secrets show` prints it) | `infra/state/netbird-owner.env`, mode `0600` | **No**: note it down somewhere safe |
 | VPS providers you added | `infra/providers/<name>/` (not in git) | **No**: add them again after a restore |
 | Terraform's record of the VPS, the DNS record and NetBird's configuration; where the VPS is and where the control plane was before a move (`access.json`) | `infra/state/`, mode `0700` | **No** |
-| hsctl's SSH key for the VPS | `infra/state/ssh/` | **No**: without it, use the provider's browser console |
+| hsctl's SSH key for the VPS and the servers apps move to | `infra/state/ssh/` | **No**: save a copy (`hsctl secrets show --ssh-key`, in a terminal; the dashboard shows only its fingerprint) and put it back with `hsctl infra ssh-key`. Without one, use the provider's browser console |
 | The setup key this server joined the VPN with (used once) | `netbird-client/.env`, mode `0600` | Yes |
 | This server's identity on the VPN | A Docker volume | Yes |
 | The control plane's secrets, among them its database key | `controlplane/.env`, also when it runs on a VPS. `controlplane/config.yaml` beside it holds settings only | Yes |

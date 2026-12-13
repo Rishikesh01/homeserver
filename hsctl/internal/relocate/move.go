@@ -82,6 +82,7 @@ func movable() string {
 // isn't cut off inside a step: it finishes the one under way and then undoes itself the same way.
 func (s *Service) Move(o MoveOptions) error {
 	app, to := strings.TrimSpace(o.App), strings.TrimSpace(o.To)
+	asked := o // as the operator gave them: a move that starts over goes by these
 	cfg := s.Store.Loaded()
 	st := s.LoadState()
 	switch {
@@ -94,8 +95,32 @@ func (s *Service) Move(o MoveOptions) error {
 	case cfg.IsDisabled(app):
 		return fmt.Errorf("%s is switched off — switch it on first (hsctl apps enable %s): a move ends with the app running", app, app)
 	}
+	s.moving = app
+	defer func() { s.moving = "" }()
 	cur := st.Apps[app]
 	from := cur.place()
+	// resume: an earlier move to the same place was cut off (the power, a kill) after the app was
+	// started there and its name pointed at it. That copy may have been in use since, so it is
+	// neither cleared nor filled again: the move is finished from where it stopped.
+	resume := cur.Pending != nil && cur.Pending.Named && cur.Pending.To == to && to != from
+	if p := cur.Pending; p != nil && p.Named && p.To != to && p.To != from && strings.TrimSpace(o.Confirm) != app {
+		return &infra.ConfirmError{Want: app, Losses: []string{fmt.Sprintf(
+			"Give up the move of %s to %s that was broken off. %s was started there and its name pointed at it before the move "+
+				"was cut off: if it was used there since, what was written to it is in that copy alone, and this move does not bring "+
+				"it along. To keep it, finish that move instead: sudo hsctl apps move %s --to %s",
+			app, placeWords(p.To), app, app, p.To)}}
+	}
+	if p := cur.Pending; p != nil && p.Named && to == from && p.To != from {
+		// Until a move is recorded as finished the app is where it was: "moving" it there gives up
+		// the move that was broken off (asked for by name, above).
+		return s.giveUp(st, app, cur)
+	}
+	// abandon: the broken-off move went somewhere else than this one, and the operator typed the
+	// app's name to give it up (above). That is done first, once the refusals below have had their say.
+	abandon := cur.Pending != nil && cur.Pending.Named && cur.Pending.To != to && cur.Pending.To != from
+	if resume {
+		o.Snapshot, o.Latest, o.SourceGone = cur.Pending.Snapshot, false, o.SourceGone || cur.Pending.SourceGone
+	}
 	switch {
 	case to == from:
 		return fmt.Errorf("%s already runs on %s", app, placeWords(to))
@@ -106,6 +131,7 @@ func (s *Service) Move(o MoveOptions) error {
 			"hsctl apps remove-old %s --confirm %s", app, placeWords(cur.Previous), app, app)
 	case to != Home && !cfg.VPN:
 		return fmt.Errorf("remote access isn't set up, so %s couldn't be reached anywhere but here — set it up first: hsctl controlplane setup", app)
+	case resume:
 	case o.Snapshot != "" && o.Latest:
 		return errors.New("--snapshot names the snapshot to restore and --latest means the newest: give one of them")
 	case o.Latest && from == Home:
@@ -118,12 +144,53 @@ func (s *Service) Move(o MoveOptions) error {
 			"backups, and whatever changed on %s after that snapshot is NOT in it. Say which one: --snapshot <id> (hsctl backup list), "+
 			"or --latest for the newest", from, app, from)
 	}
+	if abandon {
+		// With the broken-off move on record the app's backup fetches nothing (Pull), and the copy at
+		// that move's place would keep running under the app's name: it is given up as a move back to
+		// where the app is on record gives it up — that copy stopped, the name led back — and the
+		// move asked for starts from there. What it deletes or replaces is asked for anew: the name
+		// typed was for giving that move up.
+		if o.SourceGone {
+			// (The app's server is gone: there is no place to start it again. The copy given up is
+			// stopped, and what served its name there cleared.)
+			p := cur.Pending
+			s.say("== giving up the move of %s to %s that was broken off ==", app, placeWords(p.To))
+			kept, err := s.stopGivenUp(st, app, p.To, from)
+			if err != nil {
+				return err
+			}
+			if s.Publish != nil && p.To != Home {
+				if err := s.Publish.Unpublish(app, p.To); err != nil {
+					fmt.Fprintf(s.Err, "what served %s's name on %s couldn't all be cleared: %v\n", app, p.To, err)
+				}
+			}
+			cur.Pending = nil
+			st.put(app, cur)
+			if err := s.saveState(st); err != nil {
+				return err
+			}
+			s.say(kept)
+		} else if err := s.giveUp(st, app, cur); err != nil {
+			return err
+		}
+		s.say("")
+		asked.Confirm = ""
+		return s.Move(asked)
+	}
 	// fresh: the move takes its own snapshot of the app as it is now, with the app stopped.
-	fresh := o.Snapshot == "" && !o.SourceGone && !(o.Latest && from != Home)
+	fresh := !resume && o.Snapshot == "" && !o.SourceGone && !(o.Latest && from != Home)
 	// A snapshot the operator chose has to exist before anything else happens. (The one a move
 	// takes itself doesn't exist yet.)
 	var snap backup.Snapshot
-	if !fresh {
+	if resume {
+		// The snapshot it was made from there, for the record; gone from the repository, its id still says which.
+		snap = backup.Snapshot{ID: o.Snapshot, Short: short(o.Snapshot)}
+		if snaps, err := s.Backup.SnapshotList(); err == nil {
+			if found, err := backup.FindSnapshot(snaps, o.Snapshot); err == nil && o.Snapshot != "" {
+				snap = found
+			}
+		}
+	} else if !fresh {
 		snaps, err := s.Backup.SnapshotList()
 		if err != nil {
 			return err
@@ -172,9 +239,44 @@ func (s *Service) Move(o MoveOptions) error {
 	if err != nil {
 		return err
 	}
+	if resume && dst.m != nil && !dst.deployed(app) {
+		// Nothing of the app is on that server any more (claim found none of its containers or
+		// volumes either): the copy the cut-off move made is gone, so there is nothing to finish and
+		// nothing that could have been written to. The move is not on record any more, and starts
+		// over as the operator asked for it now.
+		s.say("The copy of %s that the broken-off move made on %s is no longer there: the move starts over.\n", app, placeWords(to))
+		cur.Pending = nil
+		st.put(app, cur)
+		if err := s.saveState(st); err != nil {
+			return err
+		}
+		return s.Move(asked)
+	}
+	// A copy hsctl put there that no record explains. A move that failed, or was cut off before the
+	// app's name went there, leaves one behind that nobody used (it is on record as pending, and is
+	// cleared). Any other may be the app as somebody used it: on a server that was out of reach when
+	// the app was brought back without it (--source-gone) or its copy forgotten (remove-old
+	// --unreachable), or one this box lost its record of. Clearing it is asked for, by name.
+	if leftover && !resume && !(cur.Pending != nil && cur.Pending.To == to && !cur.Pending.Named) && strings.TrimSpace(o.Confirm) != app {
+		state := "stopped"
+		if cs, cerr := dst.containers(app); cerr == nil {
+			for _, c := range cs {
+				if on, _ := dst.running(c); on {
+					state = "RUNNING"
+				}
+			}
+		}
+		return &infra.ConfirmError{Want: app, Losses: []string{fmt.Sprintf(
+			"Delete the copy of %s that is on %s already (%s there now), with its data, and put a snapshot's data in its place. "+
+				"hsctl has no record of that copy: it was left there by a move away without the server (--source-gone), forgotten "+
+				"(remove-old --unreachable), or made by a move this server lost its record of. If %s was used there, what was "+
+				"written to it may be in that copy alone, and is gone for good after this. If you need it, copy it off %s by hand "+
+				"first (its Docker volumes there, %s_…)",
+			app, placeWords(to), state, app, placeWords(to), app)}}
+	}
 	// The copy kept there is about to be replaced by a snapshot's data. When it holds what no
 	// snapshot does, that is the last of it: asked for, by name, before anything is stopped.
-	if oldCopy && cur.Unsaved && strings.TrimSpace(o.Confirm) != app {
+	if !resume && oldCopy && cur.Unsaved && strings.TrimSpace(o.Confirm) != app {
 		return &infra.ConfirmError{Want: app, Losses: []string{fmt.Sprintf(
 			"Replace the copy of %s kept on %s with a snapshot's data. That copy holds what was written to %s on %s after the "+
 				"snapshot it was last moved with (%s): the move left it behind, no backup has it, and it is gone for good after this. "+
@@ -212,6 +314,15 @@ func (s *Service) Move(o MoveOptions) error {
 	stopped, rest := false, false
 	// (said once: whoever asks again is told the same, and the app isn't started twice.)
 	said := ""
+	if resume {
+		// Nothing is started again where the app was: the copy at the new place may be the newer one.
+		said = fmt.Sprintf("the move of %s to %s is still unfinished", app, placeWords(to))
+	}
+	// unsaved is what the finished move records for the copy the app leaves (App.Unsaved).
+	unsaved := !fresh && from != Home
+	if resume {
+		unsaved = cur.Pending.Unsaved
+	}
 	where := func() string {
 		if said != "" {
 			return said
@@ -270,7 +381,14 @@ func (s *Service) Move(o MoveOptions) error {
 	nothing := func(err error) error {
 		return fmt.Errorf("%w\n\n%s; nothing was changed on %s", err, where(), placeWords(to))
 	}
+	var plan backup.Plan
+	if resume {
+		s.say("== finishing the move of %s to %s that was broken off ==", app, placeWords(to))
+		s.say("%s was started there, with its data as of snapshot %s, before the move was cut off. That copy is kept as it is:", app, snap.Short)
+		s.say("nothing is restored over it.")
+	}
 	switch {
+	case resume:
 	case fresh:
 		s.say("== stopping %s on %s, so that nothing is written to it while it moves ==", app, placeWords(from))
 		stopped = true // also when the stop fails half-way: it's started again
@@ -315,49 +433,51 @@ func (s *Service) Move(o MoveOptions) error {
 				kept = "the backup just taken, snapshot " + last.Short
 			}
 		}
-		s.say("That is in %s, for as long as your retention keeps it. The copy kept on this server has it too, but only", kept)
-		s.say("until the next backup, which replaces that copy with %s's data from %s.", app, placeWords(to))
+		s.say("That is in %s, for as long as your retention keeps it. What is written to %s from now until it is", kept, app)
+		s.say("stopped here goes into a second backup, taken of the copy it leaves on this server.")
 	default:
 		s.say("No backup is taken: %s comes from %s as it was in snapshot %s (%s);", app, from, snap.Short, when(snap))
 		s.say("anything that changed on %s since then is NOT part of this move. It stays in the copy kept there.", from)
 	}
 
-	s.say("\n== %s out of snapshot %s (%s) ==", app, snap.Short, when(snap))
-	scratch := s.scratch()
-	// Whatever happens, the plaintext copy of the app's data goes.
-	defer os.RemoveAll(scratch)
-	if err := s.Backup.ExtractApp(app, snap.ID, scratch); err != nil {
-		return nothing(fmt.Errorf("extracting %s from snapshot %s: %w", app, snap.Short, err))
-	}
-	plan, err := backup.PlanApp(app, scratch, want)
-	if err != nil {
-		if o.Latest {
-			err = fmt.Errorf("%w\nThe newest snapshot isn't always one that holds the app: pick an older one with --snapshot <id> (hsctl backup list)", err)
+	if !resume {
+		s.say("\n== %s out of snapshot %s (%s) ==", app, snap.Short, when(snap))
+		scratch := s.scratch()
+		// Whatever happens, the plaintext copy of the app's data goes.
+		defer os.RemoveAll(scratch)
+		if err := s.Backup.ExtractApp(app, snap.ID, scratch); err != nil {
+			return nothing(fmt.Errorf("extracting %s from snapshot %s: %w", app, snap.Short, err))
 		}
-		return nothing(fmt.Errorf("snapshot %s can't be used for %s: %w", snap.Short, app, err))
-	}
-	// (Checked after the backup already, for a move from here; this is the snapshot itself.)
-	if fresh && rest && app == layout.NextcloudFolder && plan.NCDump == "" {
-		return nothing(errNoDump)
-	}
-	size, err := plan.Size()
-	if err != nil {
-		return nothing(err)
-	}
-	free, err := dst.free()
-	if err != nil {
-		return nothing(err)
-	}
-	fits, even := free >= size+diskHeadroom, ""
-	if !fits && dst.m == nil {
-		// Brought home, the data replaces the copy that's here: what that copy takes is room too.
-		// (Only looked at when it matters: it means reading through every volume here.)
-		fits = s.fitsAtHome(free, plan, size)
-		even = ". The copy of it that is here makes room as it's replaced, one volume at a time, and that isn't enough either"
-	}
-	if !fits {
-		return nothing(fmt.Errorf("%s doesn't have the room: %s's data in the snapshot is %s and its images need about %s more, "+
-			"but only %s is free there%s", placeWords(to), app, Bytes(size), Bytes(diskHeadroom), Bytes(free), even))
+		var err error
+		if plan, err = backup.PlanApp(app, scratch, want); err != nil {
+			if o.Latest {
+				err = fmt.Errorf("%w\nThe newest snapshot isn't always one that holds the app: pick an older one with --snapshot <id> (hsctl backup list)", err)
+			}
+			return nothing(fmt.Errorf("snapshot %s can't be used for %s: %w", snap.Short, app, err))
+		}
+		// (Checked after the backup already, for a move from here; this is the snapshot itself.)
+		if fresh && rest && app == layout.NextcloudFolder && plan.NCDump == "" {
+			return nothing(errNoDump)
+		}
+		size, err := plan.Size()
+		if err != nil {
+			return nothing(err)
+		}
+		free, err := dst.free()
+		if err != nil {
+			return nothing(err)
+		}
+		fits, even := free >= size+diskHeadroom, ""
+		if !fits && dst.m == nil {
+			// Brought home, the data replaces the copy that's here: what that copy takes is room too.
+			// (Only looked at when it matters: it means reading through every volume here.)
+			fits = s.fitsAtHome(free, plan, size)
+			even = ". The copy of it that is here makes room as it's replaced, one volume at a time, and that isn't enough either"
+		}
+		if !fits {
+			return nothing(fmt.Errorf("%s doesn't have the room: %s's data in the snapshot is %s and its images need about %s more, "+
+				"but only %s is free there%s", placeWords(to), app, Bytes(size), Bytes(diskHeadroom), Bytes(free), even))
+		}
 	}
 
 	// From here the destination is written to. If anything fails, it's cleared again, and the app
@@ -367,17 +487,52 @@ func (s *Service) Move(o MoveOptions) error {
 		<-handled
 		return fmt.Errorf("%w before anything was changed on %s", interrupt.ErrStopped, placeWords(to))
 	}
+	// Written down before the new place is touched: cut off from here on (the power, a kill), the
+	// next move knows what the copy there is.
+	if !resume {
+		cur.Pending = &Pending{To: to, Snapshot: snap.ID, Unsaved: unsaved, SourceGone: src == nil}
+		st.Apps[app] = cur
+		if to == VPS {
+			// "vps" means this server from here, not only once the move is recorded: cut off, the
+			// copy on it may be the app, and the server must not be deleted from under it (Busy).
+			st.Servers[VPS] = dstSrv
+		}
+		if err := s.saveState(st); err != nil {
+			return nothing(fmt.Errorf("recording that the move starts: %w", err))
+		}
+	}
+	// forget takes the pending move out of the record again (kept, unnamed, when what it made
+	// couldn't be removed: the next move there then clears it).
+	forget := func(removed bool) string {
+		if removed {
+			cur.Pending = nil
+		} else if cur.Pending != nil {
+			cur.Pending.Named = false
+		}
+		st.put(app, cur)
+		if serr := s.saveState(st); serr != nil {
+			return fmt.Sprintf(" (recording that failed: %v)", serr)
+		}
+		return ""
+	}
 	written := false // the destination's volumes have been touched
 	undo := func(cause error) error {
+		if resume {
+			// Nothing is undone: the copy there may hold what was written to the app since.
+			return fmt.Errorf("%w\n\nThe move of %s to %s is still unfinished, and nothing of it was removed. Once what stopped it is "+
+				"fixed, run it again: sudo hsctl apps move %s --to %s", cause, app, placeWords(to), app, to)
+		}
 		if !written && (oldCopy || dst.m == nil) {
 			// What's there is the copy the app left (or, here, the repo's own folder): still whole.
-			return fmt.Errorf("%w\n\n%s; its data on %s wasn't touched", cause, where(), placeWords(to))
+			return fmt.Errorf("%w\n\n%s; its data on %s wasn't touched%s", cause, where(), placeWords(to), forget(true))
 		}
 		// (Brought home, the mark that the copy here is incomplete stays: there is no copy here
 		// now, and a backup that can't reach the app's server says so instead of passing the
 		// snapshot off as holding the app. The next fetch that goes through fills it and clears it.)
 		msg := "What was half-made on " + placeWords(to) + " has been removed"
+		removed := true
 		if rerr := dst.remove(app); rerr != nil {
+			removed = false
 			msg = fmt.Sprintf("What was half-made on %s could NOT be removed (%v) — the next move there clears it", placeWords(to), rerr)
 		}
 		msg = where() + ". " + msg
@@ -385,56 +540,62 @@ func (s *Service) Move(o MoveOptions) error {
 			// The copy kept there was being replaced by the snapshot's data: it's no longer what
 			// the app left, so it isn't kept as that.
 			cur.Previous, cur.Unsaved = "", false
-			st.Apps[app] = cur
-			if cur.On == Home {
-				delete(st.Apps, app) // at home with no copy anywhere: as if it had never moved
-			}
-			if serr := s.saveState(st); serr != nil {
-				msg += fmt.Sprintf(" (recording that failed: %v)", serr)
-			}
+		}
+		msg += forget(removed)
+		if oldCopy {
 			msg += ". The old copy that was kept there went with it"
 		}
 		return fmt.Errorf("%w\n\n%s", cause, msg)
 	}
-	s.say("\n== %s on %s ==", app, placeWords(to))
-	if leftover {
-		s.say("clearing what an interrupted move left there")
-		if err := dst.remove(app); err != nil {
+	// back undoes a move whose name was (or may have been) pointed at the new place already.
+	back := func(cause error) error {
+		if resume {
+			return undo(cause)
+		}
+		where()
+		return undo(s.nameBack(cause, app, from, to))
+	}
+	if !resume {
+		s.say("\n== %s on %s ==", app, placeWords(to))
+		if leftover {
+			s.say("clearing what an interrupted move left there")
+			if err := dst.remove(app); err != nil {
+				return undo(err)
+			}
+		}
+		if oldCopy {
+			s.say("the old copy kept there is replaced by the snapshot's data")
+		}
+		if watch.Stopped() {
+			return undo(interrupt.ErrStopped)
+		}
+		if dst.m != nil {
+			if err := dst.deploy(app); err != nil {
+				return undo(err)
+			}
+		}
+		// Nothing may be using the volumes while they're filled (a kept copy is stopped already).
+		if err := dst.down(app); err != nil {
 			return undo(err)
 		}
-	}
-	if oldCopy {
-		s.say("the old copy kept there is replaced by the snapshot's data")
-	}
-	if watch.Stopped() {
-		return undo(interrupt.ErrStopped)
-	}
-	if dst.m != nil {
-		if err := dst.deploy(app); err != nil {
+		if watch.Stopped() {
+			return undo(interrupt.ErrStopped)
+		}
+		if to == Home {
+			// From here the volumes on this box are neither what was here nor the snapshot's data,
+			// until the move is recorded: the mark keeps them out of a backup's snapshot if this breaks
+			// off (also by Ctrl-C) while the app still counts as running on its server.
+			if err := fsutil.WritePrivate(backup.IncompleteMark(s.Repo, app), "the copy of "+app+"'s data on this server was being replaced\n"); err != nil {
+				return undo(err)
+			}
+		}
+		written = true
+		if _, err := s.Backup.Put(plan, dst.place); err != nil {
 			return undo(err)
 		}
-	}
-	// Nothing may be using the volumes while they're filled (a kept copy is stopped already).
-	if err := dst.down(app); err != nil {
-		return undo(err)
-	}
-	if watch.Stopped() {
-		return undo(interrupt.ErrStopped)
-	}
-	if to == Home {
-		// From here the volumes on this box are neither what was here nor the snapshot's data,
-		// until the move is recorded: the mark keeps them out of a backup's snapshot if this breaks
-		// off (also by Ctrl-C) while the app still counts as running on its server.
-		if err := fsutil.WritePrivate(backup.IncompleteMark(s.Repo, app), "the copy of "+app+"'s data on this server was being replaced\n"); err != nil {
-			return undo(err)
+		if watch.Stopped() {
+			return undo(interrupt.ErrStopped)
 		}
-	}
-	written = true
-	if _, err := s.Backup.Put(plan, dst.place); err != nil {
-		return undo(err)
-	}
-	if watch.Stopped() {
-		return undo(interrupt.ErrStopped)
 	}
 	if err := dst.up(app); err != nil {
 		return undo(err)
@@ -451,6 +612,16 @@ func (s *Service) Move(o MoveOptions) error {
 	if watch.Stopped() {
 		return undo(interrupt.ErrStopped)
 	}
+	// From here the copy at the new place may be the one people use: said in the record first, so
+	// that a move cut off after this is finished, never started over that copy.
+	if !resume {
+		cur.Pending.Named = true
+		st.Apps[app] = cur
+		if err := s.saveState(st); err != nil {
+			cur.Pending.Named = false
+			return undo(fmt.Errorf("recording the move before %s's name follows it: %w", app, err))
+		}
+	}
 	if s.Publish != nil {
 		s.say("\n== %s's name follows it to %s ==", app, placeWords(to))
 		if err := s.Publish.Publish(app, to); err != nil {
@@ -463,12 +634,11 @@ func (s *Service) Move(o MoveOptions) error {
 				}
 				return fmt.Errorf("%w\n\n%s was restored on %s from snapshot %s and runs there, with its data; only its name doesn't lead "+
 					"there yet, and it is still recorded as on %s. Once what stopped the name is fixed, run the same move again: "+
-					"it restores the snapshot once more and finishes", err, app, placeWords(to), snap.Short, from)
+					"it finishes from here, and restores nothing over what %s holds by then", err, app, placeWords(to), snap.Short, from, app)
 			}
 			// The app is started where it was before its name is pointed back there: for
 			// Nextcloud that step talks to the running app.
-			where()
-			return undo(s.nameBack(err, app, from, to))
+			return back(err)
 		}
 	}
 
@@ -476,8 +646,7 @@ func (s *Service) Move(o MoveOptions) error {
 	// name leads to the new one. Undone like a stop that fails below. (With its server gone there
 	// is no place to go back to: the move goes through.)
 	if src != nil && watch.Stopped() {
-		where()
-		return undo(s.nameBack(interrupt.ErrStopped, app, from, to))
+		return back(interrupt.ErrStopped)
 	}
 	// It answers at the new place, under its name: now, and only now, the old place is given up.
 	if src != nil && (!stopped || rest) {
@@ -487,26 +656,41 @@ func (s *Service) Move(o MoveOptions) error {
 		stopped = true // a half-stopped app is started again: it stays where it was
 		down.Store(true)
 		if err := src.down(app); err != nil {
-			where()
-			return undo(s.nameBack(err, app, from, to))
+			return back(err)
 		}
 	}
 	if from == Home {
 		// The copy left here is at rest, its database inside its volume. One staged by a backup
 		// while the app still ran is older than that: in the next snapshot beside the volume — the
 		// app's server out of reach that night — a restore would lay it over the newer one.
-		staging := s.Repo.Path(paths.Staging)
-		switch app {
-		case layout.Vaultwarden:
-			_ = os.RemoveAll(filepath.Join(staging, layout.Vaultwarden))
-		case layout.NextcloudFolder:
-			_ = os.Remove(filepath.Join(staging, backup.NextcloudDumpFile))
+		s.dropStaged(app)
+	}
+	if from == Home && !fresh {
+		// The app kept running here while it was made at the new place: what was written to it
+		// since the backup this move began with is in the copy it just left, and in no snapshot.
+		// The next backup replaces that copy with the app's data from its new place — so it is
+		// backed up now, at rest, before the move counts as done.
+		s.say("\n== a backup of the copy %s leaves on this server, now that it is stopped ==", app)
+		before, _ := s.Backup.SnapshotList()
+		s.atRest = app
+		err := s.backUp(app)
+		s.atRest = ""
+		if err != nil {
+			return back(fmt.Errorf("the backup of what was written to %s on this server during the move failed, so the move is undone: %w", app, err))
 		}
+		kept := "that backup"
+		if snaps, err := s.Backup.SnapshotList(); err == nil {
+			if last, err := justTaken(before, snaps); err == nil {
+				kept = "snapshot " + last.Short
+			}
+		}
+		s.say("%s as it was on this server when it stopped is in %s — for as long as your retention keeps it: a policy that keeps", app, kept)
+		s.say("one snapshot a day drops it at the next backup taken today. If you need that data, bring it back from that snapshot before then.")
 	}
 	moved := App{On: to, Previous: from, MovedAt: s.Now().Format(time.RFC3339), Snapshot: snap.ID}
 	// Away from a server as an older snapshot has it, with no backup of it as it was there: what
 	// was written to it there since is in the copy that server keeps, and nowhere else.
-	moved.Unsaved = !fresh && from != Home
+	moved.Unsaved = unsaved
 	if src == nil {
 		moved.Previous, moved.Unsaved = "", false // the server is gone, and the copy on it with it
 	}
@@ -525,7 +709,9 @@ func (s *Service) Move(o MoveOptions) error {
 		_ = os.Remove(backup.IncompleteMark(s.Repo, app))
 	}
 	if err := s.saveState(st); err != nil {
-		return fmt.Errorf("%s now runs on %s and is stopped on %s, but recording that failed: %w", app, placeWords(to), placeWords(from), err)
+		return fmt.Errorf("%s now runs on %s and is stopped on %s, but recording that failed: %w\n\nThe move is on record as unfinished. "+
+			"Once the record can be written, run it again: it finishes from here and restores nothing over %s (sudo hsctl apps move %s --to %s)",
+			app, placeWords(to), placeWords(from), err, app, app, to)
 	}
 	watch.Enter(moveRecorded)
 	if s.Publish != nil && from != Home {
@@ -559,6 +745,134 @@ func (s *Service) Move(o MoveOptions) error {
 		s.say("Once you're sure, delete it: hsctl apps remove-old %s", app)
 	}
 	return nil
+}
+
+// giveUp ends a move that was cut off after the app's name was pointed at its new place, without
+// finishing it: the app runs where it is on record, under its name, and the move is off the
+// record. The copy at the place the move went to is stopped where it can be reached, never
+// deleted: what was written to it since is in it alone. The operator typed the app's name for this.
+func (s *Service) giveUp(st State, app string, cur App) error {
+	p, from := cur.Pending, cur.place()
+	srv, err := s.lookup(st, from)
+	if from != Home && err != nil {
+		return err
+	}
+	src, done, err := s.open(from, srv, false)
+	if err != nil {
+		return err
+	}
+	defer done()
+	if s.Publish != nil {
+		if err := s.Publish.Ready(from); err != nil {
+			return err
+		}
+	}
+	s.say("== giving up the move of %s to %s that was broken off ==", app, placeWords(p.To))
+	kept, err := s.stopGivenUp(st, app, p.To, from)
+	if err != nil {
+		return err
+	}
+	if err := src.up(app); err != nil {
+		return fmt.Errorf("starting %s on %s: %w\n\nThe move is still on record as unfinished", app, placeWords(from), err)
+	}
+	s.say("waiting for %s to answer on %s...", app, placeWords(from))
+	if err := src.wait(app); err != nil {
+		return fmt.Errorf("%w\n\nThe move is still on record as unfinished", err)
+	}
+	if s.Publish != nil {
+		if err := s.Publish.Publish(app, from); err != nil {
+			return fmt.Errorf("pointing %s's name back at %s: %w\n\n%s runs there, and the move is still on record as unfinished: "+
+				"once what stopped the name is fixed, run this again", app, placeWords(from), err, app)
+		}
+		if p.To != Home {
+			if err := s.Publish.Unpublish(app, p.To); err != nil {
+				fmt.Fprintf(s.Err, "what served %s's name on %s couldn't all be cleared: %v\n", app, p.To, err)
+			}
+		}
+	}
+	cur.Pending = nil
+	st.put(app, cur)
+	if err := s.saveState(st); err != nil {
+		return err
+	}
+	s.say("\n%s runs on %s, under its name; the move to %s is given up.", app, placeWords(from), placeWords(p.To))
+	s.say(kept)
+	return nil
+}
+
+// stopGivenUp stops the copy of app at the place a broken-off move went to, where it can be
+// reached: the app must not take writes in two places. Nothing is deleted. It returns what to say
+// of that copy; an error means the move stays on record.
+func (s *Service) stopGivenUp(st State, app, at, from string) (string, error) {
+	if at == Home {
+		// The copy on this box is the one the backups fetch the app's data into: with the move off
+		// the record, the next backup replaces it with the app's data from its server. What was
+		// written to it since the move was cut off is backed up first, at rest, as a move away
+		// from here does it.
+		return s.saveGivenUp(app, from)
+	}
+	kept := fmt.Sprintf("The copy on %s could not be reached: if %s still runs there, stop it there by hand.", at, app)
+	if dstSrv, lerr := s.lookup(st, at); lerr == nil {
+		if dst, ddone, oerr := s.open(at, dstSrv, false); oerr == nil {
+			if derr := dst.down(app); derr != nil {
+				kept = fmt.Sprintf("The copy on %s could NOT be stopped (%s): stop it there by hand.", at, firstLine(derr.Error()))
+			} else {
+				kept = fmt.Sprintf("The copy on %s is stopped and its data is still there, off hsctl's record: nothing was deleted.", at)
+			}
+			ddone()
+		}
+	}
+	return kept, nil
+}
+
+// saveGivenUp stops the copy of app on this box that a broken-off move here is giving up, and takes
+// a backup of it as it lies: the next backup's fetch from from, where the app is on record,
+// replaces it. It returns what to say of that copy. When it can't be backed up it is started
+// again, and the move stays on record.
+func (s *Service) saveGivenUp(app, from string) (string, error) {
+	home := s.home()
+	if err := home.down(app); err != nil {
+		return "", fmt.Errorf("stopping %s on this server: %w\n\nThe move is still on record as unfinished", app, err)
+	}
+	// The copy is whole: the move had filled it and started the app on it. (The mark that it was
+	// being replaced is only taken away when a move is recorded.) Its database is inside its
+	// volume, newer than one a backup staged from the app's server.
+	_ = os.Remove(backup.IncompleteMark(s.Repo, app))
+	s.dropStaged(app)
+	s.say("\n== a backup of the copy of %s on this server, now that it is stopped ==", app)
+	before, _ := s.Backup.SnapshotList()
+	s.atRest = app
+	err := s.backUp(app)
+	s.atRest = ""
+	if err != nil {
+		again := fmt.Sprintf("%s was started on this server again", app)
+		if uerr := home.up(app); uerr != nil {
+			again = fmt.Sprintf("%s is stopped on this server and could NOT be started again (%v) — start it: %s", app, uerr, startHint(Home, app))
+		}
+		return "", fmt.Errorf("the copy of %s on this server couldn't be backed up, and giving the move up would let the next backup "+
+			"replace it with the app's data from %s: %w\n\n%s. The move is still on record as unfinished", app, from, err, again)
+	}
+	in := "that backup"
+	if snaps, err := s.Backup.SnapshotList(); err == nil {
+		if last, err := justTaken(before, snaps); err == nil {
+			in = "snapshot " + last.Short
+		}
+	}
+	return fmt.Sprintf("The copy on this server is stopped. The next backup REPLACES it with %s's data from %s: what was written to it "+
+		"here is in %s — for as long as your retention keeps it — and nowhere else after that. If you need it, bring it back from "+
+		"that snapshot before then.", app, from, in), nil
+}
+
+// dropStaged removes the databases a backup staged for app while it ran: beside a copy at rest,
+// whose database is inside its volume, a restore would lay the older one over it.
+func (s *Service) dropStaged(app string) {
+	staging := s.Repo.Path(paths.Staging)
+	switch app {
+	case layout.Vaultwarden:
+		_ = os.RemoveAll(filepath.Join(staging, layout.Vaultwarden))
+	case layout.NextcloudFolder:
+		_ = os.Remove(filepath.Join(staging, backup.NextcloudDumpFile))
+	}
 }
 
 // short is a snapshot's id as it's shown.
@@ -672,8 +986,8 @@ func (s *Service) backUp(app string) error {
 	if !errors.As(err, &partial) {
 		return err
 	}
-	if slices.Contains(partial.Stale, app) {
-		return err
+	if slices.Contains(partial.Stale, app) || partial.Unrestored {
+		return err // (a restore that broke off: the snapshot may hold this app half put back)
 	}
 	fmt.Fprintf(s.Err, "(the snapshot has %s; the backup's other problems are not this move's: %s)\n", app, strings.Join(partial.Problems, "; "))
 	return nil
@@ -732,6 +1046,14 @@ func (s *Service) RemoveOld(app, confirm string, unreachable bool) error {
 	}
 	if a.Previous == a.place() {
 		return fmt.Errorf("%s runs on %s right now — that isn't an old copy", app, placeWords(a.Previous))
+	}
+	// An app counts as moved once the move is recorded as finished. One that was cut off after the
+	// app was started at the kept copy's place under its name has left that copy as the one that
+	// may be in use: it is no old copy until the move is finished.
+	if p := a.Pending; p != nil && p.Named && p.To == a.Previous {
+		return fmt.Errorf("a move of %s to %s was broken off after the app was started there under its name: the copy on %s "+
+			"may be the one in use, and is not deleted. Finish the move first (sudo hsctl apps move %s --to %s); the old copy is "+
+			"then the one it leaves", app, placeWords(p.To), placeWords(p.To), app, p.To)
 	}
 	what := "its containers and its data there (Docker volumes)"
 	if a.Previous != Home {

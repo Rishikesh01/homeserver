@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/envfile"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/fsutil"
@@ -181,6 +182,10 @@ func (s *Service) Forget() error {
 	if err := s.RequirePassword(); err != nil {
 		return err
 	}
+	// What the nightly backup holds back, a prune by hand holds back too.
+	if why := s.pruneBlocked(); why != "" {
+		return fmt.Errorf("old snapshots are NOT pruned: %s", why)
+	}
 	args, err := ForgetArgs(cfg.Retention)
 	if err != nil {
 		return fmt.Errorf("%w\nfix it with: hsctl backup config --retention '%s'", err, RetentionExample)
@@ -291,6 +296,8 @@ func (s *Service) run(prune bool) error {
 
 	// The same for NetBird's databases, when the control plane runs on this box.
 	nbExclude := s.stageNetBirdDB(staging)
+	// On a VPS it is in no volume of this box: a copy of it is fetched into staging.
+	s.fetchControlPlane(staging, &problems)
 
 	vols, err := s.Volumes()
 	if err != nil {
@@ -352,10 +359,20 @@ func (s *Service) run(prune bool) error {
 	// The snapshot is safely written — record that now, so a later prune failure doesn't make the
 	// dashboard claim the backup itself is overdue.
 	s.stamp(paths.LastBackup)
+	// A restore into the volumes that broke off: this snapshot may be of volumes that are wiped or
+	// half put back, and the older ones are then the only good ones.
+	unrestored := fsutil.Exists(RestoreMark(s.Repo))
+	if unrestored {
+		msg := "a restore into the volumes was begun and didn't go through, so this snapshot may hold volumes that are empty or " +
+			"half restored; old snapshots were NOT pruned. " + restoreMarkAdvice(RestoreMark(s.Repo))
+		fmt.Fprintln(s.Err, msg)
+		problems = append(problems, msg)
+	}
 	if len(stale) > 0 {
 		// Whatever older snapshot holds such an app's last good data must not be the one that goes.
 		problems = append(problems, fmt.Sprintf("old snapshots were NOT pruned, so the last backup that reached %s stays", strings.Join(stale, ", ")))
-	} else if prune && cfg.Retention != "" {
+	}
+	if len(stale) == 0 && !unrestored && prune && cfg.Retention != "" {
 		args, err := ForgetArgs(cfg.Retention)
 		if err != nil {
 			return fmt.Errorf("the snapshot was saved, but old ones were NOT pruned: %w\n"+
@@ -368,12 +385,12 @@ func (s *Service) run(prune bool) error {
 	// The off-site copy goes with every backup — nightly included — so it never quietly falls behind.
 	if cfg.ReplicaRepo != "" {
 		fmt.Fprintln(s.Out, "\n== off-site replica ==")
-		if err := s.replicate(cfg, prune && len(stale) == 0); err != nil {
+		if err := s.replicate(cfg, prune && len(stale) == 0 && !unrestored); err != nil {
 			problems = append(problems, "copying it off-site failed: "+FirstLine(err.Error()))
 		}
 	}
 	if len(problems) > 0 {
-		return &ProblemsError{Problems: problems, Stale: stale}
+		return &ProblemsError{Problems: problems, Stale: stale, Unrestored: unrestored}
 	}
 	return nil
 }
@@ -384,6 +401,9 @@ type ProblemsError struct {
 	// Stale are the apps on another server whose data couldn't be fetched: the snapshot has them
 	// as of the last backup that reached them, not as they are now.
 	Stale []string
+	// Unrestored: a restore into the volumes broke off before this backup (RestoreMark), so the
+	// snapshot may be of volumes that are wiped or half put back.
+	Unrestored bool
 }
 
 func (e *ProblemsError) Error() string {
@@ -452,6 +472,69 @@ func (s *Service) fetchAway(away map[string]string, staging string, problems *[]
 		}
 	}
 	return stale, incomplete
+}
+
+// ControlPlaneStaging is the folder in staging that holds the copy of a control plane that runs on
+// a VPS (controlplane.Site.SaveTo), and ControlPlaneStamp the file beside it that says when that
+// copy was made.
+const (
+	ControlPlaneStaging = "controlplane"
+	ControlPlaneStamp   = "controlplane.fetched"
+)
+
+// CopiedAnyway is a FetchControlPlane error that doesn't mean the copy failed: the data came
+// whole, and something else is wrong (the control plane isn't running).
+type CopiedAnyway interface{ CopiedAnyway() }
+
+// fetchControlPlane brings a copy of a control plane that runs on a VPS into staging, so that the
+// snapshot holds it. A fetch that fails keeps the copy of the last backup that reached the
+// server — the snapshot then has the control plane as of that night — and is a problem of this
+// run. With the control plane on this box, or none, a copy left from when it was on a VPS goes:
+// restored later, it would pass for the control plane's data.
+func (s *Service) fetchControlPlane(staging string, problems *[]string) {
+	dest, stamp := filepath.Join(staging, ControlPlaneStaging), filepath.Join(staging, ControlPlaneStamp)
+	incoming := dest + ".incoming"
+	_ = os.RemoveAll(incoming)
+	if s.FetchControlPlane == nil {
+		return
+	}
+	// Fetched into a folder beside the copy that is kept, which it replaces only when it is whole.
+	where, err := s.FetchControlPlane(incoming)
+	if where == "" && err == nil {
+		_ = os.RemoveAll(dest)
+		_ = os.Remove(stamp)
+		return
+	}
+	var anyway CopiedAnyway
+	if err != nil && errors.As(err, &anyway) {
+		fmt.Fprintln(s.Err, err)
+		*problems = append(*problems, err.Error())
+		err = nil
+	}
+	if err == nil {
+		if err = os.RemoveAll(dest); err == nil {
+			err = os.Rename(incoming, dest)
+		}
+		if err == nil {
+			err = fsutil.WritePrivate(stamp, time.Now().UTC().Format(time.RFC3339)+"\n")
+		}
+		if err == nil {
+			fmt.Fprintf(s.Out, "control plane: copied its data from %s while it was stopped for a moment\n", where)
+			return
+		}
+	}
+	_ = os.RemoveAll(incoming)
+	kept := "This snapshot holds NO copy of it"
+	if b, rerr := os.ReadFile(stamp); rerr == nil && fsutil.Exists(dest) {
+		kept = "This snapshot has it as of the last backup that reached it (" + strings.TrimSpace(string(b)) + ")"
+	}
+	msg := fmt.Sprintf("the VPN's control plane (on %s) is NOT freshly backed up: its data couldn't be fetched (%s). %s. "+
+		"The apps' data is not affected", where, FirstLine(err.Error()), kept)
+	if rest := strings.TrimSpace(strings.TrimPrefix(err.Error(), FirstLine(err.Error()))); rest != "" {
+		msg += ". " + strings.ReplaceAll(rest, "\n", " ")
+	}
+	fmt.Fprintln(s.Err, msg)
+	*problems = append(*problems, msg)
 }
 
 // NetBirdStaging is the folder in staging that holds the control plane's databases.
@@ -575,6 +658,11 @@ func (s *Service) replicate(cfg Settings, prune bool) error {
 	}
 	s.stamp(paths.LastReplica)
 	if prune && cfg.Retention != "" {
+		// (A backup has looked already; this is for `backup replicate` by hand.)
+		if why := s.pruneBlocked(); why != "" {
+			fmt.Fprintf(s.Err, "copied, but the replica was NOT pruned: %s\n", why)
+			return nil
+		}
 		args, err := ForgetArgs(cfg.Retention)
 		if err != nil {
 			return fmt.Errorf("copied, but the replica was NOT pruned: %w", err)

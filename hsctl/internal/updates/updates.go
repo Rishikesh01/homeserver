@@ -60,8 +60,12 @@ type Checker struct {
 	// here are a stopped copy: checking it says nothing about the app, and updating it would start
 	// it here, beside the one that runs.
 	Away func() map[string]string
-	Ask  Asker
-	Out  io.Writer
+	// PlaneHere reports whether the NetBird control plane runs on this box. When it doesn't — it
+	// was moved to a VPS — its containers here are the stopped copy kept for a rollback: updating
+	// them would start a second control plane, with the same keys, beside the one that runs.
+	PlaneHere func() bool
+	Ask       Asker
+	Out       io.Writer
 }
 
 // AwayNote says, for each app on another server, that the updates don't reach it. Empty when
@@ -85,7 +89,7 @@ func (c *Checker) AwayNote() []string {
 // New returns the update checker for repo.
 func New(repo paths.Repo, dk Docker, reg Registry, containers func() ([]string, error), ask Asker) *Checker {
 	return &Checker{Repo: repo, Docker: dk, Registry: reg, Containers: containers, Ask: ask, Out: os.Stdout,
-		Away: func() map[string]string { return nil }}
+		Away: func() map[string]string { return nil }, PlaneHere: func() bool { return true }}
 }
 
 // Status is one image's check result.
@@ -282,7 +286,11 @@ func (c *Checker) Check(progress func(Status)) ([]Status, error) {
 	}
 	// (After the check for none: a box whose every app is away still has its own containers.)
 	away := c.Away()
-	targets = slices.DeleteFunc(targets, func(name string) bool { return away[layout.FolderFor(name)] != "" })
+	planeHere := c.PlaneHere()
+	targets = slices.DeleteFunc(targets, func(name string) bool {
+		folder := layout.FolderFor(name)
+		return away[folder] != "" || (folder == layout.ControlPlane && !planeHere)
+	})
 	var statuses []Status
 	for _, name := range targets {
 		var st Status
@@ -365,6 +373,10 @@ func (c *Checker) Apply(statuses []Status, targets []string, yes bool) error {
 			if on := c.Away()[layout.FolderFor(t)]; !ok && on != "" {
 				return fmt.Errorf("%s runs on %s: it can't be updated from here. Move it back first (sudo hsctl apps move %s --to homeserver), "+
 					"update it here, and move it there again", t, on, layout.FolderFor(t))
+			}
+			if !ok && layout.FolderFor(t) == layout.ControlPlane && !c.PlaneHere() {
+				return fmt.Errorf("%s is the control plane's, which doesn't run on this server: what is here is the stopped copy "+
+					"kept from before it moved, and it isn't updated — that would start it beside the one that runs", t)
 			}
 			if !ok {
 				return fmt.Errorf("no stack container named %q (see the list above)", t)

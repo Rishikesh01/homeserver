@@ -59,7 +59,19 @@ Three things are worth knowing here:
 - **The CA's private key** is in the `caddy-data` Docker volume. Anyone with it could
   impersonate your sites. It is in backups and shouldn't leak.
 - **`infra/state/`** (remote access) holds Terraform's state, which contains setup keys,
-  each VPS provider's keys, and hsctl's SSH key for the VPS. It is never in backups.
+  each VPS provider's keys, and hsctl's SSH key. It is never in backups.
+- **hsctl's SSH key** (`infra/state/ssh/id_ed25519`) logs in to the VPS and to every
+  server an app was moved to. `hsctl secrets show` prints it. Save it in Vaultwarden and in
+  one place off this server: if the homeserver's disk dies, Vaultwarden's copy is inside
+  the backup you are about to restore. On a rebuilt homeserver, `hsctl infra ssh-key
+  --file <file>` puts it back. `hsctl secrets rotate-ssh-key` replaces it: on each server
+  the new key is added and tried before the old one is removed, and a server that is off
+  keeps the old key until the command is run again. After a key was put back over another
+  one with `infra ssh-key`, a rotation first brings every server to the key that was put
+  back and only then makes the new one; while a server can't be reached it says that no new
+  key was made yet.
+- **The VPS accepts SSH keys only**, no passwords, from your home line's public address
+  only. hsctl sets this at the server's first boot and checks it at every connection.
 
 ## Changing passwords
 

@@ -25,7 +25,14 @@ iptables -t nat -A E2E -d "$E2E_HOME_WAN_IP/32" -p tcp -m tcp --dport 443 -j RED
 # The backup disk: a filesystem of its own, loop-mounted at /mnt/backup.
 IMG=/var/lib/rig-backup.img
 [ -f "$IMG" ] || { truncate -s 12G "$IMG" && mkfs.ext4 -q -L rigbackup "$IMG"; }
-mkdir -p /mnt/backup && mountpoint -q /mnt/backup || mount -o loop "$IMG" /mnt/backup
+# (The container's /dev is as it was when the container was made: a loop device the kernel hands
+# out now — every earlier one taken, by the host's snaps say — has no node in it yet.)
+mkdir -p /mnt/backup
+if ! mountpoint -q /mnt/backup; then
+  LOOP=$(losetup -f | cut -d" " -f1)
+  [ -b "$LOOP" ] || mknod "$LOOP" b 7 "${LOOP#/dev/loop}"
+  mount -o loop="$LOOP" "$IMG" /mnt/backup
+fi
 cd /repo
 # The dashboard, started again whenever it exits (deploy.sh swaps the binary and stops it).
 while :; do hsctl ui --addr :8088 >>/var/log/ui.log 2>&1; sleep 1; done

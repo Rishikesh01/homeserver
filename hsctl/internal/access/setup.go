@@ -1,9 +1,11 @@
 package access
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"os"
@@ -156,6 +158,25 @@ func (s *Service) Setup(o SetupOptions) error {
 	if !rebuild && s.LoadState().leftAlready(before) {
 		return errBrokenRebuild(before)
 	}
+	// A finished control plane under another public name: every device is set to the old one, and
+	// nothing hsctl does reaches a phone. Asked for, in so many words, before the record is renamed.
+	if st := s.LoadState(); !rebuild && !restart && was == c.ControlPlane && c.SelfHosted() && !st.Unfinished &&
+		before.NetBirdDomain != "" && before.NetBirdDomain != c.NetBirdDomain {
+		if len(st.Names) > 0 {
+			return fmt.Errorf("%s runs on another server and is reached over the VPN of the control plane at %s. Under another name "+
+				"that server would be cut off from it. Bring every app home first (hsctl apps where; sudo hsctl apps move <app> --to homeserver), "+
+				"then change the name", s.movedWords(st.Names), before.NetBirdDomain)
+		}
+		if strings.TrimSpace(o.Confirm) != RenameWord {
+			return &infra.ConfirmError{Want: RenameWord, Losses: []string{
+				fmt.Sprintf("Change the control plane's public name from %s to %s: the DNS record %s is replaced by %s, and the old "+
+					"name stops answering", before.NetBirdDomain, c.NetBirdDomain, before.NetBirdDomain, c.NetBirdDomain),
+				fmt.Sprintf("Every phone, laptop and other device is set to https://%s and loses the VPN until its NetBird client is "+
+					"given the new address by hand (https://%s) and signed in again. hsctl re-points only this server and the machines "+
+					"it joined itself", before.NetBirdDomain, c.NetBirdDomain),
+			}}
+		}
+	}
 	if c.ControlPlane == config.OnVPS {
 		if _, err := provider.Load(s.providersDir(), c.VPSProvider); err != nil {
 			return err
@@ -171,7 +192,13 @@ func (s *Service) Setup(o SetupOptions) error {
 		if err := s.noStray(c.VPSProvider); err != nil {
 			return err
 		}
-		if _, err := s.needProvider(c); err != nil {
+		prov, err := s.needProvider(c)
+		if err != nil {
+			return err
+		}
+		// Before the choice is saved: a region or plan the standing server wasn't made with is never
+		// a setting to apply.
+		if err := s.asMade(prov, c.VPSRegion, c.VPSPlan); err != nil {
 			return err
 		}
 	}
@@ -203,12 +230,14 @@ func (s *Service) Setup(o SetupOptions) error {
 		}
 	}
 	if restart {
-		if err := s.abandon(before); err != nil {
+		if err := s.abandon(before, o.Confirm); err != nil {
 			return err
 		}
 	}
-	// Until this run (or a later one) gets to the end, nothing is set up at the place chosen.
-	if was == "" || rebuild || restart {
+	// Until this run (or a later one) gets to the end, nothing is set up at the place chosen. (With
+	// no place in the settings but a finished setup on record — the settings were lost, by an
+	// uninstall say — there is a control plane, with devices on it: that one is never "unfinished".)
+	if (was == "" && !s.onRecord()) || rebuild || restart {
 		st := s.LoadState()
 		st.Unfinished = true
 		if err := s.saveState(st); err != nil {
@@ -264,19 +293,88 @@ func (s *Service) Setup(o SetupOptions) error {
 // the control plane can be set up at another: the bundle and its data on this server (a VPS is
 // torn down by its own command, which Setup asks for first), hsctl's token for it, Terraform's
 // record of its configuration and this box's identity on it. Nothing had joined it.
-func (s *Service) abandon(before config.Settings) error {
+//
+// That it never finished is hsctl's record, not proof that nobody signed in: the data is only
+// deleted once the operator typed AfreshWord (wipe).
+func (s *Service) abandon(before config.Settings, confirm string) error {
 	if before.ControlPlane == config.OnHomeserver && controlplane.Bootstrapped(s.Repo.Path(controlplane.Folder)) {
 		site, done, err := s.site(before, s.LoadState())
 		if err != nil {
 			return err
 		}
 		defer done()
-		s.say("== clearing away the control plane on %s, whose setup never finished ==", site.Host.Name())
-		if err := site.Remove(); err != nil {
-			return err
+		if site.HasData() {
+			if err := s.wipe(before, site, confirm, "the control plane is set up at another place instead"); err != nil {
+				return err
+			}
 		}
 	}
 	return s.forgetNetwork(false)
+}
+
+// RenameWord is what the operator types to give a finished control plane another public name.
+const RenameWord = "rename-control-plane"
+
+// AfreshWord is what the operator types to have a control plane whose setup never finished
+// deleted with its data, so that it can be started afresh or set up somewhere else. A word of its
+// own: no server's name and no Terraform root's, so it confirms nothing else in the same run.
+const AfreshWord = "delete-control-plane"
+
+// wipe deletes the control plane's bundle and data at the place c names (site), once the operator
+// has typed AfreshWord; until then it returns what would go as a *infra.ConfirmError. hsctl's
+// record that the setup there never finished is no proof that no device has joined: whoever
+// confirms is told what to do instead when one has. why says what the deletion is for.
+func (s *Service) wipe(c config.Settings, site *controlplane.Site, confirm, why string) error {
+	if strings.TrimSpace(confirm) != AfreshWord {
+		return &infra.ConfirmError{Want: AfreshWord, Losses: []string{
+			fmt.Sprintf("Delete the control plane's database on %s — every device, user and key it knows — so that %s. "+
+				"Its setup never finished, which is why hsctl takes it that nothing has joined; it can't check", placeWords(c), why),
+			fmt.Sprintf("If devices HAVE joined it, don't confirm. Sign in to its admin dashboard at https://%s (over the VPN) as the "+
+				"owner — hsctl secrets show prints the login it was made with — create an access token there, and store it: "+
+				"hsctl infra token netbird --file <file>. Then run the setup again, with the same --on as before", c.AdminHost()),
+		}}
+	}
+	s.say("== deleting the control plane on %s with its data, as confirmed: its setup never finished ==", site.Host.Name())
+	return site.Remove()
+}
+
+// onRecord reports whether this box's records show a remote access that was set up to the end at
+// some time, whatever the settings say now: Terraform applied NetBird's configuration (the step
+// before the machines join), or a move or an app's move was recorded.
+func (s *Service) onRecord() bool {
+	st := s.LoadState()
+	return s.TF.Applied(infra.NetBird) || st.Previous != "" || len(st.Names) > 0 || len(st.Doors) > 0
+}
+
+// asMade refuses a region or plan that differs from the ones the server standing at prov was made
+// with. Applied as a setting, Terraform would make the server anew — empty, the control plane and
+// every app on it gone — or, at a provider whose regions are separate, a second one beside it.
+func (s *Service) asMade(prov provider.Provider, region, plan string) error {
+	srv, known := s.LoadState().Servers[prov.ID]
+	if !known || !s.TF.Applied(infra.Root(prov.ID)) {
+		return nil
+	}
+	orDefault := func(p string) string {
+		if p == "" {
+			return prov.Plan()
+		}
+		return p
+	}
+	var differs []string
+	if srv.Region != "" && region != srv.Region {
+		differs = append(differs, fmt.Sprintf("region %s (the server is in %s)", region, srv.Region))
+	}
+	if orDefault(plan) != orDefault(srv.Plan) {
+		differs = append(differs, fmt.Sprintf("plan %s (the server is on %s)", orDefault(plan), orDefault(srv.Plan)))
+	}
+	if len(differs) == 0 {
+		return nil
+	}
+	return fmt.Errorf("the server at %s stands, and was made otherwise: %s. A server's region or plan isn't changed in one step — "+
+		"it would be made anew, empty, and everything on it lost. Nothing was changed or saved. Move the control plane off it first "+
+		"(hsctl controlplane move --to homeserver, or to another provider), delete the old server (hsctl controlplane remove-old), "+
+		"and move back with the region and plan you want. A server whose setup never finished and holds nothing can be deleted "+
+		"instead: hsctl infra destroy %s", prov.Name, strings.Join(differs, ", "), prov.ID)
 }
 
 // unfinished adds to a setup's failure what the operator can do about it: the setup is finished
@@ -368,7 +466,12 @@ func (s *Service) followState(from, to config.Settings, rollback bool) error {
 	}
 	kept := s.stateAt(to)
 	if !fsutil.Exists(kept) {
-		return nil // moved before states were kept, or already put back
+		// Moved before states were kept — or already put back, by a run that was cut off before
+		// the token followed: hsctl's token is the one the state in place knows.
+		if fsutil.Exists(cur) {
+			return s.syncToken()
+		}
+		return nil
 	}
 	if fsutil.Exists(cur) {
 		if err := os.Rename(cur, s.stateAt(from)); err != nil {
@@ -498,6 +601,26 @@ func (s *Service) setupSelfHosted(c config.Settings, confirm string) error {
 	}
 	token := s.token()
 	fresh := token == "" || !controlplane.Bootstrapped(site.Source)
+	// A server that holds nothing, for a control plane hsctl has a token for: its data is gone (the
+	// server was made anew). Started as it is, it would be given a new owner, and every device
+	// would have to join again — while a backup holds the database they are in.
+	// (The copy the backup keeps is root's when the backup ran as root: a run without sudo that
+	// can't look into it takes it to be there.)
+	saved, unseen := false, false
+	if !fresh && !s.restoring && c.ControlPlane == config.OnVPS && !site.HasData() {
+		saved, unseen = controlplane.MayHaveSaved(s.savedHere())
+	}
+	if saved && strings.TrimSpace(confirm) != AfreshWord {
+		holds := "The backups hold the control plane's database"
+		if unseen {
+			holds = "The backups may hold the control plane's database (the copy they keep on this server can only be read as root)"
+		}
+		return &infra.ConfirmError{Want: AfreshWord, Losses: []string{
+			fmt.Sprintf("Start a NEW control plane on %s: it holds no data (the server is new?), so every device and user would "+
+				"have to join again", site.Host.Name()),
+			holds + ". To put it back instead, so that nobody joins again, don't confirm, and run: sudo hsctl controlplane restore",
+		}}
+	}
 	if err := start(fresh, 3*time.Minute); err != nil {
 		return err
 	}
@@ -506,7 +629,18 @@ func (s *Service) setupSelfHosted(c config.Settings, confirm string) error {
 		// with lasts a day, and a server that was made anew knows nothing of any: either way the
 		// owner is made (again) below, instead of every later step failing on a refused token.
 		// (Anything but a refusal — the API not answering — is the next call's to report.)
-		if err := api.CheckToken(token); errors.Is(err, controlplane.ErrNoToken) {
+		err := api.CheckToken(token)
+		if saved := s.savedToken; errors.Is(err, controlplane.ErrNoToken) && s.restoring && saved != "" && saved != token &&
+			api.CheckToken(saved) == nil {
+			// The database that was just put back is older than hsctl's token (it was renewed
+			// since): the token hsctl had when the copy was taken is the one it knows.
+			s.say("the control plane, as the backup has it, knows the token hsctl had then: that one is hsctl's again")
+			if serr := s.setEnv(envNetBird, saved); serr != nil {
+				return serr
+			}
+			token, err = saved, nil
+		}
+		if errors.Is(err, controlplane.ErrNoToken) {
 			s.say("this control plane doesn't accept hsctl's token any more")
 			fresh = true
 			if err := start(true, 2*time.Minute); err != nil {
@@ -520,15 +654,20 @@ func (s *Service) setupSelfHosted(c config.Settings, confirm string) error {
 		if errors.Is(err, controlplane.ErrSetupDone) {
 			// It has an owner already, and hsctl no token it accepts: the reply that carried the
 			// token was lost, or the token ran out before the setup got further.
-			if !s.LoadState().Unfinished {
+			// (Nor is a database that a restore just put back ever started over.)
+			if !s.LoadState().Unfinished || s.restoring {
 				_ = start(false, 2*time.Minute) // the setup call's token is switched off again
 				return fmt.Errorf("this control plane already has an owner, and hsctl has no token that it accepts. "+
 					"Sign in to its admin dashboard at https://%s (over the VPN) as the owner — hsctl secrets show prints the login "+
 					"it was made with — create an access token there, and store it: hsctl infra token netbird --file <file>", c.AdminHost())
 			}
-			// Nothing has joined a control plane whose setup never finished: it starts over.
-			s.say("its setup never finished and nothing has joined it: starting it afresh")
-			if err := site.Remove(); err != nil {
+			// A control plane whose setup never finished starts over — once the operator said so:
+			// that nothing has joined it is what hsctl takes from its own record, and can't check.
+			if err := s.wipe(c, site, confirm, "it can be started afresh, with a new owner"); err != nil {
+				var ce *infra.ConfirmError
+				if errors.As(err, &ce) {
+					_ = start(false, 2*time.Minute) // the setup call's token is switched off again
+				}
 				return err
 			}
 			if err := start(true, 3*time.Minute); err != nil {
@@ -647,6 +786,15 @@ func (s *Service) finish(c config.Settings, target apiTarget, out map[string]any
 // box then reaches the admin listener: the VPS's VPN address.
 func (s *Service) joinVPS(c config.Settings, target apiTarget, out map[string]any, homeserverIP, confirm string) (string, error) {
 	key, _ := out["controlplane_setup_key"].(string)
+	if s.joinedElsewhere(target.site.Host, c.ManagementURL()) {
+		// Its client is still set to the name the control plane had: it joins again, under the
+		// new one. (The device it was goes first, or this one would get a numbered name.)
+		s.say("the VPS's NetBird client is set to the control plane's old name: it joins again")
+		if _, err := s.peers(c, target).RemovePeer(s.token(), "controlplane"); err != nil {
+			return "", err
+		}
+		_ = target.site.Host.Docker(layout.NetBirdClient, nil, s.Out, s.Err, "compose", "down", "-v")
+	}
 	addr, err := s.join(target.site.Host, true, c.ManagementURL(), key, "controlplane")
 	if errors.Is(err, errJoin) {
 		if out, err = s.applyNetBird(c, target, homeserverIP, confirm, "netbird_setup_key.controlplane[0]"); err != nil {
@@ -792,14 +940,46 @@ func (s *Service) ensureVPS(c config.Settings, confirm string) (State, error) {
 	if err != nil {
 		return st, err
 	}
-	if err := s.apply(p, confirm, nil); err != nil {
+	// A plan that deletes the server or makes it anew takes everything on it along, an app that
+	// was moved there included: refused while there is one, whatever the operator typed.
+	if slices.ContainsFunc(p.Losses(), func(ch infra.Change) bool { return ch.Type == p.Provider.Server }) {
+		if err := s.ServerBusy(st.Servers[prov.ID].IP); err != nil {
+			return st, fmt.Errorf("Terraform would replace or delete the server at %s, with everything on it, and that isn't done: %w", prov.Name, err)
+		}
+	}
+	// hsctl's key as the provider keeps it changes when the key was rotated or put back from a
+	// saved copy: that record is replaced, and the server — which got its key over SSH — isn't.
+	keyOnly := func(ch infra.Change) bool {
+		return ch.Type != p.Provider.Server && (strings.HasSuffix(ch.Type, "_key_pair") || strings.HasSuffix(ch.Type, "_ssh_key"))
+	}
+	// A server that is made, or made anew, has a new SSH host key — at the address the old one had,
+	// which the provider keeps. The key pinned for that address is the old server's.
+	remade := slices.ContainsFunc(p.Changes, func(ch infra.Change) bool {
+		return ch.Type == p.Provider.Server && (ch.Action == infra.Create || ch.Action == infra.Replace)
+	})
+	if err := s.apply(p, confirm, keyOnly); err != nil {
+		// An apply that broke off after the server was made anew (on a later resource, the
+		// firewall say) leaves the new server behind the old one's pinned key — and the next run's
+		// plan no longer says that it was remade. (A plan that was only refused changed nothing.)
+		var ce *infra.ConfirmError
+		if old := st.Servers[prov.ID].IP; remade && old != "" && !errors.As(err, &ce) {
+			s.keys().Forget(old)
+		}
 		return st, err
+	}
+	if remade {
+		if old := st.Servers[prov.ID].IP; old != "" {
+			s.keys().Forget(old)
+		}
+		// The addresses the control plane's public listener kept to were the old server's: the
+		// new one has others, and nothing of an app's front door on it yet.
+		st.PublicBind = nil
 	}
 	out, err := s.TF.Outputs(root)
 	if err != nil {
 		return st, err
 	}
-	srv := Server{Region: c.VPSRegion, Plan: c.VPSPlan}
+	srv := Server{Region: c.VPSRegion, Plan: c.VPSPlan, SSHFrom: ip}
 	srv.IP, _ = out["ipv4"].(string)
 	srv.User, _ = out["ssh_user"].(string)
 	srv.Name, _ = out["name"].(string)
@@ -808,6 +988,9 @@ func (s *Service) ensureVPS(c config.Settings, confirm string) (State, error) {
 	}
 	if srv.IP == "" {
 		return st, errors.New("the server was created, but Terraform reports no address for it")
+	}
+	if remade {
+		s.keys().Forget(srv.IP)
 	}
 	s.say("the VPS is at %s", srv.IP)
 	if st.Servers == nil {
@@ -1175,6 +1358,25 @@ func (s *Service) homeAddr() (string, error) {
 	return "", fmt.Errorf("this server has no address on the VPN right now%s: its NetBird client isn't running, or never joined. "+
 		"The app names that lead here would lose their address, so nothing was changed. Start it (hsctl up), or join again "+
 		"(hsctl controlplane setup), then run this again", why)
+}
+
+// joinedElsewhere reports whether a machine hsctl joined to the VPN has its NetBird client set to
+// another control plane address than url: the control plane was given another public name since.
+// A machine that hasn't joined, or whose client can't be asked, is not.
+func (s *Service) joinedElsewhere(h remote.Host, url string) bool {
+	if addr, _ := h.VPNAddr(); addr == "" {
+		return false
+	}
+	var out bytes.Buffer
+	if err := h.Docker(layout.NetBirdClient, nil, &out, io.Discard, "inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", layout.NetBirdClient); err != nil {
+		return false
+	}
+	for _, line := range strings.Split(out.String(), "\n") {
+		if was, ok := strings.CutPrefix(strings.TrimSpace(line), "NB_MANAGEMENT_URL="); ok {
+			return was != "" && was != url
+		}
+	}
+	return false
 }
 
 // errJoin is a machine that didn't come up on the VPN with the key it was given.

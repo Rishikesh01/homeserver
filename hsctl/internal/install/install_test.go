@@ -5,6 +5,7 @@ package install_test
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/config"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/controlplane"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/docker"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/envfile"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/install"
@@ -177,7 +179,7 @@ func TestNotRoot(t *testing.T) {
 		want string
 	}{
 		{"install", (*install.Service).Install, "sudo hsctl install"},
-		{"uninstall", func(s *install.Service) error { return s.Uninstall(false, false, true) }, "sudo hsctl uninstall"},
+		{"uninstall", func(s *install.Service) error { return s.Uninstall(false, false, true, false) }, "sudo hsctl uninstall"},
 	}
 	for _, tc := range cases {
 		s, _ := newInstall(itest.Repo(t), nil)
@@ -240,10 +242,13 @@ func TestUninstall(t *testing.T) {
 		input                *string
 		wantErr              string
 		wantVolumes, wantBak bool
-		// outside: remote access made a VPS and a public record, which no uninstall removes.
+		// outside: remote access made a VPS and a public record, and an app runs on another server.
+		// No uninstall removes those; with nobody at a terminal it goes on only when told to leave
+		// the apps there (TestUninstallWithAppsElsewhere).
 		outside bool
 	}{
-		{"needs a confirmation", false, false, false, nil, "re-run with --yes", true, true, true},
+		{"needs a confirmation", false, false, false, nil, "re-run with --yes", true, true, false},
+		{"needs to be told to leave the apps on other servers", false, false, true, nil, "re-run with --leave-apps-elsewhere", true, true, true},
 		{"data needs a terminal", true, false, true, nil, "needs an interactive terminal", true, true, false},
 		{"data needs DESTROY twice", true, false, false, str("DESTROY\nno\n"), "aborted", true, true, false},
 		{"keeps data and backups", false, false, true, nil, "", true, true, true},
@@ -317,7 +322,8 @@ func TestUninstall(t *testing.T) {
 					return []string{"vaultwarden runs on nas"}, []string{"the copy of vaultwarden's data kept on this server"}
 				}
 			}
-			err = s.Uninstall(tc.data, tc.all, tc.yes)
+			// Told to leave the apps on other servers, in the case that goes through with nobody to ask.
+			err = s.Uninstall(tc.data, tc.all, tc.yes, tc.outside && tc.wantErr == "")
 			// Neither is an app on another server removed, and the copy of its data here isn't
 			// deleted with the rest without a word.
 			if said := strings.Contains(out.String(), "NOT removed: what is on other servers — vaultwarden runs on nas."); said != tc.outside {
@@ -385,6 +391,324 @@ func TestUninstall(t *testing.T) {
 }
 
 func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
+
+// installedStack is a set-up checkout to uninstall, from an installed binary (which the uninstall
+// removes: it is put back when the test ends) and with systemd stood in for.
+func installedStack(t *testing.T) paths.Repo {
+	t.Helper()
+	itest.Pull(t, itest.Busybox) // an earlier uninstall removed it
+	itest.FakeSystemctl(t)
+	exe, _ := os.Executable()
+	bin, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.WriteFile(exe, bin, 0755) })
+	repo := itest.Checkout(t)
+	c := config.NewStore(repo, config.LocalHost{}).Loaded()
+	if _, err := provision.New(repo, docker.New(repo.Root)).Generate(c, false); err != nil {
+		t.Fatal(err)
+	}
+	// The folders remote access brought, as the repo ships them.
+	for _, rel := range []string{"infra/docker-compose.yml", "controlplane/docker-compose.yml", "controlplane/Caddyfile", "netbird-client/docker-compose.yml"} {
+		itest.WriteFile(t, repo.Root, rel, itest.ReadFile(filepath.Join(itest.SourceRoot(t), rel)))
+	}
+	return repo
+}
+
+// TestUninstallLeavesOtherProjectsAlone: Docker tells compose projects apart by name alone, and
+// this stack's are called after their folders (infra, vaultwarden, ...). Somebody else's project in
+// a folder of the same name, its volumes, and a container that merely has one of the stack's
+// container names are not this checkout's: no tier removes them, and the output says what was left.
+func TestUninstallLeavesOtherProjectsAlone(t *testing.T) {
+	if !itest.Installed(t) {
+		return
+	}
+	itest.NeedDocker(t)
+	for _, tc := range []struct {
+		name  string
+		data  bool
+		input *string
+	}{
+		{"keeping the data", false, nil},
+		{"deleting the data", true, str("DESTROY\nDESTROY\n")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := installedStack(t)
+			dk := docker.New(repo.Root)
+			// This checkout's own Caddy, running (busybox stands in).
+			itest.WriteFile(t, repo.Root, "caddy/docker-compose.override.yml",
+				"services:\n  caddy:\n    image: "+itest.Busybox+"\n    command: [\"sleep\", \"3600\"]\n    "+itest.StopNow+"\n    healthcheck: {disable: true}\n")
+			if err := dk.EnsureNetwork("homeserver-edge"); err != nil {
+				t.Fatal(err)
+			}
+			if o, err := dk.Combined(repo.Path("caddy"), "compose", "up", "-d"); err != nil {
+				t.Fatalf("up caddy: %v\n%s", err, o)
+			}
+			// Somebody else's projects, in folders elsewhere on the machine that are called like two
+			// of this repo's: infra (Terraform's, which runs nothing) and vaultwarden (an app's).
+			elsewhere := t.TempDir()
+			for folder, svc := range map[string]string{"infra": "their-db", "vaultwarden": "their-vault"} {
+				itest.WriteFile(t, filepath.Join(elsewhere, folder), "docker-compose.yml", "services:\n  app:\n    image: "+itest.Busybox+
+					"\n    container_name: "+svc+"\n    command: [\"sleep\", \"3600\"]\n    "+itest.StopNow+
+					"\n    volumes:\n      - data:/data\nvolumes:\n  data:\n")
+				if o, err := dk.Combined(filepath.Join(elsewhere, folder), "compose", "up", "-d"); err != nil {
+					t.Fatalf("up their %s: %v\n%s", folder, err, o)
+				}
+			}
+			// A container somebody started by hand under a name the stack uses too, and volumes whose
+			// names start like the stack's: one made by hand, one compose made for a project of the stack's.
+			itest.Docker(t, "run", "-d", "--name", "netbird-server", "--stop-signal", "SIGKILL", itest.Busybox, "sleep", "3600")
+			itest.Docker(t, "volume", "create", "pihole_made-by-hand")
+			itest.Docker(t, "volume", "create", "--label", "com.docker.compose.project=nextcloud", "nextcloud_from-an-old-compose-file")
+			t.Cleanup(func() {
+				_ = dk.Quiet("", "rm", "-f", "their-db", "their-vault", "netbird-server")
+				_ = dk.Quiet("", "volume", "rm", "-f", "infra_data", "vaultwarden_data", "pihole_made-by-hand", "nextcloud_from-an-old-compose-file")
+			})
+
+			s, out := newInstall(repo, tc.input)
+			if err := s.Uninstall(tc.data, false, !tc.data, false); err != nil {
+				t.Fatalf("Uninstall: %v\n%s", err, out.String())
+			}
+			for _, c := range []struct {
+				what string
+				got  bool
+				want bool
+			}{
+				{"this checkout's Caddy", itest.DockerOK("container", "inspect", "caddy"), false},
+				{"this checkout's Caddy volume", itest.DockerOK("volume", "inspect", "caddy_caddy-data"), !tc.data},
+				{"another project called infra: its container", dk.ContainerState("their-db") == "running", true},
+				{"another project called infra: its volume", itest.DockerOK("volume", "inspect", "infra_data"), true},
+				{"another project called vaultwarden: its container", dk.ContainerState("their-vault") == "running", true},
+				{"another project called vaultwarden: its volume", itest.DockerOK("volume", "inspect", "vaultwarden_data"), true},
+				{"a hand-started container called netbird-server", dk.ContainerState("netbird-server") == "running", true},
+				{"a hand-made volume called pihole_…", itest.DockerOK("volume", "inspect", "pihole_made-by-hand"), true},
+				{"a volume an old compose file of the stack's left", itest.DockerOK("volume", "inspect", "nextcloud_from-an-old-compose-file"), !tc.data},
+			} {
+				if c.got != c.want {
+					t.Errorf("%s: there = %v, want %v\n%s", c.what, c.got, c.want, out.String())
+				}
+			}
+			said := []string{`NOT touched: another compose project called "vaultwarden" is on this machine (` + filepath.Join(elsewhere, "vaultwarden") + ")",
+				"left alone: the container netbird-server isn't from this checkout"}
+			if tc.data {
+				said = append(said, "left alone: the volume vaultwarden_data", "left alone: the volume pihole_made-by-hand")
+			}
+			for _, w := range said {
+				if !strings.Contains(out.String(), w) {
+					t.Errorf("output lacks %q:\n%s", w, out.String())
+				}
+			}
+			if strings.Contains(out.String(), "-- infra") || strings.Contains(out.String(), "their-db") {
+				t.Errorf("the uninstall went into Terraform's folder, whose project name anybody may have:\n%s", out.String())
+			}
+		})
+	}
+}
+
+// TestUninstallAfterTheCheckoutMoved: a container keeps the folder it was made from in its labels
+// until it is made again. After the checkout was moved or renamed that folder is gone, and the
+// container is still this stack's: it is removed with the rest, not left as another project's.
+func TestUninstallAfterTheCheckoutMoved(t *testing.T) {
+	if !itest.Installed(t) {
+		return
+	}
+	itest.NeedDocker(t)
+	repo := installedStack(t)
+	dk := docker.New(repo.Root)
+	gone := filepath.Join(t.TempDir(), "where-the-checkout-was", "vaultwarden")
+	itest.Docker(t, "run", "-d", "--name", "vaultwarden", "--stop-signal", "SIGKILL",
+		"--label", "com.docker.compose.project=vaultwarden", "--label", "com.docker.compose.project.working_dir="+gone,
+		itest.Busybox, "sleep", "3600")
+	t.Cleanup(func() { _ = dk.Quiet("", "rm", "-f", "vaultwarden") })
+	s, out := newInstall(repo, nil)
+	if err := s.Uninstall(false, false, true, false); err != nil {
+		t.Fatalf("Uninstall: %v\n%s", err, out.String())
+	}
+	if itest.DockerOK("container", "inspect", "vaultwarden") {
+		t.Errorf("the container from the checkout's old place is still there:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "NOT touched") {
+		t.Errorf("it was taken for another project:\n%s", out.String())
+	}
+}
+
+// TestUninstallKeepsTheControlPlanesKey: the control plane's database is encrypted with a key that
+// is only in controlplane/.env. The tier that keeps the data keeps that file for as long as the
+// database's volume is there — a reinstall would otherwise make a new key for a database it can't
+// read — and says so; --data deletes both, and names them before it asks.
+func TestUninstallKeepsTheControlPlanesKey(t *testing.T) {
+	if !itest.Installed(t) {
+		return
+	}
+	itest.NeedDocker(t)
+	plane := controlplane.Options{Domain: "netbird.example.com", AdminURL: "https://netbird-admin.home.example.com",
+		Email: "a@example.com", HTTPSPort: 8449, AdminBind: "172.17.0.1", AdminFrom: []string{"100.64.0.0/10"}}
+	const key = "NB_STORE_ENCRYPTION_KEY"
+	for _, tc := range []struct {
+		name     string
+		database bool // the control plane's volume exists
+		data     bool
+		input    *string
+		wantKey  bool
+		wantSaid string
+	}{
+		{"data kept, a database there", true, false, nil, true, "Kept too: controlplane/.env"},
+		{"data kept, no database", false, false, nil, false, ""},
+		{"data deleted", true, true, str("DESTROY\nDESTROY\n"), false, "Deleted with the app data: the NetBird control plane's database"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := installedStack(t)
+			dk := docker.New(repo.Root)
+			if err := controlplane.Write(repo.Path("controlplane"), plane); err != nil {
+				t.Fatal(err)
+			}
+			kv, _ := envfile.Read(repo.Path("controlplane/.env"))
+			before := kv[key]
+			if tc.database {
+				itest.Docker(t, "volume", "create", "controlplane_netbird-data")
+				t.Cleanup(func() { _ = dk.Quiet("", "volume", "rm", "-f", "controlplane_netbird-data") })
+			}
+			s, out := newInstall(repo, tc.input)
+			if err := s.Uninstall(tc.data, false, !tc.data, false); err != nil {
+				t.Fatalf("Uninstall: %v\n%s", err, out.String())
+			}
+			if got := itest.DockerOK("volume", "inspect", "controlplane_netbird-data"); got != (tc.database && !tc.data) {
+				t.Errorf("the database's volume is there = %v\n%s", got, out.String())
+			}
+			if got := fileExists(repo.Path("controlplane/.env")); got != tc.wantKey {
+				t.Errorf("controlplane/.env kept = %v, want %v\n%s", got, tc.wantKey, out.String())
+			}
+			if !strings.Contains(out.String(), tc.wantSaid) || (tc.wantSaid == "" && strings.Contains(out.String(), "controlplane/.env")) {
+				t.Errorf("output should say %q about the key:\n%s", tc.wantSaid, out.String())
+			}
+			// Every other generated .env goes, as before.
+			if fileExists(repo.Path("vaultwarden/.env")) {
+				t.Error("vaultwarden/.env was kept")
+			}
+			// What setting the control plane up again then writes: the same key for a database that
+			// was kept, a new one when there is none.
+			if err := controlplane.Write(repo.Path("controlplane"), plane); err != nil {
+				t.Fatal(err)
+			}
+			kv, _ = envfile.Read(repo.Path("controlplane/.env"))
+			if same := kv[key] == before; same != tc.wantKey {
+				t.Errorf("after setting up again the key is the same = %v, want %v", same, tc.wantKey)
+			}
+		})
+	}
+}
+
+// TestUninstallNamesWhatDataDeletes: before DESTROY is asked for, --data names what goes beyond the
+// apps' own data — the old copy of a moved app that holds what no backup has, the control plane's
+// database and this box's identity on the VPN — and a refusal there deletes none of it.
+func TestUninstallNamesWhatDataDeletes(t *testing.T) {
+	if !itest.Installed(t) {
+		return
+	}
+	itest.NeedDocker(t)
+	const unsaved = "the old copy of nextcloud kept on this server, which holds data NO backup has"
+	for _, tc := range []struct {
+		name    string
+		netbird bool // the control plane's and the client's volumes exist
+		moved   bool // an app is away, its old copy here unsaved
+		want    []string
+		not     []string
+	}{
+		{"only the apps", false, false, nil, []string{"Deleted with the app data"}},
+		{"remote access set up, an app's unsaved copy", true, true,
+			[]string{"Deleted with the app data: " + unsaved, "the NetBird control plane's database, or the copy of it kept from before its last move (the controlplane_* volumes",
+				"this server's own identity on the VPN (the netbird-client_* volume)"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := installedStack(t)
+			dk := docker.New(repo.Root)
+			vols := []string{"controlplane_netbird-data", "netbird-client_netbird-client"}
+			if tc.netbird {
+				for _, v := range vols {
+					itest.Docker(t, "volume", "create", v)
+				}
+				t.Cleanup(func() { _ = dk.Quiet("", append([]string{"volume", "rm", "-f"}, vols...)...) })
+			}
+			s, out := newInstall(repo, str("DESTROY\nno\n"))
+			if tc.moved {
+				s.Elsewhere = func() ([]string, []string) { return []string{"nextcloud runs on nas"}, []string{unsaved} }
+			}
+			if err := s.Uninstall(true, false, false, false); err == nil || !strings.Contains(err.Error(), "aborted") {
+				t.Fatalf("Uninstall = %v, want aborted\n%s", err, out.String())
+			}
+			asked := strings.Index(out.String(), "Confirm 1/2")
+			if asked < 0 {
+				t.Fatalf("DESTROY wasn't asked for:\n%s", out.String())
+			}
+			for _, w := range tc.want {
+				if i := strings.Index(out.String(), w); i < 0 || i > asked {
+					t.Errorf("not said before DESTROY is asked for: %q\n%s", w, out.String())
+				}
+			}
+			for _, n := range tc.not {
+				if strings.Contains(out.String(), n) {
+					t.Errorf("said without cause: %q\n%s", n, out.String())
+				}
+			}
+			if tc.netbird && !(itest.DockerOK("volume", "inspect", vols[0]) && itest.DockerOK("volume", "inspect", vols[1])) {
+				t.Error("a refused uninstall deleted the NetBird volumes")
+			}
+		})
+	}
+}
+
+// TestUninstallWithAppsElsewhere: apps on other servers stay there, with no hsctl left to bring
+// them back. An uninstall names them and wants an answer even with --yes; with nobody to ask it
+// refuses unless told to leave them; and when the record of them can't be read, it removes nothing.
+func TestUninstallWithAppsElsewhere(t *testing.T) {
+	if !itest.Installed(t) {
+		return
+	}
+	itest.NeedDocker(t)
+	unreadable := errors.New("infra/state/apps.json, the record of which apps were moved to another server, can't be read (unexpected end of JSON input)")
+	for _, tc := range []struct {
+		name       string
+		yes, leave bool
+		input      *string // nil: nobody at a terminal
+		record     error
+		wantErr    string
+		wantOut    string
+	}{
+		{"nobody to ask: refused", true, false, nil, nil, "re-run with --leave-apps-elsewhere", "NOT removed: what is on other servers — vaultwarden runs on nas."},
+		{"nobody to ask, told to leave them", true, true, nil, nil, "", "NOT removed: what is on other servers — vaultwarden runs on nas."},
+		{"--yes at a terminal still asks: no", true, false, str("no\n"), nil, "aborted", "Type YES to continue"},
+		{"--yes at a terminal still asks: YES", true, false, str("YES\n"), nil, "", "Type YES to continue"},
+		{"the record can't be read", true, true, nil, unreadable, "Nothing was removed", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := installedStack(t)
+			itest.WriteFile(t, install.UnitDir, "hsctl-ui.service", "[Unit]\n")
+			t.Cleanup(func() { os.Remove(filepath.Join(install.UnitDir, "hsctl-ui.service")) })
+			s, out := newInstall(repo, tc.input)
+			s.Elsewhere = func() ([]string, []string) {
+				return []string{"vaultwarden runs on nas"}, []string{"the copy of vaultwarden's data kept on this server"}
+			}
+			s.CheckElsewhere = func() error { return tc.record }
+			err := s.Uninstall(false, false, tc.yes, tc.leave)
+			if (err == nil) != (tc.wantErr == "") || (err != nil && !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("Uninstall = %v, want %q\n%s", err, tc.wantErr, out.String())
+			}
+			if !strings.Contains(out.String(), tc.wantOut) {
+				t.Errorf("output lacks %q:\n%s", tc.wantOut, out.String())
+			}
+			if tc.record != nil && (!strings.Contains(err.Error(), "apps.json") || out.Len() > 0) {
+				t.Errorf("an unreadable record is the first and only thing said: %v\n%s", err, out.String())
+			}
+			// A refused uninstall leaves everything; one that went on removed the stack.
+			left := fileExists(filepath.Join(install.UnitDir, "hsctl-ui.service")) && fileExists(repo.Path("vaultwarden/.env"))
+			gone := !fileExists(filepath.Join(install.UnitDir, "hsctl-ui.service")) && !fileExists(repo.Path("vaultwarden/.env"))
+			if (tc.wantErr != "" && !left) || (tc.wantErr == "" && !gone) {
+				t.Errorf("refused = %v, yet the stack is untouched = %v, removed = %v\n%s", tc.wantErr != "", left, gone, out.String())
+			}
+		})
+	}
+}
 
 // TestInstallableBinary refuses a binary a normal user could replace, and takes an installed one.
 func TestInstallableBinary(t *testing.T) {

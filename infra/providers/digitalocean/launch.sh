@@ -19,6 +19,19 @@ echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.
 apt-get update
 apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
 
+# SSH takes hsctl's key and nothing else, whatever the image's default: no passwords, and root (the
+# login on some images) by key only. Read before the image's own files, so it is the setting that
+# counts.
+if [ -d /etc/ssh/sshd_config.d ]; then
+  cat >/etc/ssh/sshd_config.d/00-homeserver.conf <<'SSHD'
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+SSHD
+  if sshd -t; then systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+  else rm -f /etc/ssh/sshd_config.d/00-homeserver.conf; fi
+fi
+
 # Security updates install themselves; the box reboots for one at 04:00 (UTC) if it has to. Devices
 # keep their tunnels through that; only new connections wait.
 cat >/etc/apt/apt.conf.d/52homeserver <<'CONF'

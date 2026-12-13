@@ -24,17 +24,20 @@ sudo hsctl backup restore latest --into-volumes     # or a snapshot ID from `hsc
 On the dashboard: **Backups → Restore from a backup…**, then type `RESTORE`.
 
 > [!WARNING]
-> This wipes every data volume **on this server** and replaces it with the snapshot's
-> contents. Anything newer than the snapshot is lost. It asks for confirmation first
-> (`--yes` skips that).
+> This wipes every data volume of the apps that run **on this server** and replaces it with
+> the snapshot's contents. Anything newer than the snapshot is lost. It asks for confirmation
+> first (`--yes` skips that).
 
-An app that was [moved to another server](moving-apps.md) is **not** rolled back by this: it
-keeps running there with the data it has, and the next backup overwrites its restored copy
-here with that data. The restore names each such app, before it asks and again at the end,
-with the command that rolls it back too:
+An app that was [moved to another server](moving-apps.md) is **not** part of this. It keeps
+running there with the data it has, and the copy of that data on this server is left as it
+is too: its volumes, its staged database and all. That copy is the backups' own, refreshed
+from the app's server every night, and rolling it back would put old data into the next
+snapshot under the app's name. The restore names each such app before anything is changed
+(also from the dashboard, in the job's output) and again at the end, with the command that
+rolls it back to the same snapshot, by its ID:
 
 ```bash
-sudo hsctl apps move vaultwarden --to homeserver --snapshot <id>    # or --latest
+sudo hsctl apps move vaultwarden --to homeserver --snapshot <id>
 ```
 
 What it does, in order:
@@ -43,17 +46,26 @@ What it does, in order:
 2. Checks the snapshot **before anything is stopped**. One without volume data, with
    Vaultwarden's files but not its database, or with Nextcloud's database only in the
    pre-Postgres-18 volume `nextcloud_db-data`, is refused and the running stack is left
-   alone. (For that last case, [restore by hand](#restore-by-hand).)
-3. Stops the stack.
-4. Empties and refills each volume. Vaultwarden's database comes from its staged copy, and
-   Nextcloud's database is rebuilt from its dump.
-5. Starts the stack.
+   alone. (For that last case, [restore by hand](#restore-by-hand).) So is one that records
+   an app on another server while this server has no record of it: see
+   [Onto a new machine](#onto-a-new-machine), step 4.
+3. Writes `backups/restore-in-progress` and stops the stack.
+4. Empties and refills each volume of the apps that run here. Vaultwarden's database comes
+   from its staged copy, and Nextcloud's database is rebuilt from its dump.
+5. Removes `backups/restore-in-progress` and starts the stack.
 6. Deletes the extracted copy, whether the restore worked or not. It was a plain-text copy
    of every secret and database; the snapshot still has everything.
 
 It refuses to run unless the backup disk is mounted (the
 [disk guard](backups.md#the-disk-guard)). If something fails part-way, it says which volumes
 were and weren't put back, and starts Caddy so the dashboard is reachable.
+
+A restore that broke off leaves `backups/restore-in-progress` behind: some volume may be
+empty or half put back. While that file is there, `backup run` still takes its snapshot but
+ends with a problem and prunes nothing, here or on the replica, and `backup forget` refuses:
+the older snapshots are then the only good ones. Run the restore again once what stopped it
+is fixed; a restore that goes through removes the file. If you put the volumes right by
+hand instead, delete the file yourself.
 
 From the dashboard, the restore runs as a background job. It restarts Caddy, so the page
 loses the server for a few minutes. That is expected: the page keeps checking and picks the
@@ -78,7 +90,9 @@ but not put back for you, and the stack needs them to start.
    other files listed under [what a snapshot looks like](#what-a-snapshot-looks-like). They
    are under the old repo's path inside `~/restore`. If an app runs on another server, copy
    `infra/state/apps.json` too, before anything is started: without it the new homeserver
-   takes every app for one that runs here.
+   takes every app for one that runs here. Step 5 checks this: it refuses a snapshot that
+   records an app on another server when this server has no record of it, changes nothing,
+   and prints the `cp` command that puts the snapshot's `apps.json` in place.
 5. Put the data back and start the stack: `sudo hsctl backup restore latest --into-volumes`.
    Vaultwarden's staged database is found wherever the repo lived when the backup was
    taken, so a different folder or machine works the same.
@@ -114,12 +128,17 @@ done
 sudo cp -a "$(sudo find ~/restore -type d -path '*backups/staging/vaultwarden')"/db.sqlite3* \
            /var/lib/docker/volumes/vaultwarden_vw-data/_data/
 
-# 5. Rebuild Nextcloud's database from its dump (the volume copy was taken while Postgres ran)
+# 5. Rebuild Nextcloud's database from its dump (the volume copy was taken while Postgres ran).
+#    Check the dump first: once the database is dropped, the dump is the only copy of it.
+dump="$(sudo find ~/restore -path '*backups/staging/nextcloud-db.sql')"
+sudo tail -n 5 "$dump" | grep -q 'PostgreSQL database dump complete' \
+  && echo "the dump is complete" || echo "STOP: no complete Nextcloud dump in this snapshot"
+#    Go on only if it says the dump is complete. If it says STOP, leave the database alone
+#    and extract another snapshot.
 (cd nextcloud && docker compose up -d db)
 docker exec nextcloud-db psql -U nextcloud -d postgres -c 'DROP DATABASE nextcloud WITH (FORCE)'
 docker exec nextcloud-db psql -U nextcloud -d postgres -c 'CREATE DATABASE nextcloud OWNER nextcloud'
-sudo cat "$(sudo find ~/restore -path '*backups/staging/nextcloud-db.sql')" \
-  | docker exec -i nextcloud-db psql -U nextcloud -d nextcloud
+sudo cat "$dump" | docker exec -i nextcloud-db psql -v ON_ERROR_STOP=1 -U nextcloud -d nextcloud
 
 # 6. Start everything
 hsctl up

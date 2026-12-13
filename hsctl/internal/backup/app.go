@@ -152,6 +152,41 @@ func (s *Service) ExtractApp(app, snapshot, target string) error {
 	return s.Restic.Run(cfg.Repo, args...)
 }
 
+// ExtractControlPlane extracts the copy of a control plane on a VPS that a snapshot holds
+// (fetchControlPlane) into target, which is emptied first, and returns the folder the copy is in
+// and when it was fetched. The extraction holds the control plane's database in plain: the caller
+// deletes target when it's done.
+func (s *Service) ExtractControlPlane(snapshot, target string) (dir, fetched string, err error) {
+	if !snapshotID.MatchString(snapshot) {
+		return "", "", fmt.Errorf("%q isn't a snapshot id", snapshot)
+	}
+	cfg, err := s.preflight()
+	if err != nil {
+		return "", "", err
+	}
+	if err := s.RequirePassword(); err != nil {
+		return "", "", err
+	}
+	if err := PrepareTarget(target); err != nil {
+		return "", "", err
+	}
+	if err := s.Restic.Run(cfg.Repo, "restore", snapshot, "--target", target,
+		"--include", paths.Staging+"/"+ControlPlaneStaging, "--include", paths.Staging+"/"+ControlPlaneStamp); err != nil {
+		return "", "", err
+	}
+	staging := findStaging(target)
+	dir = filepath.Join(staging, ControlPlaneStaging)
+	if staging == "" || !fsutil.Exists(dir) {
+		return "", "", fmt.Errorf("snapshot %s holds no copy of a control plane on a VPS: it was taken while the control plane ran "+
+			"on this server (its data is then in the snapshot's volumes: hsctl backup restore), before hsctl kept such a copy, "+
+			"or on a night its server couldn't be reached at all", snapshot)
+	}
+	if b, err := os.ReadFile(filepath.Join(staging, ControlPlaneStamp)); err == nil {
+		fetched = strings.TrimSpace(string(b))
+	}
+	return dir, fetched, nil
+}
+
 // PlanApp checks one app's extraction (ExtractApp's target) before anything is stopped or
 // written, the way PlanRestore checks a whole one, and returns what Put would put back. want are
 // the volumes the app has where it runs now: a snapshot without one of them (taken before the app
@@ -184,6 +219,27 @@ func (p Plan) only(app string) Plan {
 		out.NCDump, out.NCVolume = p.NCDump, p.NCVolume
 	}
 	return out
+}
+
+// without takes one app out of a plan — its volumes and its staged database — and returns the
+// volumes that were taken out.
+func (p Plan) without(app string) (Plan, []string) {
+	var keep, left []string
+	for _, v := range p.Volumes {
+		if strings.HasPrefix(v, app+"_") {
+			left = append(left, v)
+		} else {
+			keep = append(keep, v)
+		}
+	}
+	p.Volumes = keep
+	switch app {
+	case layout.Vaultwarden:
+		p.VWInLoop, p.VWStaging = false, ""
+	case layout.NextcloudFolder:
+		p.NCDump, p.NCVolume = "", ""
+	}
+	return p, left
 }
 
 // Size is how many bytes the files of a plan's volumes take, for checking they fit where they go.
