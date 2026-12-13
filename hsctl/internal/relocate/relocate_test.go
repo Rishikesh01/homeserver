@@ -297,17 +297,19 @@ func TestMoveRefusalsAfterTheBackup(t *testing.T) {
 			return move("vaultwarden", "nas")
 		}, "doesn't have the room", "is running"},
 		{"a snapshot from before the app had its data", func(w *world) relocate.MoveOptions {
-			// A snapshot taken while Vaultwarden's volume didn't exist yet.
+			// A snapshot taken while Vaultwarden's volume didn't exist yet, nor Vaultwarden.
 			vol := filepath.Dir(volume(w.home, layout.VaultwardenVolume))
 			if err := os.Rename(vol, vol+".aside"); err != nil {
 				w.t.Fatal(err)
 			}
+			itest.WriteFile(w.t, filepath.Join(w.home, "containers"), "vaultwarden", "exited")
 			if err := w.backup.Run(); err != nil {
 				w.t.Fatal(err)
 			}
 			if err := os.Rename(vol+".aside", vol); err != nil {
 				w.t.Fatal(err)
 			}
+			itest.WriteFile(w.t, filepath.Join(w.home, "containers"), "vaultwarden", "running")
 			return relocate.MoveOptions{App: "vaultwarden", To: "nas", Snapshot: w.restic.snaps[0].ID}
 		}, "doesn't hold vaultwarden's volume vaultwarden_vw-data", "still runs"},
 	}

@@ -25,6 +25,7 @@ type Snapshot struct {
 	ID    string    // the full id
 	Short string    // the short id restic prints
 	Time  time.Time // when it was taken
+	Paths []string  // what it was taken of: the volumes' folders, staging, the settings files
 }
 
 // snapshotID is what a snapshot can be called on the command line: restic's hex id (or the start
@@ -49,6 +50,7 @@ func (s *Service) SnapshotList() ([]Snapshot, error) {
 		ID    string    `json:"id"`
 		Short string    `json:"short_id"`
 		Time  time.Time `json:"time"`
+		Paths []string  `json:"paths"`
 	}
 	for _, line := range strings.Split(out, "\n") {
 		if line = strings.TrimSpace(line); strings.HasPrefix(line, "[") {
@@ -64,7 +66,7 @@ func (s *Service) SnapshotList() ([]Snapshot, error) {
 		if short == "" && len(r.ID) >= 8 {
 			short = r.ID[:8]
 		}
-		snaps = append(snaps, Snapshot{ID: r.ID, Short: short, Time: r.Time})
+		snaps = append(snaps, Snapshot{ID: r.ID, Short: short, Time: r.Time, Paths: r.Paths})
 	}
 	sort.SliceStable(snaps, func(i, j int) bool { return snaps[i].Time.Before(snaps[j].Time) })
 	return snaps, nil
@@ -114,8 +116,18 @@ func AppVolumes(all []string, app string) []string {
 // appIncludes are the paths of one app in a snapshot, as restic patterns: its volumes (a snapshot
 // stores them under Docker's volume folder), its .env, and its staged database. The last two sit
 // under the repo, wherever that was when the backup was taken, so they aren't anchored.
-func appIncludes(app string) []string {
+//
+// Docker's volume folder is /var/lib/docker/volumes unless Docker kept its data elsewhere on the
+// machine the backup was taken on: snapPaths, the folders the snapshot was taken of, say where
+// the app's volumes were then.
+func appIncludes(app string, snapPaths []string) []string {
 	inc := []string{"/var/lib/docker/volumes/" + app + "_*", app + "/.env"}
+	for _, p := range snapPaths {
+		vol := filepath.Dir(p)
+		if filepath.Base(p) == "_data" && len(AppVolumes([]string{filepath.Base(vol)}, app)) == 1 && !strings.HasPrefix(p, "/var/lib/docker/volumes/") {
+			inc = append(inc, vol)
+		}
+	}
 	switch app {
 	case layout.Vaultwarden:
 		inc = append(inc, paths.Staging+"/"+layout.Vaultwarden)
@@ -142,11 +154,18 @@ func (s *Service) ExtractApp(app, snapshot, target string) error {
 	if err := s.RequirePassword(); err != nil {
 		return err
 	}
+	// Where the snapshot has the app's volumes (appIncludes).
+	var snapPaths []string
+	if snaps, err := s.SnapshotList(); err == nil {
+		if sn, err := FindSnapshot(snaps, snapshot); err == nil {
+			snapPaths = sn.Paths
+		}
+	}
 	if err := PrepareTarget(target); err != nil {
 		return err
 	}
 	args := []string{"restore", snapshot, "--target", target}
-	for _, inc := range appIncludes(app) {
+	for _, inc := range appIncludes(app, snapPaths) {
 		args = append(args, "--include", inc)
 	}
 	return s.Restic.Run(cfg.Repo, args...)
@@ -174,7 +193,7 @@ func (s *Service) ExtractControlPlane(snapshot, target string) (dir, fetched str
 		"--include", paths.Staging+"/"+ControlPlaneStaging, "--include", paths.Staging+"/"+ControlPlaneStamp); err != nil {
 		return "", "", err
 	}
-	staging := findStaging(target)
+	staging := findStaging(target, "")
 	dir = filepath.Join(staging, ControlPlaneStaging)
 	if staging == "" || !fsutil.Exists(dir) {
 		return "", "", fmt.Errorf("snapshot %s holds no copy of a control plane on a VPS: it was taken while the control plane ran "+
@@ -194,7 +213,7 @@ func (s *Service) ExtractControlPlane(snapshot, target string) (dir, fetched str
 // the app without that data. An app that keeps no data has an empty plan.
 func PlanApp(app, target string, want []string) (Plan, error) {
 	var plan Plan
-	if fsutil.Exists(filepath.Join(target, "var", "lib", "docker", "volumes")) {
+	if VolumesDir(target) != "" {
 		whole, err := PlanRestore(target)
 		if err != nil {
 			return plan, err

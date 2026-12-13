@@ -107,6 +107,9 @@ step "8. a snapshot is put back at home"
 must restore "hsctl backup restore latest --into-volumes --yes" hsctl backup restore latest --into-volumes --yes
 has "what was put back was compared with the snapshot by checksum" "$(log_of restore)" "hold the snapshot's data, file by file (SHA-256)"
 eventually "everything is there on the LAN" 180 data_lan check
+has "Nextcloud's phones and computers are told its data was rolled back" "$(log_of restore)" "told this is a restored backup"
+check "Nextcloud reads the new data fingerprint from its settings" prints '^[0-9a-f]\{32\}$' \
+  h docker exec -u www-data nextcloud-app php occ config:system:get data-fingerprint
 all_is_well e2e-home e2e-home
 
 step "9. the control plane moves to the homeserver and back to the VPS; the phone keeps its place"

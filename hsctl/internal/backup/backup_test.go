@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -117,6 +118,10 @@ func (f *fixture) psql(sql string) string {
 
 func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
 
+// ncConfig is Nextcloud's settings file as Nextcloud writes it, with the login it made for itself.
+const ncConfig = "<?php\n$CONFIG = array (\n  'instanceid' => 'itest',\n  'dbtype' => 'pgsql',\n  'dbname' => 'nextcloud',\n" +
+	"  'dbuser' => 'oc_admin',\n  'dbpassword' => 'it\\'s secret',\n  'installed' => true,\n);\n"
+
 // markers reads every piece of data the test puts in the stack.
 func (f *fixture) markers() string {
 	return strings.Join([]string{
@@ -150,7 +155,11 @@ func TestBackupAndRestore(t *testing.T) {
 		{"seed the data", func() error {
 			f.sqlite("CREATE TABLE itest(v TEXT); INSERT INTO itest VALUES('before');")
 			itest.WriteFile(t, f.volume(layout.VaultwardenVolume), "attachments/itest.txt", "before")
-			f.psql("CREATE TABLE itest(v text); INSERT INTO itest VALUES ('before')")
+			// As Nextcloud installs itself: a database login of its own, which owns its tables and
+			// whose password only its settings hold.
+			f.psql(`CREATE ROLE oc_admin LOGIN CREATEDB PASSWORD 'it''s secret'`)
+			f.psql("CREATE TABLE itest(v text); INSERT INTO itest VALUES ('before'); ALTER TABLE itest OWNER TO oc_admin")
+			itest.WriteFile(t, f.volume(backup.NextcloudHTMLVolume), "config/config.php", ncConfig)
 			itest.WriteFile(t, f.volume("nextcloud_nc-data"), "itest.txt", "before")
 			// The VPN's control plane on this box: a container of its name on its volume.
 			t.Cleanup(func() {
@@ -248,10 +257,15 @@ func TestBackupAndRestore(t *testing.T) {
 		}},
 		{"restore into the volumes", func() error { return s.Restore(backup.RestoreOptions{IntoVolumes: true, Yes: true}) },
 			[]string{"restored vaultwarden SQLite fileset", "rebuilt the nextcloud database from its consistent dump",
-				"removed the extracted copy"}, func() error {
+				"removed the extracted copy", backup.FingerprintNote}, func() error {
 				f.waitReady()
 				if got := f.markers(); got != before {
 					return fmt.Errorf("markers after the restore: %s", got)
+				}
+				// Nextcloud's settings came back, with a new data fingerprint for its sync clients.
+				config := itest.ReadFile(f.volume(backup.NextcloudHTMLVolume, "config", "config.php"))
+				if !strings.HasPrefix(config, strings.TrimSuffix(ncConfig, ");\n")) || !regexp.MustCompile(`'data-fingerprint' => '[0-9a-f]{32}',\n\);\n$`).MatchString(config) {
+					return fmt.Errorf("config.php after the restore:\n%s", config)
 				}
 				if fileExists(f.repo.Path(paths.RestoreDir)) {
 					return fmt.Errorf("the plaintext extraction was left behind")
@@ -347,8 +361,51 @@ func TestBackupAndRestore(t *testing.T) {
 			if err != nil || plan.NCDump == "" || plan.VWStaging != "" || slices.Contains(plan.Volumes, layout.VaultwardenVolume) {
 				return fmt.Errorf("plan %+v: %v", plan, err)
 			}
-			return os.RemoveAll(oneApp)
+			return nil
 		}},
+		{"a database copy too torn to start on: the dump goes into a new database", func() error {
+			// The copy of Postgres's files taken while it ran can be torn so badly it won't start.
+			plan, err := backup.PlanApp("nextcloud", oneApp, []string{"nextcloud_db-data-v18", "nextcloud_nc-data", "nextcloud_nc-html"})
+			if err != nil {
+				return err
+			}
+			control, _ := filepath.Glob(filepath.Join(plan.VolsRoot, plan.NCVolume, "_data", "*", "docker", "global", "pg_control"))
+			if len(control) != 1 {
+				return fmt.Errorf("no pg_control in the snapshot's database files: %v", control)
+			}
+			if err := os.Remove(control[0]); err != nil {
+				return err
+			}
+			f.psql("UPDATE itest SET v='changed since'")
+			if out, err := f.dk.Combined(f.repo.Path("nextcloud"), "compose", "down"); err != nil {
+				return fmt.Errorf("%v: %s", err, out)
+			}
+			s.NextcloudDBWait = 45 * time.Second // the torn copy never takes queries
+			defer func() { s.NextcloudDBWait = 2 * time.Minute }()
+			if _, err := s.Put(plan, s.Here()); err != nil {
+				return err
+			}
+			if out, err := f.dk.Combined(f.repo.Path("nextcloud"), "compose", "up", "-d"); err != nil {
+				return fmt.Errorf("%v: %s", err, out)
+			}
+			return os.RemoveAll(oneApp)
+		}, []string{"couldn't rebuild it on the snapshot's database files", "rebuilt the nextcloud database from its consistent dump, in a new database"},
+			func() error {
+				f.waitReady()
+				if got := f.psql("SELECT string_agg(v, ',') FROM itest"); got != "before" {
+					return fmt.Errorf("nextcloud's database holds %q", got)
+				}
+				// Nextcloud's own login is there again, with the password its settings hold, and owns its tables.
+				if got := f.psql("SELECT tableowner FROM pg_tables WHERE tablename = 'itest'"); got != "oc_admin" {
+					return fmt.Errorf("the table belongs to %q", got)
+				}
+				out, err := f.dk.Combined("", "exec", "-e", "PGPASSWORD=it's secret", layout.NextcloudDB, "psql", "-h", "127.0.0.1",
+					"-U", "oc_admin", "-d", f.ncDB, "-tAc", "SELECT count(*) FROM itest")
+				if err != nil || strings.TrimSpace(out) != "1" {
+					return fmt.Errorf("nextcloud's login can't read its table: %v %s", err, out)
+				}
+				return nil
+			}},
 		{"extract without touching the stack", func() error {
 			return s.Restore(backup.RestoreOptions{Target: extract})
 		}, []string{"delete it when you're done"}, func() error {

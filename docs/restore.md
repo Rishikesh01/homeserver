@@ -51,7 +51,11 @@ What it does, in order:
    [Onto a new machine](#onto-a-new-machine), step 4.
 3. Writes `backups/restore-in-progress` and stops the stack.
 4. Empties and refills each volume of the apps that run here. Vaultwarden's database comes
-   from its staged copy, and Nextcloud's database is rebuilt from its dump.
+   from its staged copy, and Nextcloud's database is rebuilt from its dump. If Postgres won't
+   start on the database files the snapshot copied while it ran, the dump goes into a new, empty
+   database instead.
+   Before Nextcloud starts, it gets a new data fingerprint, the same as
+   `occ maintenance:data-fingerprint` (see [Nextcloud's phones and computers](#nextclouds-phones-and-computers)).
 5. Removes `backups/restore-in-progress` and starts the stack.
 6. Deletes the extracted copy, whether the restore worked or not. It was a plain-text copy
    of every secret and database; the snapshot still has everything.
@@ -59,6 +63,22 @@ What it does, in order:
 It refuses to run unless the backup disk is mounted (the
 [disk guard](backups.md#the-disk-guard)). If something fails part-way, it says which volumes
 were and weren't put back, and starts Caddy so the dashboard is reachable.
+
+### Nextcloud's phones and computers
+
+A restore rolls Nextcloud back to the snapshot, but the phones and computers that sync with it
+still have everything made or changed since. Left alone, their next sync treats the server as
+right: it deletes from them every file the snapshot doesn't have, and overwrites newer edits with
+the snapshot's. So the restore gives Nextcloud a new data fingerprint first. A client that sees it
+uploads again the files the server lacks, and asks which copy to keep where the two differ. Expect
+some of those questions after a restore.
+
+If the restore says it couldn't do this, run it yourself as soon as Nextcloud is up, before
+anything syncs:
+
+```bash
+docker exec -u www-data nextcloud-app php occ maintenance:data-fingerprint
+```
 
 A restore that broke off leaves `backups/restore-in-progress` behind: some volume may be
 empty or half put back. While that file is there, `backup run` still takes its snapshot but
@@ -116,7 +136,9 @@ sudo hsctl backup restore latest --target ~/restore
 hsctl down
 
 # 3. Put each volume's files back. Empty each volume first, or files deleted since the
-#    backup come back.
+#    backup come back. (If Docker keeps its data somewhere else, as `docker info -f
+#    '{{.DockerRootDir}}'` says, use that instead of /var/lib/docker, here and below: on this
+#    machine for the volumes, and on the old one for the extracted copy.)
 for d in ~/restore/var/lib/docker/volumes/*/; do
   v=$(basename "$d")
   sudo find "/var/lib/docker/volumes/$v/_data" -mindepth 1 -delete
@@ -143,6 +165,10 @@ sudo cat "$dump" | docker exec -i nextcloud-db psql -v ON_ERROR_STOP=1 -U nextcl
 # 6. Start everything
 hsctl up
 
+# 6b. Tell Nextcloud's phones and computers its data was rolled back, before they sync, or they
+#     delete what the backup doesn't have (see "Nextcloud's phones and computers" above)
+docker exec -u www-data nextcloud-app php occ maintenance:data-fingerprint
+
 # 7. Delete the extraction: it is a plain-text copy of every secret and database.
 sudo rm -rf ~/restore
 ```
@@ -154,7 +180,7 @@ used, such as `/opt/homeserver`.
 
 | Path under the target | What it is |
 |---|---|
-| `var/lib/docker/volumes/<name>/_data/` | Every data volume: Nextcloud's files, the Postgres volume, Pi-hole's configuration, Caddy's certificates, Vaultwarden's attachments and keys |
+| `var/lib/docker/volumes/<name>/_data/` (under Docker's data folder, if that was elsewhere) | Every data volume: Nextcloud's files, the Postgres volume, Pi-hole's configuration, Caddy's certificates, Vaultwarden's attachments and keys |
 | `<repo>/backups/staging/vaultwarden/db.sqlite3*` | Vaultwarden's database files (`db.sqlite3`, `-wal`, `-shm`). They are left out of the volume and live only here |
 | `<repo>/backups/staging/nextcloud-db.sql` | The Postgres dump. Restore the database from this, not from the volume |
 | `<repo>/*/.env`, `<repo>/setup.conf`, `<repo>/backup.conf`, … | Each app's configuration and hsctl's own |

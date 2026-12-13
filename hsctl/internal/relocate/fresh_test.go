@@ -145,8 +145,11 @@ func TestBackupFetchesFromTheServer(t *testing.T) {
 	if w.staged("vaultwarden/db.sqlite3") != "" {
 		t.Error("a staged copy of Vaultwarden's database is in the snapshot beside the fetched one")
 	}
-	if err := w.inOrder(fetchFrom+layout.VaultwardenVolume+":/data:ro", serverHost+"/-: stop vaultwarden", fetchFrom+layout.VaultwardenVolume+":/data:ro",
-		serverHost+"/-: start vaultwarden", serverHost+"/-: exec nextcloud-db pg_dump", "restic backup", "restic forget"); err != nil {
+	// Each app's database first, then its files, as at home: a file written while they're copied
+	// is then at worst one the database doesn't list yet, never one it lists and the snapshot lacks.
+	if err := w.inOrder(serverHost+"/-: stop vaultwarden", fetchFrom+layout.VaultwardenVolume+":/data:ro", serverHost+"/-: start vaultwarden",
+		fetchFrom+layout.VaultwardenVolume+":/data:ro", serverHost+"/-: exec nextcloud-db pg_dump", fetchFrom+"nextcloud_",
+		"restic backup", "restic forget"); err != nil {
 		t.Error(err)
 	}
 	// The copy at home is data only: nothing of an app that is away is started here, Nextcloud's
@@ -311,7 +314,8 @@ func TestMoveNeedsNextcloudsDump(t *testing.T) {
 	w := newWorld(t)
 	w.failOn("home/-: exec nextcloud-db pg_dump")
 	err := w.svc.Move(move("nextcloud", "nas"))
-	wantErr(t, err, "no dump of Nextcloud's database")
+	wantErr(t, err, "the backup before the move failed")
+	wantErr(t, err, "nextcloud db dump failed")
 	wantErr(t, err, "nextcloud is running on this server again")
 	if _, away := w.state().Apps["nextcloud"]; away {
 		t.Error("nextcloud was recorded as moved")

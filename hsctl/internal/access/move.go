@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -142,8 +143,9 @@ func (s *Service) Move(o MoveOptions) error {
 		err := s.Backup.Run()
 		// A snapshot that was saved, with problems elsewhere (the off-site copy, an app on another
 		// server that couldn't be fetched), has what this move needs: the control plane's data.
+		// Unless the control plane's own databases were copied while it ran: those may not open.
 		var partial *backup.ProblemsError
-		if errors.As(err, &partial) {
+		if errors.As(err, &partial) && !slices.Contains(partial.Unsafe, layout.ControlPlane) {
 			fmt.Fprintf(s.Err, "(the snapshot was saved; its problems are not this move's: %s)\n", strings.Join(partial.Problems, "; "))
 			err = nil
 		}
