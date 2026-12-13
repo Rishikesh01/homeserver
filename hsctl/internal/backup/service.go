@@ -84,6 +84,8 @@ type Service struct {
 	// none of the operator's own). An error that says the copy came whole all the same
 	// (CopiedAnyway) is a problem to report, not a failed fetch. nil: nothing is fetched.
 	FetchControlPlane func(dir string) (where string, err error)
+	// NextcloudDBWait is how long a restore waits for Nextcloud's Postgres to take queries.
+	NextcloudDBWait time.Duration
 
 	Out, Err io.Writer
 }
@@ -92,8 +94,8 @@ type Service struct {
 func New(repo paths.Repo, dk Docker, rs Restic, st Stack, ask Asker) *Service {
 	return &Service{Repo: repo, Docker: dk, Restic: rs, Stack: st, Ask: ask,
 		HTTP: &http.Client{Timeout: 15 * time.Second}, TimerState: func() Timer { return Timer{} }, EnableTimer: func() {},
-		Away: func() map[string]string { return nil },
-		Out:  os.Stdout, Err: os.Stderr}
+		Away: func() map[string]string { return nil }, NextcloudDBWait: 2 * time.Minute,
+		Out: os.Stdout, Err: os.Stderr}
 }
 
 // CredentialsEnv reads the cloud credentials in .backup-env as KEY=VALUE pairs for restic (for an

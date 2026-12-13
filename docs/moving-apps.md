@@ -142,7 +142,8 @@ on the homeserver, then back those up. A snapshot so looks the same wherever the
 and every [restore](restore.md) works on it.
 
 - Vaultwarden is stopped on its server for about a second while its database is copied.
-  Nextcloud's database is dumped there. This is the same care as at home.
+  Nextcloud's database is dumped there. This is the same care as at home, in the same order:
+  the database first, then the files.
 - Each volume is sent whole every night. That suits apps of a few gigabytes. A Nextcloud
   with hundreds of gigabytes of files takes as long as copying them all, every night.
 - The homeserver needs disk for one copy of the app's data, and for a second one while a
@@ -162,8 +163,9 @@ and every [restore](restore.md) works on it.
   there, nothing is fetched and the backup ends with an error: the app is not taken for
   stopped, and the copy at home is not passed off as today's data.
 - **If the app also runs on the homeserver** (started by hand, say), the fetch is refused:
-  it would replace the data under the running app. The backup ends with an error that says
-  so.
+  it would replace the data under the running app. The snapshot takes the copy that runs at
+  home the way it takes any app at home, its database dumped or copied during a brief stop,
+  and keeps every old snapshot. The backup ends with an error that says so.
 - Deleting the copy at home with `apps remove-old` frees the space only until the next
   backup, which fetches the data again.
 
@@ -189,6 +191,10 @@ is not moved. Where that newer data stays depends on where the app runs:
 
 `--latest` is for bringing an app back from another server as the newest snapshot has it.
 For an app that runs on the homeserver it is refused: name the snapshot.
+
+Nextcloud moved with older data (`--snapshot`, `--latest`, `--source-gone`) gets a new data
+fingerprint, as a [restore](restore.md#nextclouds-phones-and-computers) does: its phones and
+computers then upload again what they have that the snapshot doesn't, instead of deleting it.
 
 The backup a move takes never prunes old snapshots, so the one you chose can't be dropped
 by the retention policy on the way. The nightly backup prunes as usual.
@@ -240,7 +246,8 @@ knows what it finds:
   where` says so. Run the same move again: it finishes from where it stopped and restores
   nothing over the copy at the new place. Until then the copy at home is not started beside
   it, no backup fetches over either copy, and every backup ends with an error that says the
-  move is unfinished. Moving the app anywhere else instead asks for `--confirm APP`, because
+  move is unfinished and keeps every old snapshot. When the homeserver is one end of that
+  move, the snapshot takes the copy at home the way it takes any app at home. Moving the app anywhere else instead asks for `--confirm APP`, because
   that gives up whatever was written at the new place: the copy there is stopped and its
   name cleared first, then the move you asked for starts from the app as it is where it was.
   Anything that move deletes or replaces is asked for again.

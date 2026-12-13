@@ -27,13 +27,19 @@ import (
 // folderDocker keeps each "volume" as a folder under root.
 type folderDocker struct {
 	root       string
-	failCreate string   // the volume whose creation fails, "" for none
-	commands   []string // what was run through Command (the Nextcloud database rebuild)
+	failCreate string          // the volume whose creation fails, "" for none
+	commands   []string        // what was run through Command (the Nextcloud database rebuild)
+	running    map[string]bool // the containers that run
+	fail       map[string]bool // the commands that fail: "stop vaultwarden"
+	dump       string          // what pg_dump prints
 }
 
 func (d *folderDocker) dir(name string) string { return filepath.Join(d.root, name) }
 func (d *folderDocker) Command(_ string, args ...string) *exec.Cmd {
 	d.commands = append(d.commands, strings.Join(args, " "))
+	if slices.Contains(args, "pg_dump") && d.dump != "" {
+		return exec.Command("printf", "%s", d.dump)
+	}
 	return exec.Command("true")
 }
 func (d *folderDocker) Run(string, ...string) error { return nil }
@@ -44,11 +50,19 @@ func (d *folderDocker) Output(_ string, args ...string) (string, error) {
 		}
 		return "", os.MkdirAll(d.dir(args[2]), 0755)
 	}
+	if d.fail[strings.Join(args, " ")] {
+		return "", errors.New("the daemon said no")
+	}
 	return "", nil
 }
 func (d *folderDocker) Combined(string, ...string) (string, error) { return "", nil }
-func (d *folderDocker) ContainerState(string) string               { return "" }
-func (d *folderDocker) ContainerImage(string) string               { return "" }
+func (d *folderDocker) ContainerState(name string) string {
+	if d.running[name] {
+		return "running"
+	}
+	return ""
+}
+func (d *folderDocker) ContainerImage(string) string { return "" }
 func (d *folderDocker) VolumeMountpoint(name string) (string, error) {
 	if _, err := os.Stat(d.dir(name)); err != nil {
 		return "", fmt.Errorf("no such volume %s", name)
@@ -468,5 +482,101 @@ func TestPutBackAtHomeIsCompared(t *testing.T) {
 				t.Errorf("done = %v, want the volume named as touched", done)
 			}
 		})
+	}
+}
+
+// TestConsistentCopyThatFails: when a database can't be copied the consistent way (Vaultwarden
+// not stopped for its moment), the snapshot still takes it as it lies — and the backup says so
+// and prunes nothing, night after night of it, rather than pass. A Vaultwarden left down after
+// its stop is said too, but its copy is good: that backup prunes.
+func TestConsistentCopyThatFails(t *testing.T) {
+	cases := []struct {
+		name       string
+		fail       string
+		wantUnsafe bool
+		wantSaid   string
+		wantStaged bool
+	}{
+		{"it can't be stopped", "stop vaultwarden", true, "vaultwarden: it couldn't be stopped for the copy", false},
+		{"it can't be started again", "start vaultwarden", false, "vaultwarden is DOWN", true},
+		{"all goes well", "", false, "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPutBack(t)
+			itest.WriteFile(t, p.repo.Root, paths.BackupConf, "RESTIC_REPO=/mnt/repo\n")
+			p.live(vaultData, "db.sqlite3", "today")
+			p.live(caddyData, "ca.crt", "x")
+			p.dk.running = map[string]bool{"vaultwarden": true}
+			p.dk.fail = map[string]bool{tc.fail: true}
+			err := p.svc.Run()
+			var partial *backup.ProblemsError
+			switch {
+			case tc.wantSaid == "" && err != nil:
+				t.Fatalf("Run = %v", err)
+			case tc.wantSaid != "" && (!errors.As(err, &partial) || !strings.Contains(err.Error(), tc.wantSaid)):
+				t.Fatalf("Run = %v, want a problem saying %q", err, tc.wantSaid)
+			}
+			if got := partial != nil && slices.Contains(partial.Unsafe, "vaultwarden"); got != tc.wantUnsafe {
+				t.Errorf("unsafe = %v, want %v", got, tc.wantUnsafe)
+			}
+			if pruned := len(p.rs.ran("forget")) > 0; pruned == tc.wantUnsafe {
+				t.Errorf("pruned = %v with an unsafe copy = %v: %v", pruned, tc.wantUnsafe, p.rs.runs)
+			}
+			// The live database is left out of the snapshot exactly when the staged one is in it.
+			staged := p.exists(p.repo.Path(paths.Staging, "vaultwarden", "db.sqlite3"))
+			excluded := strings.Contains(strings.Join(p.rs.ran("backup"), "\n"), "--exclude "+p.dk.dir(vaultData)+"/db.sqlite3*")
+			if staged != tc.wantStaged || excluded != tc.wantStaged {
+				t.Errorf("staged = %v, live one excluded = %v, want %v: %v", staged, excluded, tc.wantStaged, p.rs.runs)
+			}
+		})
+	}
+}
+
+// TestCopyThatMayBeTheAppIsBackedUpAsHere: an app recorded on a server whose copy here may be the
+// app itself (a move home cut off after it was started here) is backed up as an app at home is:
+// its database dumped here, not the dump fetched from its server before the move, which a restore
+// would lay over what was written here since. The mark left by the move that filled the copy
+// doesn't keep it out; old snapshots are kept until the move is finished.
+func TestCopyThatMayBeTheAppIsBackedUpAsHere(t *testing.T) {
+	p := newPutBack(t)
+	itest.WriteFile(t, p.repo.Root, paths.BackupConf, "RESTIC_REPO=/mnt/repo\n")
+	p.live(ncDatabase, "PG_VERSION", "18")
+	p.live(ncFiles, "a.txt", "written here since the move")
+	p.live(caddyData, "ca.crt", "x")
+	stagedDump := p.repo.Path(paths.Staging, backup.NextcloudDumpFile)
+	itest.WriteFile(t, p.repo.Root, filepath.Join(paths.Staging, backup.NextcloudDumpFile), sqlDump("fetched from nas before the move"))
+	itest.WriteFile(t, p.repo.Root, "backups/incomplete-nextcloud", "x\n")
+	p.dk.running = map[string]bool{"nextcloud-db": true}
+	p.dk.dump = sqlDump("dumped here tonight")
+	p.svc.Away = func() map[string]string { return map[string]string{"nextcloud": "nas"} }
+	whole := true
+	p.svc.Fetch = func(string, string) error {
+		return &backup.HereCopyError{Err: errors.New("a move of nextcloud to homeserver was broken off"), Whole: whole}
+	}
+
+	var partial *backup.ProblemsError
+	if err := p.svc.Run(); !errors.As(err, &partial) || !slices.Contains(partial.Stale, "nextcloud") ||
+		!strings.Contains(err.Error(), "has the copy of it on this server as it is now") {
+		t.Fatalf("Run = %v", err)
+	}
+	if got := itest.ReadFile(stagedDump); got != sqlDump("dumped here tonight") {
+		t.Errorf("the staged dump is %q", got)
+	}
+	if !strings.Contains(p.rs.ran("backup")[0], p.dk.dir(ncFiles)) {
+		t.Errorf("the copy here was left out: %v", p.rs.runs)
+	}
+	if got := p.rs.ran("forget"); len(got) != 0 {
+		t.Errorf("pruned while the move is unfinished: %v", got)
+	}
+
+	// A copy that may not be whole is left out, as ever.
+	whole = false
+	p.rs.runs = nil
+	if err := p.svc.Run(); !errors.As(err, &partial) || !strings.Contains(err.Error(), "is NOT in this snapshot") {
+		t.Fatalf("Run = %v", err)
+	}
+	if strings.Contains(p.rs.ran("backup")[0], p.dk.dir(ncFiles)) {
+		t.Errorf("an incomplete copy went into the snapshot: %v", p.rs.runs)
 	}
 }

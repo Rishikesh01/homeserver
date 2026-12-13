@@ -242,6 +242,14 @@ func TestCutOffMoveHomeIsFinished(t *testing.T) {
 	if got := itest.ReadFile(volume(w.home, layout.VaultwardenVolume, "db.sqlite3")); got != "vault db SAVED-AT-HOME" {
 		t.Fatalf("the backup replaced the running app's data at home: %q", got)
 	}
+	// The copy in use at home is backed up as an app at home is: its database copied while it was
+	// stopped for a moment, and not left out for the mark of the move that filled it.
+	if got := w.staged("vaultwarden/db.sqlite3"); got != "vault db SAVED-AT-HOME" {
+		t.Errorf("the snapshot's copy of the database at home is %q", got)
+	}
+	if !running(w.home, "vaultwarden") {
+		t.Error("the backup left vaultwarden stopped at home")
+	}
 	w.mustMove(move("vaultwarden", "homeserver"))
 	if got := itest.ReadFile(volume(w.home, layout.VaultwardenVolume, "db.sqlite3")); got != "vault db SAVED-AT-HOME" {
 		t.Errorf("finishing the move replaced the data at home: %q", got)
@@ -328,6 +336,9 @@ func TestFetchLeavesAnAppThatRunsHere(t *testing.T) {
 	wantErr(t, w.backup.Run(), "runs on this server too")
 	if got := itest.ReadFile(volume(w.home, layout.VaultwardenVolume, "db.sqlite3")); got != "vault db IN-USE-AT-HOME" {
 		t.Errorf("the fetch replaced the data of the app running here: %q", got)
+	}
+	if got := w.staged("vaultwarden/db.sqlite3"); got != "vault db IN-USE-AT-HOME" {
+		t.Errorf("the snapshot's copy of the database that runs here is %q", got)
 	}
 }
 

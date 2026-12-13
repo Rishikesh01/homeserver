@@ -70,9 +70,17 @@ func (s *Service) pull(app, staging string) (warning string, err error) {
 	if p := a.Pending; p != nil && p.Named {
 		// Which of its two copies is the app can't be told until the move is finished: nothing is
 		// fetched over either.
-		return warning, fmt.Errorf("a move of %s to %s was broken off after the app was started there, and was never recorded. "+
+		err := fmt.Errorf("a move of %s to %s was broken off after the app was started there, and was never recorded. "+
 			"Until it is finished nothing of %s is fetched or replaced — finish it: sudo hsctl apps move %s --to %s",
 			app, placeWords(p.To), app, app, p.To)
+		if p.To == Home || a.place() == Home {
+			// One of the two is the copy on this box — filled from a snapshot before the app was
+			// started on it, or the one it left here — and may be the one in use: it is backed up
+			// like an app that runs here, not as a mirror beside a database fetched on an earlier
+			// night, which a restore would lay over it.
+			return warning, &backup.HereCopyError{Err: err, Whole: true}
+		}
+		return warning, err
 	}
 	place := a.place()
 	if place == Home {
@@ -84,10 +92,12 @@ func (s *Service) pull(app, staging string) (warning string, err error) {
 	if up, err := s.runningHere(app); err != nil {
 		return warning, err
 	} else if len(up) > 0 {
-		return warning, fmt.Errorf("%s is recorded as running on %s, but it runs on this server too (%s). Its data here is NOT replaced by "+
-			"the copy from %s, and is not what the snapshot is taken of as the app either. If this server is where it should run, "+
-			"move it here properly (sudo hsctl apps move %s --to homeserver); if not, stop it here: docker stop %s",
-			app, place, strings.Join(up, ", "), place, app, strings.Join(up, " "))
+		// What runs here is backed up like an app that runs here, unless its volumes are the ones a
+		// fetch left incomplete (HereCopyError).
+		return warning, &backup.HereCopyError{Err: fmt.Errorf("%s is recorded as running on %s, but it runs on this server too (%s). Its data "+
+			"here is NOT replaced by the copy from %s. If this server is where it should run, move it here properly (sudo hsctl apps "+
+			"move %s --to homeserver); if not, stop it here: docker stop %s",
+			app, place, strings.Join(up, ", "), place, app, strings.Join(up, " "))}
 	}
 	srv, err := s.lookup(st, place)
 	if err != nil {
@@ -155,6 +165,25 @@ func (s *Service) pull(app, staging string) (warning string, err error) {
 			defer func() { warning = strings.TrimSpace(warning + "\n" + notUp) }()
 		}
 	}
+	// The database first, then the files, as a backup does it at home: a file written while they
+	// are copied is then at worst one the database doesn't list yet (an upload Nextcloud's file
+	// scan finds), never one the database lists and the snapshot lacks (an attachment gone).
+	dump, dbSet := "", ""
+	switch app {
+	case layout.Vaultwarden:
+		dbSet = data(layout.VaultwardenVolume) + ".db"
+		var copied bool
+		if warning, copied, err = x.copyVaultwardenDB(dbSet); err != nil {
+			return warning, err
+		}
+		if !copied {
+			dbSet = "" // at rest there: the files that come with the volume are the database
+		}
+	case layout.NextcloudFolder:
+		if dump, err = x.dumpNextcloud(scratch); err != nil {
+			return warning, err
+		}
+	}
 	for _, vol := range vols {
 		// A volume is copied while the app writes to it, and tar gives up on a file that goes away
 		// under it (a database's temporary file, an upload's chunk): tried again, from nothing.
@@ -173,14 +202,10 @@ func (s *Service) pull(app, staging string) (warning string, err error) {
 		}
 		s.say("  fetched %s from %s", vol, place)
 	}
-	dump := ""
-	switch app {
-	case layout.Vaultwarden:
-		if warning, err = x.fetchVaultwardenDB(data(layout.VaultwardenVolume)); err != nil {
-			return warning, err
-		}
-	case layout.NextcloudFolder:
-		if dump, err = x.dumpNextcloud(scratch); err != nil {
+	if dbSet != "" {
+		// The database files that came with the volume were copied while Vaultwarden ran: the set
+		// copied while it was stopped takes their place.
+		if err := laySet(dbSet, data(layout.VaultwardenVolume)); err != nil {
 			return warning, err
 		}
 	}
@@ -328,16 +353,16 @@ func (x *site) fetch(volume, script, dir string) error {
 // archive, or nothing when there's no database yet.
 const vaultwardenDB = `cd /data && set -- db.sqlite3*; [ -e "$1" ] || exit 0; tar -cf - "$@"`
 
-// fetchVaultwardenDB replaces the database files in dir — fetched with the rest of the volume
-// while Vaultwarden ran, so possibly torn — with a consistent set, copied while Vaultwarden is
-// stopped on the server for that moment. Stopped already, the files that came are at rest.
-// warning is set when the copy went well but Vaultwarden couldn't be started there again: the
-// backup must end with that, or the password manager stays down unnoticed.
-func (x *site) fetchVaultwardenDB(dir string) (warning string, err error) {
+// copyVaultwardenDB copies Vaultwarden's database files into dir as a consistent set, while
+// Vaultwarden is stopped on the server for that moment; copied says whether it did. Stopped there
+// already, nothing is copied: the files that come with its volume are at rest. warning is set when
+// the copy went well but Vaultwarden couldn't be started there again: the backup must end with
+// that, or the password manager stays down unnoticed.
+func (x *site) copyVaultwardenDB(dir string) (warning string, copied bool, err error) {
 	if on, err := x.running(layout.Vaultwarden); err != nil {
-		return "", fmt.Errorf("whether Vaultwarden runs on %s couldn't be seen, so its database wasn't copied: %w", x.name, err)
+		return "", false, fmt.Errorf("whether Vaultwarden runs on %s couldn't be seen, so its database wasn't copied: %w", x.name, err)
 	} else if !on {
-		return "", nil
+		return "", false, nil
 	}
 	restart := func() error {
 		_, err := x.docker("", "start", layout.Vaultwarden)
@@ -356,33 +381,36 @@ func (x *site) fetchVaultwardenDB(dir string) (warning string, err error) {
 		if rerr := restart(); rerr != nil {
 			warning = down(rerr)
 		}
-		return warning, err
+		return warning, false, err
 	}
-	fresh := dir + ".db"
-	defer os.RemoveAll(fresh)
-	ferr := x.fetch(layout.VaultwardenVolume, vaultwardenDB, fresh)
+	ferr := x.fetch(layout.VaultwardenVolume, vaultwardenDB, dir)
 	// Always, even if the copy failed: the password manager is never left down.
 	if err := restart(); err != nil {
 		warning = down(err)
 	}
 	if ferr != nil {
-		return warning, fmt.Errorf("copying Vaultwarden's database from %s: %w", x.name, ferr)
+		return warning, false, fmt.Errorf("copying Vaultwarden's database from %s: %w", x.name, ferr)
 	}
-	// The whole set is replaced: a -wal that was there while it ran and is gone now must not stay.
+	x.s.say("  vaultwarden: copied its database while it was stopped on %s for a moment", x.name)
+	return warning, true, nil
+}
+
+// laySet puts the database files in set (copyVaultwardenDB) in place of those in dir, and removes
+// set. The whole set is replaced: a -wal that was there while it ran and is gone now must not stay.
+func laySet(set, dir string) error {
 	torn, _ := filepath.Glob(filepath.Join(dir, "db.sqlite3*"))
 	for _, f := range torn {
 		if err := os.Remove(f); err != nil {
-			return warning, err
+			return err
 		}
 	}
-	set, _ := filepath.Glob(filepath.Join(fresh, "db.sqlite3*"))
-	for _, f := range set {
+	files, _ := filepath.Glob(filepath.Join(set, "db.sqlite3*"))
+	for _, f := range files {
 		if err := os.Rename(f, filepath.Join(dir, filepath.Base(f))); err != nil {
-			return warning, err
+			return err
 		}
 	}
-	x.s.say("  vaultwarden: copied its database while it was stopped on %s for a moment", x.name)
-	return warning, nil
+	return os.RemoveAll(set)
 }
 
 // dumpNextcloud writes a consistent dump of Nextcloud's database on the server into dir and

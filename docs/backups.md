@@ -59,6 +59,11 @@ From now on a backup runs every night ([below](#the-nightly-backup)).
 | Remote access, if set up | This server's identity on the VPN, and the control plane's settings and databases while it runs on this server. The control plane is stopped for a second or two while its SQLite files (`store.db`, `idp.db`, `events.db`, `access_logs.db`) are copied to `backups/staging/netbird/`, then started again: devices connected to each other stay connected |
 | The control plane on a VPS | Fetched over SSH into `backups/staging/controlplane/`: its databases and its certificate, copied while it is stopped there for a few seconds. See [Backing up a control plane on a VPS](remote-access.md#backing-up-a-control-plane-on-a-vps) |
 
+If a copy of a database that should be consistent fails (Vaultwarden or the control plane couldn't
+be stopped for its moment, Nextcloud's dump failed), the snapshot still takes the database as it
+lies, which may not open after a restore. The backup then ends with that problem, and prunes no
+older snapshot until a backup has a consistent copy again.
+
 Not in a snapshot: `.restic-password`, and remote access's tokens, provider keys and
 Terraform state (`infra/.env`, and `infra/state/` apart from `apps.json`). The full list is in
 [Configuration](configuration.md#files).

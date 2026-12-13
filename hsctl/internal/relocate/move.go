@@ -480,6 +480,8 @@ func (s *Service) Move(o MoveOptions) error {
 		}
 	}
 
+	// tellErr: Nextcloud's phones and computers couldn't be told it comes back older (said again at the end).
+	var tellErr error
 	// From here the destination is written to. If anything fails, it's cleared again, and the app
 	// runs where it was.
 	// (Told to stop before this, the handler has seen to the app where it runs: nothing more is done.)
@@ -587,6 +589,17 @@ func (s *Service) Move(o MoveOptions) error {
 			// off (also by Ctrl-C) while the app still counts as running on its server.
 			if err := fsutil.WritePrivate(backup.IncompleteMark(s.Repo, app), "the copy of "+app+"'s data on this server was being replaced\n"); err != nil {
 				return undo(err)
+			}
+		}
+		// Not a backup taken of the app stopped just now: its phones and computers may hold newer
+		// files than the snapshot. Nextcloud tells them (NewDataFingerprint), or their next sync
+		// would delete those files from them.
+		if !fresh && app == layout.NextcloudFolder {
+			if told, err := plan.NewDataFingerprint(); err != nil {
+				tellErr = err
+				fmt.Fprintln(s.Err, backup.FingerprintAdvice(err))
+			} else if told {
+				s.say("%s", backup.FingerprintNote)
 			}
 		}
 		written = true
@@ -743,6 +756,9 @@ func (s *Service) Move(o MoveOptions) error {
 	default:
 		s.say("The copy on %s is stopped, with its data, so this can be undone by moving it back.", placeWords(from))
 		s.say("Once you're sure, delete it: hsctl apps remove-old %s", app)
+	}
+	if tellErr != nil {
+		fmt.Fprintln(s.Err, "\n"+backup.FingerprintAdvice(tellErr))
 	}
 	return nil
 }
@@ -986,8 +1002,10 @@ func (s *Service) backUp(app string) error {
 	if !errors.As(err, &partial) {
 		return err
 	}
-	if slices.Contains(partial.Stale, app) || partial.Unrestored {
-		return err // (a restore that broke off: the snapshot may hold this app half put back)
+	if slices.Contains(partial.Stale, app) || slices.Contains(partial.Unsafe, app) || partial.Unrestored {
+		// (A restore that broke off: the snapshot may hold this app half put back. Unsafe: its
+		// database was copied while it was written to, and may not open.)
+		return err
 	}
 	fmt.Fprintf(s.Err, "(the snapshot has %s; the backup's other problems are not this move's: %s)\n", app, strings.Join(partial.Problems, "; "))
 	return nil

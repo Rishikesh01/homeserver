@@ -2,6 +2,7 @@ package backup
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,10 +10,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/config"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/docker"
@@ -119,23 +120,41 @@ func (s *Service) Restore(o RestoreOptions) error {
 		return err
 	}
 
+	// (Docker's volumes folder, here and in the snapshot: /var/lib/docker/volumes unless Docker keeps
+	// its data elsewhere.)
+	live, extracted := s.liveVolumesDir(), VolumesDir(target)
+	if extracted == "" {
+		extracted = filepath.Join(target, "var", "lib", "docker", "volumes")
+	}
 	fmt.Fprintln(s.Out, "It holds plaintext copies of your data and secrets — delete it when you're done.")
 	fmt.Fprintln(s.Out, "To put it back into the stack (disaster recovery), or just run `sudo hsctl backup restore --into-volumes`:")
 	fmt.Fprintln(s.Out, "  1. hsctl down")
 	fmt.Fprintln(s.Out, "  2. for each volume, EMPTY it first (so deleted files don't come back), then copy the snapshot's files in:")
-	fmt.Fprintln(s.Out, "       sudo find /var/lib/docker/volumes/<name>/_data -mindepth 1 -delete")
-	fmt.Fprintf(s.Out, "       sudo cp -a %s/var/lib/docker/volumes/<name>/_data/. /var/lib/docker/volumes/<name>/_data/\n", target)
+	fmt.Fprintf(s.Out, "       sudo find %s/<name>/_data -mindepth 1 -delete\n", live)
+	fmt.Fprintf(s.Out, "       sudo cp -a %s/<name>/_data/. %s/<name>/_data/\n", extracted, live)
 	fmt.Fprintln(s.Out, "     (this restores the Postgres DB volume too)")
 	fmt.Fprintln(s.Out, "  3. hsctl up")
 	fmt.Fprintln(s.Out, "  Vaultwarden: step 2 restores its volume (attachments/keys) but NOT its DB — the")
 	fmt.Fprintln(s.Out, "  consistent SQLite fileset (copied during a brief stop) is in backups/staging/vaultwarden/.")
 	fmt.Fprintln(s.Out, "  Overlay it (db.sqlite3 + any -wal/-shm) onto the restored volume before step 3:")
 	fmt.Fprintln(s.Out, "       cp -a <target>/.../backups/staging/vaultwarden/db.sqlite3* \\")
-	fmt.Fprintln(s.Out, "            /var/lib/docker/volumes/vaultwarden_vw-data/_data/")
+	fmt.Fprintf(s.Out, "            %s/vaultwarden_vw-data/_data/\n", live)
 	fmt.Fprintln(s.Out, "  (If staging was skipped at backup time, the volume already includes its DB — nothing to overlay.)")
 	fmt.Fprintln(s.Out, "  Nextcloud: the database volume was copied while Postgres ran; the consistent copy is the")
 	fmt.Fprintln(s.Out, "  SQL dump in backups/staging/nextcloud-db.sql (`--into-volumes` rebuilds the database from it).")
+	fmt.Fprintln(s.Out, "  Then, once Nextcloud runs and before any phone or computer syncs with it, tell them its data was rolled")
+	fmt.Fprintln(s.Out, "  back, or they delete what the backup doesn't have (`--into-volumes` does this by itself):")
+	fmt.Fprintf(s.Out, "       docker exec -u www-data %s php occ maintenance:data-fingerprint\n", layout.NextcloudApp)
 	return nil
+}
+
+// liveVolumesDir is where this box's Docker keeps its volumes: /var/lib/docker/volumes unless its
+// data-root is elsewhere.
+func (s *Service) liveVolumesDir() string {
+	if out, err := s.Docker.Output("", "info", "-f", "{{.DockerRootDir}}"); err == nil && filepath.IsAbs(strings.TrimSpace(out)) {
+		return filepath.Join(strings.TrimSpace(out), "volumes")
+	}
+	return "/var/lib/docker/volumes"
 }
 
 // PrepareTarget makes target an empty directory before `restic restore` writes into it. restic
@@ -159,10 +178,51 @@ func PrepareTarget(target string) error {
 	return fsutil.MkdirAllOwned(clean, 0700)
 }
 
+// VolumesDir is the folder of an extraction that holds the snapshot's Docker volumes: Docker's
+// volumes folder on the machine the backup was taken on, under target. That is
+// var/lib/docker/volumes, unless Docker kept its data somewhere else there (its data-root, often
+// a bigger disk): then it is the folder named volumes that holds a volume of the stack
+// ("<project>_<name>/_data"). "" when the extraction has none.
+func VolumesDir(target string) string {
+	if def := filepath.Join(target, "var", "lib", "docker", "volumes"); fsutil.Exists(def) {
+		return def
+	}
+	found := ""
+	_ = filepath.WalkDir(target, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || !d.IsDir() {
+			return nil
+		}
+		if d.Name() == "_data" {
+			return filepath.SkipDir // a volume's own files: no other volumes folder is in there
+		}
+		if d.Name() == "volumes" && holdsStackVolume(path) {
+			found = path
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return found
+}
+
+// holdsStackVolume reports whether dir holds a volume of the stack, the way Docker lays one out.
+func holdsStackVolume(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		project, _, ok := strings.Cut(e.Name(), "_")
+		if ok && e.IsDir() && slices.Contains(layout.ComposeProjects, project) && fsutil.Exists(filepath.Join(dir, e.Name(), "_data")) {
+			return true
+		}
+	}
+	return false
+}
+
 // Plan is what a snapshot extracted under a target holds, worked out before anything is stopped
 // or wiped.
 type Plan struct {
-	VolsRoot  string   // <target>/var/lib/docker/volumes
+	VolsRoot  string   // the snapshot's Docker volumes under the target (VolumesDir)
 	Volumes   []string // volume names with a _data dir to put back
 	VWInLoop  bool     // the Vaultwarden volume is among them
 	VWStaging string   // the staged Vaultwarden DB fileset, "" when the snapshot has none
@@ -178,7 +238,10 @@ type Plan struct {
 // (instead of restoring an empty password vault and calling it a success), and refuses one whose
 // Nextcloud database only exists in the pre-Postgres-18 volume.
 func PlanRestore(target string) (Plan, error) {
-	p := Plan{VolsRoot: filepath.Join(target, "var", "lib", "docker", "volumes")}
+	p := Plan{VolsRoot: VolumesDir(target)}
+	if p.VolsRoot == "" {
+		return p, fmt.Errorf("no volume data found in the snapshot (looked under %s for Docker's volumes folder) — nothing was changed", target)
+	}
 	entries, err := os.ReadDir(p.VolsRoot)
 	if err != nil {
 		return p, fmt.Errorf("no volume data found in the snapshot (looked for %s): %w — nothing was changed", p.VolsRoot, err)
@@ -189,7 +252,7 @@ func PlanRestore(target string) (Plan, error) {
 		}
 	}
 	p.VWInLoop = slices.Contains(p.Volumes, layout.VaultwardenVolume)
-	if staging := findStaging(target); staging != "" {
+	if staging := findStaging(target, p.VolsRoot); staging != "" {
 		if d := filepath.Join(staging, "vaultwarden"); fsutil.Exists(d) {
 			p.VWStaging = d
 		}
@@ -229,9 +292,9 @@ func PlanRestore(target string) (Plan, error) {
 
 // findStaging returns the directory under target that holds the backup's staged databases
 // (…/backups/staging: Vaultwarden's SQLite fileset and Nextcloud's dump), wherever the repo lived
-// when the backup was taken. The volume tree is skipped: it's big, and staging is never inside it.
-func findStaging(target string) string {
-	volsRoot := filepath.Join(target, "var", "lib", "docker", "volumes")
+// when the backup was taken. The volume tree, volsRoot ("" when there is none), is skipped: it's
+// big, and staging is never inside it.
+func findStaging(target, volsRoot string) string {
 	suffix := string(filepath.Separator) + filepath.Join("backups", "staging")
 	found := ""
 	_ = filepath.WalkDir(target, func(path string, d fs.DirEntry, err error) error {
@@ -260,7 +323,7 @@ func (s *Service) IntoVolumes(target string) (err error) {
 	if err != nil {
 		return err
 	}
-	if err := s.checkAppsState(target); err != nil {
+	if err := s.checkAppsState(target, plan.VolsRoot); err != nil {
 		return err
 	}
 	// An app that runs on another server isn't part of this: the copy of its data on this box is
@@ -283,6 +346,12 @@ func (s *Service) IntoVolumes(target string) (err error) {
 			"on another one (hsctl apps where) — nothing was changed")
 	}
 	fmt.Fprintf(s.Out, "\nputting back %d volume(s): %s\n", len(plan.Volumes), strings.Join(plan.Volumes, " "))
+	// Nextcloud's phones and computers must learn that its data was rolled back, before any of them
+	// syncs with it (NewDataFingerprint): done to the extracted copy, so nothing live is touched yet.
+	told, tellErr := plan.NewDataFingerprint()
+	if tellErr != nil {
+		fmt.Fprintln(s.Err, "\n"+FingerprintAdvice(tellErr))
+	}
 
 	// From the first volume wiped until every one is back, the volumes aren't the stack's data: the
 	// mark keeps a backup from pruning older snapshots behind one taken of them (RestoreMark).
@@ -331,8 +400,83 @@ func (s *Service) IntoVolumes(target string) (err error) {
 		fmt.Fprintf(s.Err, "\nevery volume was restored, but %s couldn't be removed (%v): delete it, or the backups keep "+
 			"every old snapshot and report a restore that broke off\n", mark, rerr)
 	}
+	if told {
+		fmt.Fprintln(s.Out, "\n"+FingerprintNote)
+	}
 	fmt.Fprintf(s.Out, "\nrestored %d volume(s). starting the stack...\n\n== starting the stack ==\n", len(done))
-	return s.Stack.Up()
+	if err := s.Stack.Up(); err != nil {
+		return err
+	}
+	if tellErr != nil {
+		fmt.Fprintln(s.Err, "\n"+FingerprintAdvice(tellErr))
+	}
+	return nil
+}
+
+// NextcloudHTMLVolume is Nextcloud's own folder (its code, apps and settings: config/config.php).
+const NextcloudHTMLVolume = "nextcloud_nc-html"
+
+// FingerprintNote says what NewDataFingerprint did, once it is put back.
+const FingerprintNote = "nextcloud: its phones and computers are told this is a restored backup (a new data fingerprint). At their " +
+	"next sync, files they have that the backup doesn't are uploaded again instead of deleted from them, and a file that " +
+	"differs asks which copy to keep."
+
+// FingerprintAdvice is what to do when NewDataFingerprint couldn't be done: by hand, once Nextcloud
+// runs, before its phones and computers sync.
+func FingerprintAdvice(err error) string {
+	return fmt.Sprintf("!! nextcloud: its phones and computers could NOT be told that its data is a restored backup (%v). Until they "+
+		"are, their next sync deletes from them every file the backup doesn't have, and overwrites newer edits with the "+
+		"backup's. As soon as Nextcloud runs, and before they sync, run this on the machine it runs on:\n"+
+		"   docker exec -u www-data %s php occ maintenance:data-fingerprint", err, layout.NextcloudApp)
+}
+
+// NewDataFingerprint gives the Nextcloud in a plan a new data fingerprint, in the extracted copy
+// of its settings (config.php) that is about to be put back: what `occ maintenance:data-fingerprint`
+// does, done before Nextcloud starts, so that no client syncs in between. A client that sees a new
+// fingerprint knows the server's data was rolled back: it uploads again what the server lacks and
+// asks about what differs. Without it the server's older data wins — files made since the backup
+// are deleted from every synced device, and newer edits overwritten — which is the one way a
+// restore could lose more than what the backup missed.
+//
+// It reports whether the plan has a Nextcloud to tell; one not installed yet in the snapshot has
+// no settings and no clients. The new entry goes last in the array, so it wins over an older one
+// (Nextcloud tidies the file up the next time it writes it).
+func (p Plan) NewDataFingerprint() (bool, error) {
+	if !slices.Contains(p.Volumes, NextcloudHTMLVolume) {
+		return false, nil
+	}
+	path := filepath.Join(p.VolsRoot, NextcloudHTMLVolume, "_data", "config", "config.php")
+	b, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	text := strings.TrimRight(string(b), " \t\r\n")
+	end := ""
+	for _, e := range []string{");", "];"} {
+		if strings.HasSuffix(text, e) {
+			end = e
+		}
+	}
+	if end == "" || !strings.Contains(text, "$CONFIG") {
+		return false, fmt.Errorf("its settings file isn't laid out the way Nextcloud writes it")
+	}
+	head := strings.TrimRight(strings.TrimSuffix(text, end), " \t\r\n")
+	if !strings.HasSuffix(head, ",") && !strings.HasSuffix(head, "(") && !strings.HasSuffix(head, "[") {
+		head += ","
+	}
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return false, err
+	}
+	// (Written in place: the file keeps its owner and mode, which Nextcloud checks.)
+	out := fmt.Sprintf("%s\n  'data-fingerprint' => '%x',\n%s\n", head, id, end)
+	if err := os.WriteFile(path, []byte(out), 0); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // RestoreMark is the file that says a restore into the volumes was begun and didn't go through:
@@ -386,8 +530,8 @@ func (e *AppsStateError) Error() string {
 // wasn't copied out of the snapshot first (docs/restore.md, Onto a new machine). Such an app is
 // fine when this box records where it runs, wherever that is now — or when it isn't recorded but
 // has data volumes here: it was brought home since, and its old copy deleted.
-func (s *Service) checkAppsState(target string) error {
-	from := findAppsState(target)
+func (s *Service) checkAppsState(target, volsRoot string) error {
+	from := findAppsState(target, volsRoot)
 	if from == "" {
 		return nil
 	}
@@ -438,9 +582,9 @@ func (s *Service) checkAppsState(target string) error {
 }
 
 // findAppsState returns the snapshot's infra/state/apps.json under target, wherever the repo
-// lived when the backup was taken; "" when the snapshot has none.
-func findAppsState(target string) string {
-	volsRoot := filepath.Join(target, "var", "lib", "docker", "volumes")
+// lived when the backup was taken; "" when the snapshot has none. volsRoot is skipped as in
+// findStaging.
+func findAppsState(target, volsRoot string) string {
 	suffix := string(filepath.Separator) + filepath.FromSlash(paths.AppsState)
 	found := ""
 	_ = filepath.WalkDir(target, func(path string, d fs.DirEntry, err error) error {
@@ -585,7 +729,7 @@ func (s *Service) Put(plan Plan, to Place) (done []string, err error) {
 	// into the volume the compose file actually runs on.
 	if plan.NCDump != "" && plan.NCVolume == layout.NextcloudDBVolumes[0] {
 		fmt.Fprintln(s.Out, "\n== nextcloud database ==")
-		if err := s.restoreNextcloudDB(to, plan.NCDump, plan.NCVolume, filepath.Join(plan.VolsRoot, plan.NCVolume, "_data")); err != nil {
+		if err := s.restoreNextcloudDB(to, plan); err != nil {
 			return done, err
 		}
 	}
@@ -680,23 +824,103 @@ func listOrNone(names []string) string {
 // the just-restored raw volume (which supplies the roles and the password Nextcloud's config.php
 // expects). The raw volume was copied while Postgres ran, so its tables aren't guaranteed
 // consistent; the dump is. Postgres is started on its own, the database is dropped and re-created
-// from the dump, and the rest of the stack starts afterwards. If anything goes wrong, the raw
-// volume is put back as it was in the snapshot and the restore carries on with that; only if that
-// fails too — the database volume left wiped or half-imported — is it an error.
-func (s *Service) restoreNextcloudDB(to Place, dump, volume, rawVolume string) error {
-	why, cause := s.rebuildNextcloudDB(to, dump)
+// from the dump, and the rest of the stack starts afterwards.
+//
+// A raw copy may be too torn for Postgres to start on at all. The dump doesn't need it: then the
+// database volume is emptied, Postgres sets up a new one, the login Nextcloud's settings use is
+// made in it, and the dump goes in there. If that fails too, the raw volume is put back as it was
+// in the snapshot and the restore carries on with that; only if that fails as well — the database
+// volume left wiped or half-imported — is it an error.
+func (s *Service) restoreNextcloudDB(to Place, plan Plan) error {
+	volume, rawVolume := plan.NCVolume, filepath.Join(plan.VolsRoot, plan.NCVolume, "_data")
+	why, cause := s.rebuildNextcloudDB(to, plan.NCDump, nil)
 	if cause == nil {
 		fmt.Fprintln(s.Out, "  rebuilt the nextcloud database from its consistent dump")
 		return nil
 	}
-	fmt.Fprintf(s.Err, "  nextcloud db: couldn't rebuild from the dump (%s: %v) — using the raw volume copy instead\n", why, cause)
+	fmt.Fprintf(s.Err, "  nextcloud db: couldn't rebuild it on the snapshot's database files (%s: %v) — trying again on a new, empty database\n", why, cause)
+	why2, cause2 := s.rebuildOnEmptyNextcloudDB(to, plan)
+	if cause2 == nil {
+		fmt.Fprintln(s.Out, "  rebuilt the nextcloud database from its consistent dump, in a new database")
+		return nil
+	}
+	fmt.Fprintf(s.Err, "  nextcloud db: couldn't rebuild it in a new database either (%s: %v) — using the raw volume copy instead\n", why2, cause2)
 	_, _ = combined(to, layout.NextcloudFolder, "compose", "stop", layout.NextcloudDBSvc)
 	if err := to.PutVolume(volume, rawVolume); err != nil {
-		return fmt.Errorf("nextcloud database: rebuilding it from the dump failed (%s: %v), and putting the "+
-			"snapshot's raw database volume back failed too: %w", why, cause, err)
+		return fmt.Errorf("nextcloud database: rebuilding it from the dump failed (%s: %v; in a new database: %s: %v), and putting the "+
+			"snapshot's raw database volume back failed too: %w", why, cause, why2, cause2, err)
 	}
 	fmt.Fprintln(s.Err, "  nextcloud db: restored from the raw volume copy (taken while Postgres ran — check Nextcloud once it's up)")
 	return nil
+}
+
+// rebuildOnEmptyNextcloudDB empties Nextcloud's database volume, lets Postgres set up a new one,
+// and rebuilds the database from the dump in there (rebuildNextcloudDB). On failure it says which
+// step failed and why.
+func (s *Service) rebuildOnEmptyNextcloudDB(to Place, plan Plan) (step string, err error) {
+	login, err := nextcloudLogin(plan)
+	if err != nil {
+		return "read the database login from Nextcloud's settings", err
+	}
+	// An empty folder like the volume's own in the snapshot: putting it in gives the volume its
+	// owner and mode too, and Postgres, which sets a new database up in a folder inside it, must be
+	// let in (a temporary folder is root's alone).
+	empty, err := os.MkdirTemp("", "hsctl-empty-")
+	if err != nil {
+		return "empty the database volume", err
+	}
+	defer os.RemoveAll(empty)
+	if err := sameOwnerAndMode(empty, filepath.Join(plan.VolsRoot, plan.NCVolume, "_data")); err != nil {
+		return "empty the database volume", err
+	}
+	_, _ = combined(to, layout.NextcloudFolder, "compose", "stop", layout.NextcloudDBSvc)
+	if err := to.PutVolume(plan.NCVolume, empty); err != nil {
+		return "empty the database volume", err
+	}
+	return s.rebuildNextcloudDB(to, plan.NCDump, &login)
+}
+
+// sameOwnerAndMode gives dir the owner and mode of like.
+func sameOwnerAndMode(dir, like string) error {
+	fi, err := os.Stat(like)
+	if err != nil {
+		return err
+	}
+	if uid, gid, ok := fsutil.OwnerOf(like); ok {
+		if err := os.Chown(dir, uid, gid); err != nil {
+			return err
+		}
+	}
+	return os.Chmod(dir, fi.Mode()&(fs.ModePerm|fs.ModeSticky|fs.ModeSetgid|fs.ModeSetuid))
+}
+
+// dbLogin is a Postgres login: a user and its password.
+type dbLogin struct{ User, Password string }
+
+// nextcloudLogin reads the login Nextcloud connects to its database with out of its settings
+// (config.php) in a plan. Nextcloud usually makes a login of its own when it's installed
+// (oc_<admin>), with a password only its settings hold — and the dump doesn't carry logins, so a
+// new database needs it made again, or Nextcloud can't get in and the dump's tables have no owner.
+func nextcloudLogin(plan Plan) (dbLogin, error) {
+	path := filepath.Join(plan.VolsRoot, NextcloudHTMLVolume, "_data", "config", "config.php")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return dbLogin{}, err
+	}
+	get := func(key string) (string, bool) {
+		m := regexp.MustCompile(`'`+key+`'\s*=>\s*'((?:[^'\\]|\\.)*)'`).FindAllStringSubmatch(string(b), -1)
+		if len(m) == 0 {
+			return "", false
+		}
+		// The last one counts, as in PHP; a single-quoted string only escapes ' and \.
+		return strings.NewReplacer(`\'`, `'`, `\\`, `\`).Replace(m[len(m)-1][1]), true
+	}
+	user, ok1 := get("dbuser")
+	pass, ok2 := get("dbpassword")
+	if !ok1 || !ok2 || user == "" {
+		return dbLogin{}, fmt.Errorf("no dbuser and dbpassword in %s", path)
+	}
+	return dbLogin{User: user, Password: pass}, nil
 }
 
 // combined runs a docker command at a place and returns everything it printed.
@@ -707,8 +931,9 @@ func combined(to Place, dir string, args ...string) (string, error) {
 }
 
 // rebuildNextcloudDB starts Postgres alone, drops Nextcloud's database and imports the dump. On
-// failure it says which step failed and why.
-func (s *Service) rebuildNextcloudDB(to Place, dump string) (step string, err error) {
+// a new database, login is the one Nextcloud's settings use: it is made (or given that password)
+// first. On failure it says which step failed and why.
+func (s *Service) rebuildNextcloudDB(to Place, dump string, login *dbLogin) (step string, err error) {
 	user, db := s.nextcloudDBNames()
 	if err := to.EnsureNetwork(layout.EdgeNetwork); err != nil {
 		return "network", err
@@ -716,16 +941,42 @@ func (s *Service) rebuildNextcloudDB(to Place, dump string) (step string, err er
 	if out, err := combined(to, layout.NextcloudFolder, "compose", "up", "-d", layout.NextcloudDBSvc); err != nil {
 		return "start postgres", fmt.Errorf("%v: %s", err, strings.TrimSpace(out))
 	}
-	// NOT pg_isready alone: during first start Postgres may run a temporary server. Gate on a query.
+	// NOT pg_isready, nor any query alone: setting up a new database, Postgres first runs a
+	// temporary server that answers on its socket too, and stops it again. That one listens on no
+	// address; the real one on every address.
 	ready := func() bool {
-		return to.Docker("", nil, io.Discard, io.Discard, "exec", layout.NextcloudDB, "psql", "-U", user, "-d", "postgres", "-tAc", "select 1") == nil
+		var out bytes.Buffer
+		err := to.Docker("", nil, &out, io.Discard, "exec", layout.NextcloudDB, "psql", "-U", user, "-d", "postgres", "-tAc",
+			"select current_setting('listen_addresses')")
+		return err == nil && strings.TrimSpace(out.String()) != ""
 	}
-	if !docker.Wait(120*time.Second, ready) {
-		return "postgres didn't become ready", fmt.Errorf("timed out after 2 minutes")
+	if !docker.Wait(s.NextcloudDBWait, ready) {
+		return "postgres didn't become ready", fmt.Errorf("timed out after %s", s.NextcloudDBWait)
 	}
-	psql := func(sql string) error {
+	// sql runs SQL as Postgres's own user, given on stdin: a password in it stays out of every
+	// process list.
+	sql := func(text string) error {
+		var errOut strings.Builder
+		if err := to.Docker("", strings.NewReader(text), io.Discard, &errOut, "exec", "-i", layout.NextcloudDB, "psql", "-q",
+			"-U", user, "-d", "postgres", "-v", "ON_ERROR_STOP=1"); err != nil {
+			return fmt.Errorf("%v: %s", err, strings.TrimSpace(errOut.String()))
+		}
+		return nil
+	}
+	if login != nil {
+		ident := `"` + strings.ReplaceAll(login.User, `"`, `""`) + `"`
+		pass := `'` + strings.ReplaceAll(login.Password, `'`, `''`) + `'`
+		verb := "CREATE ROLE " + ident + " LOGIN CREATEDB"
+		if login.User == user {
+			verb = "ALTER ROLE " + ident // Postgres's own user, made with the new database
+		}
+		if err := sql(verb + " PASSWORD " + pass + ";"); err != nil {
+			return "make Nextcloud's database login", err
+		}
+	}
+	psql := func(text string) error {
 		out, err := combined(to, "", "exec", layout.NextcloudDB, "psql", "-U", user, "-d", "postgres",
-			"-v", "ON_ERROR_STOP=1", "-c", sql)
+			"-v", "ON_ERROR_STOP=1", "-c", text)
 		if err != nil {
 			return fmt.Errorf("%v: %s", err, strings.TrimSpace(out))
 		}
