@@ -273,13 +273,23 @@ func (s *Server) handleAppsMove(w http.ResponseWriter, r *http.Request) {
 	}
 	// Checked here as well as by hsctl, like the deletion of an old copy: the move back replaces
 	// the only copy of what was written to the app on that server.
-	if slices.ContainsFunc(plan.Unsaved, func(u unsavedCopy) bool { return u.App == app }) {
-		if strings.TrimSpace(r.FormValue("confirm")) != app {
-			http.Error(w, "The copy of "+app+" kept on "+placeWords(to)+" holds data no backup has, and this move replaces it. Type "+
-				app+" in the confirmation field to go ahead — nothing was started.", http.StatusForbidden)
-			return
-		}
+	confirm := strings.TrimSpace(r.FormValue("confirm"))
+	if slices.ContainsFunc(plan.Unsaved, func(u unsavedCopy) bool { return u.App == app }) && confirm != app {
+		http.Error(w, "The copy of "+app+" kept on "+placeWords(to)+" holds data no backup has, and this move replaces it. Type "+
+			app+" in the confirmation field to go ahead — nothing was started.", http.StatusForbidden)
+		return
+	}
+	// A move can also meet a copy nothing here records (one a cut-off move left at the new
+	// place): it stops then and asks for the app's name, which is typed here for the next run.
+	// Only ever the name of the app being moved: anything else is a slip.
+	switch confirm {
+	case "":
+	case app:
 		args = append(args, "--confirm", app)
+	default:
+		http.Error(w, "The confirmation field takes the name of the app being moved ("+app+"), and only when a move asked for it. "+
+			"Empty it, or type "+app+" — nothing was started.", http.StatusBadRequest)
+		return
 	}
 	if j, ok := s.startJob(w, r, "apps-move", "Move "+app+" to "+placeWords(to), args); ok {
 		writeJobID(w, j)
@@ -453,9 +463,10 @@ const appsTmpl = `{{head "Apps"}}{{shell "apps"}}
     <select class="in" id="mvsnap" name="snapshot"><option value="">A fresh backup taken now</option>{{range .Snapshots}}<option value="{{.ID}}">The snapshot of {{.Label}}</option>{{end}}</select>
     <p class="hint">{{if .SnapErr}}The older snapshots can't be listed: {{.SnapErr}}{{else}}With an older snapshot, what changed since then is not moved. From this server, it is in the backup the move takes first, and in the old copy here only until the next backup. From another server no backup is taken: it stays only in the old copy there.{{end}}</p></div>
   </div>
-  {{if .Unsaved}}<div class="field"><label for="mvconfirm">Confirmation (only needed for the apps named here)</label>
+  <div class="field"><label for="mvconfirm">Confirmation name</label>
     {{range .Unsaved}}<p class="hint" style="margin:0 0 8px">Moving {{.Name}} back to {{.On}} replaces the copy kept there, which holds data no backup has. To go ahead, type <code>{{.App}}</code>.</p>{{end}}
-    <input class="in" id="mvconfirm" name="confirm" autocomplete="off" style="max-width:20em"></div>{{end}}
+    <input class="in" id="mvconfirm" name="confirm" placeholder="(usually empty)" autocomplete="off" style="max-width:20em">
+    <p class="hint">Only if {{if .Unsaved}}an app is named above, or {{end}}an earlier move stopped and asked for <code>--confirm</code> with the app's name: it found a copy of the app at the new place that it would replace. Type that name here and move again.</p></div>
   <button class="btn">Move</button>
 </form>{{else if not (or .RemoteOff .NoToken .NoServers)}}<p class="hint">No app can be moved right now: an app has to be switched on to move.</p>{{end}}
 

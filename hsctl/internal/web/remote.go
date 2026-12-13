@@ -395,6 +395,7 @@ ol.todo{margin:6px 0 0;padding-left:20px}ol.todo li{margin:3px 0}
 {{if and .Busy (not .JobID)}}<div class="note" role="status">Running now: {{.Busy}}</div>{{end}}
 
 {{range .Stray}}<div class="note" role="status"><b>A server hsctl made stands at {{.}} and nothing uses it.</b> It costs money until it's deleted. From the terminal: <code>hsctl infra destroy {{.}}</code></div>{{end}}
+{{if .AddressChanged}}<div class="note" role="alert"><b>The VPS can't be reached from here:</b> {{.AddressChanged}}. Under <b>Settings and keys</b> below, run the setup again: it changes nothing else.</div>{{end}}
 {{if .Unfinished}}<div class="note" role="status"><b>Remote access is not set up yet:</b> the setup of the control plane {{.Where}} never got to the end. Under <b>Settings and keys</b> below, run it again to finish it, or choose another place for the control plane first.{{if .IsVPS}} A server that was already made for it has to be deleted before another place is taken (<code>hsctl infra destroy {{.Settings.VPSProvider}}</code>).{{end}}</div>{{end}}
 {{if .IsSetUp}}
 <section class="panel">

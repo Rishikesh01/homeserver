@@ -562,6 +562,16 @@ func TestElsewhere(t *testing.T) {
 	if len(there) != 1 || there[0] != "the old copy of vaultwarden is kept on nas" || len(here) != 0 {
 		t.Errorf("home again: there %v, here %v", there, here)
 	}
+	// An app that left as an older snapshot has it: its old copy here holds what no backup does,
+	// and an uninstall that deletes the data is told so by name.
+	w = newWorld(t)
+	itest.WriteFile(t, w.repo.Root, paths.AppsState,
+		`{"servers":{"nas":{"host":"nas.example","user":"ops"}},"apps":{"nextcloud":{"on":"nas","previous":"homeserver","unsaved":true}}}`+"\n")
+	there, here = w.svc.Elsewhere()
+	if len(there) != 1 || there[0] != "nextcloud runs on nas" || len(here) != 1 ||
+		!strings.Contains(here[0], "the old copy of nextcloud kept on this server, which holds data NO backup has") {
+		t.Errorf("away, the copy here unsaved: there %v, here %v", there, here)
+	}
 }
 
 // TestUntar: a volume that came from a server is unpacked inside its folder and nowhere else.

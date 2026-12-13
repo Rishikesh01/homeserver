@@ -614,9 +614,10 @@ func TestSnapshotChoice(t *testing.T) {
 			t.Errorf("%s: recorded snapshot %s, want %s", tc.app, got, want)
 		}
 	}
-	// Every move from here takes its own backup first, whichever snapshot it then restores.
-	if w.restic.backups != 3 {
-		t.Errorf("%d backups, want the one taken by hand and one per move", w.restic.backups)
+	// Every move from here takes its own backup first, whichever snapshot it then restores — and
+	// one that restores an older snapshot a second, of the copy the app leaves once it is stopped.
+	if w.restic.backups != 4 {
+		t.Errorf("%d backups, want the one taken by hand, one per move, and one more for the move by snapshot", w.restic.backups)
 	}
 	// And that backup prunes nothing: the retention policy would drop this morning's snapshot for
 	// the one just taken, and it's this morning's the operator asked for.
@@ -683,6 +684,13 @@ func TestMoveFailures(t *testing.T) {
 		{"making the network", "vaultwarden", func(w *world) { w.failOn(serverHost + "/-: network create") }, "the daemon refused", gone},
 		{"creating a volume", "vaultwarden", func(w *world) { w.failOn(serverHost + "/-: volume create") }, "create volume", gone},
 		{"unpacking the data", "vaultwarden", func(w *world) { w.failOn(serverHost + "/-: run") }, "copy restored data", gone},
+		// What arrived is read back and compared with the snapshot's data, file by file.
+		{"a file arrives changed", "vaultwarden", arrives(func(p string) { _ = os.WriteFile(p, []byte("bit rot"), 0600) }, "attachments", "a.txt"),
+			"is NOT the snapshot's: 1 of", gone},
+		{"a file doesn't arrive", "vaultwarden", arrives(func(p string) { _ = os.Remove(p) }, "attachments", "a.txt"),
+			"./attachments/a.txt is missing", gone},
+		{"the database laid over the volume arrives changed", "vaultwarden", arrives(func(p string) { _ = os.WriteFile(p, []byte("torn"), 0600) }, "db.sqlite3"),
+			"./db.sqlite3 differs", gone},
 		{"starting it", "vaultwarden", func(w *world) { w.failOn(serverHost + "/vaultwarden: compose up") }, "the daemon refused", gone},
 		{"it never answers", "vaultwarden", func(w *world) { w.status = http.StatusServiceUnavailable },
 			"didn't answer within", gone},
@@ -723,6 +731,23 @@ func TestMoveFailures(t *testing.T) {
 				t.Error("the extracted copy of the app's data was left behind")
 			}
 		})
+	}
+}
+
+// arrives has a file of Vaultwarden's volume on the server changed (by change, given its path)
+// after it was unpacked there and before hsctl reads the volume back: a copy that went wrong
+// without an error.
+func arrives(change func(path string), file ...string) func(w *world) {
+	return func(w *world) {
+		w.onDocker = func(host, _ string, args []string) {
+			if host != serverHost || !strings.Contains(strings.Join(args, " "), "sha256sum") {
+				return
+			}
+			p := volume(w.machines[serverHost].state, layout.VaultwardenVolume, file...)
+			if _, err := os.Stat(p); err == nil {
+				change(p)
+			}
+		}
 	}
 }
 

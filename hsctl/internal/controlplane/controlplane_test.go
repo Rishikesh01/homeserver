@@ -406,6 +406,27 @@ func TestBundle(t *testing.T) {
 		if err := site.Import(bytes.NewReader(data.Bytes())); err != nil {
 			t.Fatalf("Import: %v\n%s", err, log.String())
 		}
+		// A copy that breaks off half-way must leave what the machine has: it is unpacked beside
+		// the data, and takes its place only when all of it arrived. (The checks below then run on
+		// the data of the whole import above.)
+		if err := site.Import(bytes.NewReader(data.Bytes()[:data.Len()/2])); err == nil {
+			t.Fatal("Import of half a stream went through")
+		}
+		// And without the key the database is encrypted with, the bundle is not rendered with a new
+		// one over it.
+		env := filepath.Join(dir, ".env")
+		if err := os.Rename(env, env+".away"); err != nil {
+			t.Fatal(err)
+		}
+		if err := site.Deploy(options(), false); !errors.Is(err, controlplane.ErrKeyMissing) {
+			t.Errorf("Deploy without the key, over a database = %v, want ErrKeyMissing", err)
+		}
+		if _, err := os.Stat(env); err == nil {
+			t.Error("a new .env was written over a database it has no key for")
+		}
+		if err := os.Rename(env+".away", env); err != nil {
+			t.Fatal(err)
+		}
 		if err := site.Up(); err != nil {
 			t.Fatalf("Up: %v\n%s", err, log.String())
 		}

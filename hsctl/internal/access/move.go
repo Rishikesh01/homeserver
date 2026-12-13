@@ -14,6 +14,7 @@ import (
 	"github.com/Rishikesh01/homeserver/hsctl/internal/infra"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/interrupt"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/layout"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/provider"
 )
 
 // MoveOptions are `hsctl controlplane move`'s choices.
@@ -120,6 +121,13 @@ func (s *Service) Move(o MoveOptions) error {
 		return err
 	}
 	if o.To == config.OnVPS {
+		// A server that already stands there (the old place, to go back to) is used as it was
+		// made: another region or plan would have Terraform make it anew, with all that's on it gone.
+		if prov, err := provider.Load(s.providersDir(), next.VPSProvider); err == nil {
+			if err := s.asMade(prov, next.VPSRegion, next.VPSPlan); err != nil {
+				return err
+			}
+		}
 		// The server the control plane runs on is in use; one the settings merely name isn't.
 		var inUse []string
 		if from == config.OnVPS {
@@ -444,22 +452,33 @@ func (s *Service) relocate(c, next config.Settings, copyData, gone bool, confirm
 	if !watch.Enter(moveFinishing) {
 		return back(interrupt.ErrStopped)
 	}
+	// Two files say where it runs: the settings, and the record of the place just left (the one
+	// that can be returned to, or deleted — after a rollback too). What is being recorded is
+	// written down first, in one write, so a run killed between the two is finished from it.
+	st.Switching = &Switch{From: from, To: to, Rollback: !copyData, At: time.Now().Format(time.RFC3339)}
+	if from == config.OnVPS {
+		st.Switching.FromProvider = c.VPSProvider
+	}
+	if to == config.OnVPS {
+		st.Switching.Provider, st.Switching.Region, st.Switching.Plan = next.VPSProvider, next.VPSRegion, next.VPSPlan
+	}
+	if err := s.saveState(st); err != nil {
+		return back(err)
+	}
+	if s.cutOff != nil && s.cutOff("recorded") {
+		return errCutOff
+	}
 	if err := s.Store.Save(next); err != nil {
 		return err
 	}
 	switched = true
-	// The place just left is the one that can be returned to, or deleted (after a rollback too).
-	st.Previous, st.PreviousProvider, st.MovedAt = from, "", time.Now().Format(time.RFC3339)
-	if from == config.OnVPS {
-		st.PreviousProvider = c.VPSProvider
+	if s.cutOff != nil && s.cutOff("settings") {
+		return errCutOff
 	}
-	if err := s.saveState(st); err != nil {
+	if err := s.settle(dst.Host.Name()); err != nil {
 		return err
 	}
-	if err := s.followState(c, next, !copyData); err != nil {
-		return fmt.Errorf("the control plane runs on %s now, but Terraform's record of NetBird's configuration couldn't follow it: %w\n"+
-			"Once that is fixed, finish with: hsctl controlplane setup", dst.Host.Name(), err)
-	}
+	st = s.LoadState()
 	token = s.token() // a rollback's is the one the database it went back to knows
 	// What is left is finished by a setup, whatever stops it: said with every failure from here.
 	defer func() {
@@ -524,6 +543,77 @@ func (s *Service) relocate(c, next config.Settings, copyData, gone bool, confirm
 	s.say("The old one on %s is stopped, with its data, so this can be undone: hsctl controlplane rollback", oldName)
 	s.say("Once you're sure, delete it: hsctl controlplane remove-old%s", map[bool]string{true: " (the VPS keeps costing money until then)"}[from == config.OnVPS])
 	return nil
+}
+
+// SwitchPending reports whether a record of a move is half-written: by a move that is running
+// right now, or by one that was killed.
+func (s *Service) SwitchPending() bool { return s.LoadState().Switching != nil }
+
+// errCutOff stands in for a run killed at a point a test names (Service.cutOff).
+var errCutOff = errors.New("cut off")
+
+// FinishSwitch finishes the record of a move or rollback that was killed while it wrote down where the
+// control plane runs: the settings name the new place, the place left is kept as the old copy,
+// and Terraform's record of NetBird's configuration follows. The control plane itself had been
+// started and checked at the new place before any of this was written. Nothing to do, and nothing
+// said, the rest of the time.
+//
+// It writes the settings, the state and Terraform's state files: only ever under the operation
+// lock, which the move that writes the same record holds while it runs.
+func (s *Service) FinishSwitch() error {
+	sw := s.LoadState().Switching
+	if sw == nil {
+		return nil
+	}
+	c := s.settings()
+	c.ControlPlane = sw.To
+	if sw.To == config.OnVPS {
+		c.VPSProvider = sw.Provider
+	}
+	where := placeWords(c)
+	if err := s.settle(where); err != nil {
+		return fmt.Errorf("a move of the control plane was cut off while it was being recorded, and the record can't be finished: %w\n"+
+			"It runs on %s. Run this again as root: sudo hsctl controlplane setup", err, where)
+	}
+	fmt.Fprintf(s.Err, "A move of the control plane was cut off while it was being recorded. The record is finished now: it runs on %s, "+
+		"and the copy at the place it left is kept. What may be left to do (its public DNS record, NetBird's configuration, Caddy's route) "+
+		"is finished by: hsctl controlplane setup\n", where)
+	return nil
+}
+
+// settle writes what State.Switching describes into the settings and the state, and clears it.
+// Run again after it broke off, it finishes or does nothing.
+func (s *Service) settle(where string) error {
+	st := s.LoadState()
+	sw := st.Switching
+	if sw == nil {
+		return nil
+	}
+	c := s.settings()
+	from := c
+	from.ControlPlane = sw.From
+	if sw.From == config.OnVPS {
+		from.VPSProvider = sw.FromProvider
+	}
+	next := c
+	next.ControlPlane = sw.To
+	if sw.To == config.OnVPS {
+		next.VPSProvider, next.VPSRegion, next.VPSPlan = sw.Provider, sw.Region, sw.Plan
+	}
+	if err := s.Store.Save(next); err != nil {
+		return err
+	}
+	st.Previous, st.PreviousProvider, st.MovedAt = sw.From, sw.FromProvider, sw.At
+	st.Switching = nil
+	if err := s.followState(from, next, sw.Rollback); err != nil {
+		// The place is recorded all the same: only Terraform's record is behind.
+		if serr := s.saveState(st); serr != nil {
+			return serr
+		}
+		return fmt.Errorf("the control plane runs on %s now, but Terraform's record of NetBird's configuration couldn't follow it: %w\n"+
+			"Once that is fixed, finish with: hsctl controlplane setup", where, err)
+	}
+	return s.saveState(st)
 }
 
 // OldName is what the operator types to delete the control plane's previous place: the server's

@@ -91,11 +91,14 @@ func rootCmd(a *app) *cobra.Command {
 			data, _ := c.Flags().GetBool("data")
 			all, _ := c.Flags().GetBool("all")
 			yes, _ := c.Flags().GetBool("yes")
-			return a.install.Uninstall(data, all, yes)
+			leave, _ := c.Flags().GetBool("leave-apps-elsewhere")
+			return a.install.Uninstall(data, all, yes, leave)
 		})}
 	uninstall.Flags().Bool("data", false, "also delete the app data volumes (asks to type DESTROY)")
 	uninstall.Flags().Bool("all", false, "delete the app data volumes AND the backups (asks to type DESTROY)")
 	uninstall.Flags().Bool("yes", false, "skip the confirmation — only for the default, data-keeping tier")
+	uninstall.Flags().Bool("leave-apps-elsewhere", false,
+		"uninstall although apps are on other servers, leaving them there — needed when nobody is at a terminal to confirm it")
 
 	root.AddCommand(a.setupCmd(), up, down, restart, status, getca, install, a.uiCmd(), updates, imgs, uninstall,
 		a.appsCmd(), a.serverCmd(), a.backupCmd(), a.secretsCmd(), a.vpnCmd(), a.controlplaneCmd(), a.infraCmd())

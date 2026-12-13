@@ -79,6 +79,11 @@ type Service struct {
 	// (relocate.Service.Pull). nil: nothing is fetched, and such an app is backed up as the copy
 	// it left on this box.
 	Fetch func(app, staging string) error
+	// FetchControlPlane copies the data of a control plane that runs on a VPS into dir, and
+	// returns where that is ("" when there is nothing to fetch: it runs on this box, or there is
+	// none of the operator's own). An error that says the copy came whole all the same
+	// (CopiedAnyway) is a problem to report, not a failed fetch. nil: nothing is fetched.
+	FetchControlPlane func(dir string) (where string, err error)
 
 	Out, Err io.Writer
 }

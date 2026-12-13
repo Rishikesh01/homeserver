@@ -19,12 +19,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/config"
@@ -115,6 +117,22 @@ type Service struct {
 	// JoinWait is how long a machine gets to come up on the VPN; Settle how long DNS and
 	// certificates get.
 	JoinWait, Settle time.Duration
+
+	// Saved extracts the copy of the control plane that a snapshot holds and returns the folder it
+	// is in, when it was fetched, and what deletes the extraction (backup.Service.ExtractControlPlane).
+	Saved func(snapshot string) (dir, fetched string, cleanup func(), err error)
+	// restoring: a restore has just put the data back (Restore). savedToken is the token hsctl
+	// had when that copy was taken, "" when the copy doesn't say.
+	restoring  bool
+	savedToken string
+	// cutOff, in a test, ends a move at the point it names as a kill would: nothing after it runs.
+	cutOff   func(point string) bool
+	addrMu   sync.Mutex
+	addrAt   time.Time
+	addrSaid string
+	// sshWait is how long a connection to the VPS is waited for; 0 is the five minutes a server
+	// that was just made needs.
+	sshWait time.Duration
 
 	// onInterrupt has a function run when the process is told to stop, until the function it
 	// returns is called (interrupt.On).
@@ -627,6 +645,24 @@ type State struct {
 	// start a control plane afresh that no longer accepts hsctl's token. An install from before
 	// this was recorded has it unset, and counts as finished.
 	Unfinished bool `json:"unfinished,omitempty"`
+
+	// Switching is set for the moment a move or a rollback records the control plane's new place:
+	// the settings and this file are two files, and a run killed between them is finished from
+	// this (FinishSwitch). Unset the rest of the time.
+	Switching *Switch `json:"switching,omitempty"`
+}
+
+// Switch is a change of the control plane's place that was being recorded: it runs at To already
+// (started and checked there), and is stopped at From, where its old copy is kept.
+type Switch struct {
+	From         string `json:"from"`
+	FromProvider string `json:"from_provider,omitempty"`
+	To           string `json:"to"`
+	Provider     string `json:"provider,omitempty"`
+	Region       string `json:"region,omitempty"`
+	Plan         string `json:"plan,omitempty"`
+	Rollback     bool   `json:"rollback,omitempty"` // the place gone back to keeps its own data
+	At           string `json:"at"`
 }
 
 // Server is one VPS: where it is, and what it was made with.
@@ -636,6 +672,9 @@ type Server struct {
 	Name   string `json:"name,omitempty"` // its name at the provider: what the operator types to delete it
 	Region string `json:"region,omitempty"`
 	Plan   string `json:"plan,omitempty"`
+	// SSHFrom is this line's public address as the server's firewall was last told it: the one
+	// address the server accepts SSH from. "" on a server made before this was recorded.
+	SSHFrom string `json:"ssh_from,omitempty"`
 }
 
 // Old is the VPS the control plane left at the last move; the zero Server when it left this box.
@@ -726,6 +765,72 @@ const VPSName = "homeserver-netbird"
 // sshUser is the login to use when a provider's Terraform doesn't say (Debian's cloud images).
 const sshUser = "admin"
 
+// addressChangedLately is AddressChanged for a page that is drawn often: this line's address is
+// asked for at most once in ten minutes.
+func (s *Service) addressChangedLately() string {
+	s.addrMu.Lock()
+	defer s.addrMu.Unlock()
+	if s.addrAt.IsZero() || time.Since(s.addrAt) > 10*time.Minute {
+		s.addrSaid, s.addrAt = s.AddressChanged(), time.Now()
+	}
+	return s.addrSaid
+}
+
+// Logins are the VPSs hsctl made and logs in to over SSH: the control plane's, and the one it left
+// at its last move while that is kept.
+func (s *Service) Logins() []remote.Target {
+	st := s.LoadState()
+	var out []remote.Target
+	for _, id := range slices.Sorted(maps.Keys(st.Servers)) {
+		srv := st.Servers[id]
+		if srv.IP == "" {
+			continue
+		}
+		user := srv.User
+		if user == "" {
+			user = sshUser
+		}
+		out = append(out, remote.Target{Name: "the VPS at " + srv.IP, Addr: net.JoinHostPort(srv.IP, "22"), User: user})
+	}
+	return out
+}
+
+// hardenSSH is run on the VPS at every connection: its sshd takes keys and nothing else, whatever
+// the image's default is (the first-boot script sets the same; this reaches a server made before
+// it did). Only written once, checked by sshd itself before it is put in force, and removed again
+// when sshd doesn't accept it.
+const hardenSSH = `f=/etc/ssh/sshd_config.d/00-homeserver.conf
+[ -d /etc/ssh/sshd_config.d ] && [ ! -f "$f" ] || exit 0
+as=; [ "$(id -u)" = 0 ] || as="sudo -n"
+printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitEmptyPasswords no\n' | $as tee "$f" >/dev/null || exit 1
+if $as sshd -t; then $as systemctl reload ssh 2>/dev/null || $as systemctl reload sshd; else $as rm -f "$f"; exit 1; fi`
+
+// AddressChanged says, in words for the operator, that this line's public address is no longer
+// the one the VPS's firewall accepts SSH from — the usual reason hsctl can't reach a VPS that is
+// up, on a line whose address the provider changes. "" when it is the same, when there is no VPS,
+// or when either address can't be told.
+func (s *Service) AddressChanged() string {
+	c := s.settings()
+	st := s.LoadState()
+	var srv Server
+	switch {
+	case c.ControlPlane == config.OnVPS:
+		srv = st.Servers[c.VPSProvider]
+	default:
+		srv = st.Old()
+	}
+	if srv.IP == "" || srv.SSHFrom == "" {
+		return ""
+	}
+	now, err := s.PublicIP()
+	if err != nil || now == srv.SSHFrom {
+		return ""
+	}
+	return fmt.Sprintf("This line's public address changed from %s to %s, and the VPS at %s only accepts SSH from the old one. "+
+		"Until its firewall is told the new one, hsctl can't reach it and its control plane is not backed up. "+
+		"Bring the firewall up to date: hsctl controlplane setup", srv.SSHFrom, now, srv.IP)
+}
+
 func (s *Service) keys() remote.Keys { return Keys(s.Repo) }
 
 // Keys is where hsctl keeps its SSH identity and the pinned host keys of the servers it reaches:
@@ -749,10 +854,17 @@ func (s *Service) connectVPS(ip, user string) (remote.Host, func(), error) {
 	h := &remote.SSH{Addr: net.JoinHostPort(ip, "22"), User: user, Base: "homeserver", Keys: s.keys()}
 	// A server that was just made takes minutes to answer; one that doesn't answer at all is
 	// waited for as long. Said, so the wait isn't a silent one.
-	s.say("reaching the server at %s over SSH (this waits up to 5 minutes for it to answer)…", ip)
-	if err := h.Connect(5 * time.Minute); err != nil {
+	wait := s.sshWait
+	if wait == 0 {
+		wait = 5 * time.Minute
+		s.say("reaching the server at %s over SSH (this waits up to 5 minutes for it to answer)…", ip)
+	}
+	if err := h.Connect(wait); err != nil {
 		// The server's firewall lets SSH in from this line's public address only, as it was when
 		// hsctl last told it.
+		if moved := s.AddressChanged(); moved != "" {
+			return nil, nil, fmt.Errorf("%w\n%s", err, moved)
+		}
 		return nil, nil, fmt.Errorf("%w\n(the server only accepts SSH from this line's public address as it was when hsctl last "+
 			"told its firewall. If your internet provider has changed that address since, bring the firewall up to date: hsctl controlplane setup)", err)
 	}
@@ -760,6 +872,23 @@ func (s *Service) connectVPS(ip, user string) (remote.Host, func(), error) {
 	if out, err := h.Output("cloud-init status --wait >/dev/null 2>&1; docker compose version"); err != nil {
 		h.Close()
 		return nil, nil, fmt.Errorf("the server at %s has no Docker (its first-boot setup failed?): %w\n%s", ip, err, out)
+	}
+	// The first-boot setup may put the login into the docker group as its last step (AWS's
+	// launch.sh): a connection that was open by then never gets the group, and every docker call
+	// over it is refused on the socket. A new login has it.
+	if _, err := h.Output("docker info >/dev/null 2>&1"); err != nil {
+		h.Close()
+		if err := h.Connect(time.Minute); err != nil {
+			return nil, nil, fmt.Errorf("logging in to the server at %s again, once its first-boot setup was through: %w", ip, err)
+		}
+		if out, err := h.Output("docker info 2>&1 >/dev/null"); err != nil {
+			h.Close()
+			return nil, nil, fmt.Errorf("%s can't use Docker on the server at %s (its first-boot setup failed?): %w\n%s", user, ip, err, strings.TrimSpace(out))
+		}
+	}
+	if out, err := h.Output(hardenSSH); err != nil {
+		fmt.Fprintf(s.Err, "warning: the server at %s couldn't be set to accept SSH keys only (%v %s). It keeps its image's setting\n",
+			ip, err, strings.TrimSpace(out))
 	}
 	return h, h.Close, nil
 }

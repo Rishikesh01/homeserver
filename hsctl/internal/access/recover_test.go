@@ -17,6 +17,7 @@ import (
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/access"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/config"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/controlplane"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/envfile"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/infra"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/interrupt"
@@ -48,9 +49,23 @@ func TestUnfinishedSetupOnThisServerCanGoToAVPS(t *testing.T) {
 		t.Errorf("the refused move did something: %+v, was %+v", got, before)
 	}
 
-	start := len(w.log)
+	// What the unfinished setup left here is only deleted once the operator said so: that nothing
+	// has joined it is hsctl's record, not something it can check. Until then nothing is changed.
+	w.dataAt["home"] = "the database of the setup that never finished"
 	w.dnsIP, w.certErr = vpsIP, nil
-	if err := s.Setup(selfHosted("vps")); err != nil {
+	before = snapshot(s, w)
+	var ce *infra.ConfirmError
+	if err := s.Setup(selfHosted("vps")); !errors.As(err, &ce) || ce.Want != access.AfreshWord ||
+		!strings.Contains(err.Error(), "every device, user and key") || !strings.Contains(err.Error(), "hsctl infra token netbird") {
+		t.Fatalf("Setup on a VPS over an unfinished one here, unconfirmed = %v, want the deletion asked for and the way to a token said", err)
+	}
+	if got := snapshot(s, w); got.settings != before.settings || got.state != before.state || w.dataAt["home"] == "" || w.Applied("aws") {
+		t.Errorf("the unconfirmed setup did something: %+v, was %+v (data here %q)", got, before, w.dataAt["home"])
+	}
+	start := len(w.log)
+	o := selfHosted("vps")
+	o.Confirm = access.AfreshWord
+	if err := s.Setup(o); err != nil {
 		t.Fatalf("Setup on a VPS after the unfinished one here = %v\n%s", err, strings.Join(w.logSince(start), "\n"))
 	}
 	log := w.logSince(start)
@@ -175,8 +190,10 @@ func TestOwnerLoginIsKept(t *testing.T) {
 }
 
 // TestRefusedTokenOnAnUnfinishedSetup: the token a setup starts with lasts a day. A setup taken up
-// again after it ran out starts the control plane afresh — nothing has joined it — instead of
-// failing on every call.
+// again after it ran out starts the control plane afresh instead of failing on every call — but
+// only once the operator typed the word for it. The control plane was up and its owner's login
+// printed: devices may have signed in, which hsctl can't check without a token, so the database is
+// never deleted on its own record that the setup didn't finish.
 func TestRefusedTokenOnAnUnfinishedSetup(t *testing.T) {
 	s, w, _ := setup(t)
 	w.wipeOwner = true
@@ -188,10 +205,33 @@ func TestRefusedTokenOnAnUnfinishedSetup(t *testing.T) {
 		t.Fatalf("the setup call's token wasn't kept: %v", infraEnv(t, s.Repo))
 	}
 	first, _ := envfile.Read(s.Repo.Path(paths.NetBirdOwner))
+	// Meanwhile people signed in from outside, with the owner's login the setup printed.
+	w.dataAt["home"] = "the database, with a phone and a laptop on it"
 	w.badToken, w.certErr = setupPAT, nil // a day later
 	start := len(w.log)
-	if err := s.Setup(access.SetupOptions{}); err != nil {
-		t.Fatalf("the setup taken up again after its token ran out = %v\n%s", err, strings.Join(w.logSince(start), "\n"))
+	var ce *infra.ConfirmError
+	err := s.Setup(access.SetupOptions{})
+	if !errors.As(err, &ce) || ce.Want != access.AfreshWord {
+		t.Fatalf("the setup taken up again after its token ran out, unconfirmed = %v, want the deletion asked for", err)
+	}
+	for _, want := range []string{"every device, user and key", "on this server", "If devices HAVE joined", "hsctl secrets show", "hsctl infra token netbird"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the question doesn't say %q:\n%v", want, err)
+		}
+	}
+	if log := w.logSince(start); w.dataAt["home"] == "" || slices.ContainsFunc(log, func(l string) bool { return strings.Contains(l, "compose down") }) {
+		t.Fatalf("the control plane's data was deleted without the operator's word:\n%s", strings.Join(log, "\n"))
+	}
+	if env, _ := envfile.Read(s.Repo.Path("controlplane", ".env")); env["NB_SETUP_PAT_ENABLED"] != "false" {
+		t.Errorf("the setup call's token was left switched on by the question: %v", env["NB_SETUP_PAT_ENABLED"])
+	}
+	if again, _ := envfile.Read(s.Repo.Path(paths.NetBirdOwner)); again["NB_OWNER_PASSWORD"] != first["NB_OWNER_PASSWORD"] || !s.LoadState().Unfinished {
+		t.Error("the question changed the owner's stored login, or what is recorded of the setup")
+	}
+
+	start = len(w.log)
+	if err := s.Setup(access.SetupOptions{Confirm: access.AfreshWord}); err != nil {
+		t.Fatalf("the setup taken up again after its token ran out, confirmed = %v\n%s", err, strings.Join(w.logSince(start), "\n"))
 	}
 	log := w.logSince(start)
 	var setups int
@@ -636,5 +676,186 @@ func TestUnfinishedSetupWithAppsAway(t *testing.T) {
 	// Where it was, the setup goes through.
 	if err := s.Setup(access.SetupOptions{}); err != nil || s.LoadState().Unfinished {
 		t.Fatalf("Setup at the same place = %v (state %+v)", err, s.LoadState())
+	}
+}
+
+// storeKey is the database's encryption key in a bundle's .env.
+func storeKey(env string) string {
+	for _, l := range strings.Split(env, "\n") {
+		if v, ok := strings.CutPrefix(l, "NB_STORE_ENCRYPTION_KEY="); ok {
+			return v
+		}
+	}
+	return ""
+}
+
+// TestSetupAfterAnUninstallKeepsTheControlPlane: `hsctl uninstall` deletes the settings and every
+// .env — the one with the database's encryption key and the one with hsctl's token — and keeps
+// infra/state/, so the VPS is still known, and still runs. A setup after that must neither give
+// the server a new key (the database there could never be read again) nor take the control plane
+// for one whose setup never finished and delete it: it stops and says where the key is.
+func TestSetupAfterAnUninstallKeepsTheControlPlane(t *testing.T) {
+	s, w, store := setup(t)
+	w.wipeOwner = true
+	w.dnsIP = vpsIP
+	if err := s.Setup(selfHosted("vps")); err != nil {
+		t.Fatal(err)
+	}
+	w.dataAt["vps"] = "the database, with every device of the family"
+	bundle := w.pushed["vps/controlplane"][".env"]
+	key := storeKey(bundle)
+	if key == "" {
+		t.Fatal("the bundle on the VPS has no encryption key")
+	}
+	// sudo hsctl uninstall, then the stack set up again and the Cloudflare token entered again.
+	for _, f := range []string{"setup.conf", "controlplane/.env", "infra/.env", "netbird-client/.env", "caddy/.env"} {
+		if err := os.Remove(s.Repo.Path(f)); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	itest.WriteFile(t, s.Repo.Root, "caddy/.env", "SERVER_IP=10.0.0.5\nACME_EMAIL=you@example.com\n")
+	if err := s.SetToken(access.Cloudflare, cfToken); err != nil {
+		t.Fatal(err)
+	}
+
+	start := len(w.log)
+	untouched := func(when string) {
+		t.Helper()
+		log := strings.Join(w.logSince(start), "\n")
+		if storeKey(w.pushed["vps/controlplane"][".env"]) != key {
+			t.Errorf("%s: the VPS was given another encryption key", when)
+		}
+		if w.dataAt["vps"] == "" || strings.Contains(log, "compose down") {
+			t.Errorf("%s: the control plane's data on the VPS was deleted:\n%s", when, log)
+		}
+		if s.LoadState().Unfinished {
+			t.Errorf("%s: a control plane that was set up to the end is recorded as unfinished", when)
+		}
+	}
+	err := s.Setup(selfHosted("vps"))
+	if !errors.Is(err, controlplane.ErrKeyMissing) || !strings.Contains(err.Error(), "from a backup") || !strings.Contains(err.Error(), "copy it from the server") {
+		t.Fatalf("Setup without the key, over a control plane that runs = %v, want it to stop and say where the key is\n%s",
+			err, strings.Join(w.logSince(start), "\n"))
+	}
+	untouched("without the key")
+	if fileExists(s.Repo.Path("controlplane", ".env")) {
+		t.Error("a new key was made on this server")
+	}
+
+	// With the key back (from a backup, or the server), the control plane is one hsctl has no
+	// token for: the way to a token is said, and still nothing is deleted.
+	itest.WriteFile(t, s.Repo.Root, "controlplane/.env", bundle)
+	err = s.Setup(selfHosted("vps"))
+	if err == nil || !strings.Contains(err.Error(), "already has an owner") || !strings.Contains(err.Error(), "hsctl infra token netbird") {
+		t.Fatalf("Setup with the key back and no token = %v, want the way to a token", err)
+	}
+	untouched("with the key back")
+	if c := store.Load(); c.ControlPlane != "vps" {
+		t.Errorf("settings = %+v", c)
+	}
+}
+
+// TestServerIsNotReplacedUnderAnApp: a plan that makes the server anew takes everything on it
+// along. While an app runs there, or left its old copy there, it isn't carried out — whatever the
+// operator typed.
+func TestServerIsNotReplacedUnderAnApp(t *testing.T) {
+	s, w, _ := setup(t)
+	w.dnsIP = vpsIP
+	if err := s.Setup(selfHosted("vps")); err != nil {
+		t.Fatal(err)
+	}
+	var asked []string
+	s.ServerBusy = func(ip string) error {
+		asked = append(asked, ip)
+		return errors.New("the server at " + ip + " still holds an app: vaultwarden runs there")
+	}
+	replace := func() {
+		w.losses["aws"] = []infra.Change{{Address: "aws_lightsail_instance.control_plane", Type: "aws_lightsail_instance",
+			Action: infra.Replace, Before: map[string]any{"name": access.VPSName}, After: map[string]any{"name": access.VPSName}}}
+	}
+	for _, run := range []struct {
+		name string
+		do   func() error
+	}{
+		{"a setup", func() error { return s.Setup(access.SetupOptions{Confirm: access.VPSName}) }},
+		{"starting the control plane", s.Start},
+		{"a move off the server", func() error { return s.Move(access.MoveOptions{To: "homeserver", Confirm: access.VPSName}) }},
+	} {
+		replace()
+		asked = nil
+		start := len(w.log)
+		err := run.do()
+		if err == nil || !strings.Contains(err.Error(), "vaultwarden runs there") || !strings.Contains(err.Error(), "replace or delete the server") {
+			t.Errorf("%s whose plan replaces a server that holds an app = %v", run.name, err)
+		}
+		if !slices.Equal(asked, []string{vpsIP}) {
+			t.Errorf("%s: asked whether a server holds an app: %v, want %s once", run.name, asked, vpsIP)
+		}
+		if log := w.logSince(start); slices.Contains(log, "apply aws") || slices.ContainsFunc(log, func(l string) bool { return strings.Contains(l, "compose") }) {
+			t.Errorf("%s went on:\n%s", run.name, strings.Join(log, "\n"))
+		}
+	}
+	// With nothing on the server, it is the operator's to confirm, as before.
+	s.ServerBusy = func(string) error { return nil }
+	replace()
+	var ce *infra.ConfirmError
+	if err := s.Setup(access.SetupOptions{}); !errors.As(err, &ce) || ce.Want != access.VPSName {
+		t.Errorf("Setup whose plan replaces an empty server = %v, want its name asked for", err)
+	}
+}
+
+// TestRegionAndPlanOfAStandingServerStay: a server's region or plan isn't a setting to change —
+// Terraform would make the server anew, or a second one beside it. A setup and a move refuse,
+// before anything is saved or planned, and say the way that works.
+func TestRegionAndPlanOfAStandingServerStay(t *testing.T) {
+	s, w, store := setup(t)
+	w.dnsIP = vpsIP
+	if err := s.Setup(selfHosted("vps")); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name string
+		o    access.SetupOptions
+		want string
+	}{
+		{"another region", access.SetupOptions{Region: "eu-west-1"}, "region eu-west-1 (the server is in eu-central-1)"},
+		{"another plan", access.SetupOptions{Plan: "medium_3_0"}, "plan medium_3_0 (the server is on small_3_0)"},
+	} {
+		before := snapshot(s, w)
+		err := s.Setup(c.o)
+		if err == nil || !strings.Contains(err.Error(), c.want) || !strings.Contains(err.Error(), "hsctl controlplane move --to homeserver") ||
+			!strings.Contains(err.Error(), "hsctl controlplane remove-old") {
+			t.Errorf("Setup with %s = %v", c.name, err)
+		}
+		if got := snapshot(s, w); got != before {
+			t.Errorf("Setup with %s did something: %+v, was %+v", c.name, got, before)
+		}
+	}
+	if c := store.Load(); c.VPSRegion != "eu-central-1" || c.VPSPlan != "" {
+		t.Errorf("the refused choices were saved: %+v", c)
+	}
+	// The plan the server has, named (the dashboard's form always names one), is no change.
+	if err := s.Setup(access.SetupOptions{Region: "eu-central-1", Plan: "small_3_0"}); err != nil {
+		t.Errorf("Setup naming the region and plan the server has = %v", err)
+	}
+
+	// The same for a move back onto the old server, which is used as it was made.
+	w.dataAt["vps"] = "the database, key and certificate"
+	w.dnsIP = homeIP
+	if err := s.Move(access.MoveOptions{To: "homeserver"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range []access.MoveOptions{{To: "vps", Plan: "medium_3_0"}, {To: "vps", Region: "eu-west-1"}} {
+		before := snapshot(s, w)
+		if err := s.Move(o); err == nil || !strings.Contains(err.Error(), "isn't changed in one step") {
+			t.Errorf("Move back with %+v = %v", o, err)
+		}
+		if got := snapshot(s, w); got != before {
+			t.Errorf("the refused move did something: %+v, was %+v", got, before)
+		}
+	}
+	w.dnsIP = vpsIP
+	if err := s.Move(access.MoveOptions{To: "vps"}); err != nil {
+		t.Errorf("Move back onto the old server as it was made = %v", err)
 	}
 }

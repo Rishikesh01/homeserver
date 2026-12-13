@@ -379,6 +379,8 @@ func TestAppsMoveForms(t *testing.T) {
 			{"move: to where it runs", move, url.Values{"app": {"imagetools"}, "to": {"homeserver"}}, 400, "imagetools can't be moved to this server"},
 			{"move: an app that is switched off", move, url.Values{"app": {"stirling"}, "to": {"nas"}}, 400, "stirling can't be moved to nas"},
 			{"move: past the old copy that is kept", move, url.Values{"app": {"vaultwarden"}, "to": {"box2"}}, 400, "vaultwarden can't be moved to box2"},
+			{"move: another app's name to confirm", move, url.Values{"app": {"imagetools"}, "to": {"nas"}, "confirm": {"vaultwarden"}}, 400, "takes the name of the app being moved (imagetools)"},
+			{"move: a flag to confirm", move, url.Values{"app": {"imagetools"}, "to": {"nas"}, "confirm": {"imagetools --source-gone"}}, 400, "nothing was started"},
 			{"move: a snapshot that is a flag", move, url.Values{"app": {"imagetools"}, "to": {"nas"}, "snapshot": {"--latest"}}, 400, "snapshot ID"},
 			{"move: the snapshot called latest", move, url.Values{"app": {"imagetools"}, "to": {"nas"}, "snapshot": {"latest"}}, 400, "snapshot ID"},
 			{"move: a snapshot of two words", move, url.Values{"app": {"imagetools"}, "to": {"nas"}, "snapshot": {"a1a1a1a1 --source-gone"}}, 400, "snapshot ID"},
@@ -477,8 +479,10 @@ func TestAppsMoveForms(t *testing.T) {
 				"apps-move", "Move imagetools to vps", []string{"apps", "move", "imagetools", "--to", "vps"}},
 			{"move with an older snapshot", "/admin/apps/move", url.Values{"app": {"imagetools"}, "to": {"box2"}, "snapshot": {" " + snap + "\n"}},
 				"apps-move", "Move imagetools to box2", []string{"apps", "move", "imagetools", "--to", "box2", "--snapshot", snap}},
-			{"move back home", "/admin/apps/move", url.Values{"app": {"vaultwarden"}, "to": {"homeserver"}, "confirm": {"x"}, "latest": {"1"}, "source-gone": {"1"}},
+			{"move back home", "/admin/apps/move", url.Values{"app": {"vaultwarden"}, "to": {"homeserver"}, "latest": {"1"}, "source-gone": {"1"}},
 				"apps-move", "Move vaultwarden to this server", []string{"apps", "move", "vaultwarden", "--to", "homeserver"}},
+			{"move again after a run asked for the app's name", "/admin/apps/move", url.Values{"app": {"imagetools"}, "to": {"nas"}, "confirm": {" imagetools\n"}},
+				"apps-move", "Move imagetools to nas", []string{"apps", "move", "imagetools", "--to", "nas", "--confirm", "imagetools"}},
 			{"move back to the old copy on a machine, from a snapshot", "/admin/apps/move", url.Values{"app": {"it-tools"}, "to": {"nas"}, "snapshot": {"a1a1a1a1"}},
 				"apps-move", "Move it-tools to nas", []string{"apps", "move", "it-tools", "--to", "nas", "--snapshot", "a1a1a1a1"}},
 			{"delete an old copy: the word as hsctl has it, however it was typed", "/admin/apps/remove-old", url.Values{"app": {"vaultwarden"}, "confirm": {"  bin-vaultwarden\n"}, "unreachable": {"1"}},
@@ -676,7 +680,7 @@ func TestAppsMoveOverUnsavedCopy(t *testing.T) {
 		apps: map[string]relocate.Placement{"it-tools": {On: "homeserver", Previous: "nas", Unsaved: true}}}
 
 	_, page := d.get("/admin/apps")
-	for _, want := range []string{"holds what was written to the app there", `name="confirm" autocomplete="off" style`, "To go ahead, type <code>it-tools</code>"} {
+	for _, want := range []string{"holds what was written to the app there", `name="confirm" placeholder="(usually empty)" autocomplete="off" style`, "To go ahead, type <code>it-tools</code>"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("the page lacks %q:\n%s", want, oldPanel.FindString(page)+movePanel.FindString(page))
 		}
@@ -696,9 +700,12 @@ func TestAppsMoveOverUnsavedCopy(t *testing.T) {
 	if want := []string{"apps", "move", "it-tools", "--to", "nas", "--confirm", "it-tools"}; len(jr.started) != 1 || !slices.Equal(jr.started[0].args, want) {
 		t.Errorf("started %+v, want %v", jr.started, want)
 	}
-	// Another app's move asks for nothing, and passes nothing typed on.
+	// Another app's move asks for nothing, and takes no name but its own.
 	jr.started = nil
-	if resp, body := d.post("/admin/apps/move", url.Values{"app": {"imagetools"}, "to": {"nas"}, "confirm": {"anything"}}); resp.StatusCode != 200 {
+	if resp, body := d.post("/admin/apps/move", url.Values{"app": {"imagetools"}, "to": {"nas"}, "confirm": {"it-tools"}}); resp.StatusCode != 400 || len(jr.started) != 0 {
+		t.Fatalf("another app's move with this app's name typed: %d %q, started %+v", resp.StatusCode, body, jr.started)
+	}
+	if resp, body := d.post("/admin/apps/move", url.Values{"app": {"imagetools"}, "to": {"nas"}}); resp.StatusCode != 200 {
 		t.Fatalf("another app's move: %d %q", resp.StatusCode, body)
 	}
 	if want := []string{"apps", "move", "imagetools", "--to", "nas"}; len(jr.started) != 1 || !slices.Equal(jr.started[0].args, want) {

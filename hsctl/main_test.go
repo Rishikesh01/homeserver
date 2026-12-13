@@ -11,6 +11,8 @@ import (
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/envfile"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/itest"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/oplock"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/paths"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/provider"
 )
 
@@ -32,6 +34,7 @@ func TestCLI(t *testing.T) {
 		{"infra commands", "", []string{"infra", "--help"}, false, "token"},
 		{"a move to nowhere", "", []string{"controlplane", "move", "--to", "cloud"}, true, "homeserver or vps"},
 		{"backup commands", "", []string{"backup", "--help"}, false, "replicate   Copy all snapshots"},
+		{"uninstalling with apps on other servers", "", []string{"uninstall", "--help"}, false, "--leave-apps-elsewhere"},
 		{"outside a checkout", t.TempDir(), []string{"status"}, true, "not in the homeserver repo"},
 		{"a bool flag's value after a space", "", []string{"setup", "--vw-signups", "false"}, true, "give a true/false flag its value with '='"},
 		{"a stray argument", "", []string{"setup", "extra"}, true, `unexpected argument "extra"`},
@@ -59,6 +62,60 @@ func TestCLI(t *testing.T) {
 				t.Errorf("hsctl %s: %v\n%s", strings.Join(tc.args, " "), err, out)
 			}
 		})
+	}
+}
+
+// TestBackupRunRecordsARefusal runs the real `hsctl backup run`, as the nightly timer does, on a
+// checkout whose records of what is outside this box can't be read. Every refused run is recorded
+// (backups/.last-run, which the dashboard shows and the notification goes out for) — a record of
+// the moved apps that can't be read included: which apps are away decides what the backup holds.
+// Remote access's own record is no reason not to back up at all.
+func TestBackupRunRecordsARefusal(t *testing.T) {
+	bin := itest.Hsctl(t)
+	cases := []struct {
+		name, file, content string
+		wantRecorded        string // what the recorded error says
+	}{
+		{"nothing wrong with the records", "", "", ""},
+		{"the moved apps' record can't be read", paths.AppsState, `{"apps": {"nextcloud": {"on": "na`, "apps.json, the record of which apps were moved to another server, can't be read"},
+		{"remote access's record can't be read", "infra/state/access.json", `{"names": [`, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := itest.Repo(t)
+			if tc.file != "" {
+				itest.WriteFile(t, repo.Root, tc.file, tc.content)
+			}
+			cmd := exec.Command(bin, "backup", "run")
+			cmd.Dir = repo.Root
+			cmd.Env = append(cmd.Environ(), "HOMESERVER_DIR=")
+			out, err := cmd.CombinedOutput()
+			// No run succeeds here: there are no backup settings (and, off the harness, no root).
+			if err == nil {
+				t.Fatalf("backup run succeeded in a checkout without backup settings:\n%s", out)
+			}
+			recorded := itest.ReadFile(repo.Path(paths.LastRun))
+			if !strings.Contains(recorded, `"ok":false`) || !strings.Contains(recorded, tc.wantRecorded) {
+				t.Errorf("the refused run isn't recorded as %q: .last-run is %q\n%s", tc.wantRecorded, recorded, out)
+			}
+			// The backup got as far as it gets without that record: what stopped it is something else.
+			if strings.Contains(recorded, "access.json") || (tc.wantRecorded == "" && strings.Contains(recorded, "apps.json")) {
+				t.Errorf("the backup was refused over a record it doesn't need: %q", recorded)
+			}
+		})
+	}
+	// Every other command still waits for both records.
+	for _, rel := range []string{paths.AppsState, "infra/state/access.json"} {
+		repo := itest.Repo(t)
+		itest.WriteFile(t, repo.Root, rel, "{")
+		for _, args := range [][]string{{"status"}, {"backup", "list"}, {"apps"}} {
+			cmd := exec.Command(bin, args...)
+			cmd.Dir = repo.Root
+			cmd.Env = append(cmd.Environ(), "HOMESERVER_DIR=")
+			if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "can't be read") {
+				t.Errorf("hsctl %s with an unreadable %s: %v\n%s", strings.Join(args, " "), rel, err, out)
+			}
+		}
 	}
 }
 
@@ -212,5 +269,30 @@ output "name" { value = var.name }
 				}
 			}
 		})
+	}
+}
+
+// TestCutOffSwitchIsNotFinishedUnderARunningOperation: the record of a control plane move is
+// written under the operation lock. A second hsctl started meanwhile must not take the half-written
+// record for one a kill left, and "finish" it beside the move that is still writing it.
+func TestCutOffSwitchIsNotFinishedUnderARunningOperation(t *testing.T) {
+	bin := itest.Hsctl(t)
+	repo := itest.Repo(t)
+	state := `{"switching":{"from":"homeserver","to":"vps","provider":"aws","at":"2026-12-11T10:00:00Z"}}` + "\n"
+	itest.WriteFile(t, repo.Root, "infra/state/access.json", state)
+	held, err := oplock.New(repo.Root).Acquire("controlplane move", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
+	cmd := exec.Command(bin, "apps", "where")
+	cmd.Dir = repo.Root
+	cmd.Env = append(cmd.Environ(), "HOMESERVER_DIR=")
+	out, _ := cmd.CombinedOutput()
+	if strings.Contains(string(out), "cut off while it was being recorded") {
+		t.Errorf("a second hsctl finished the record of a move that is still running:\n%s", out)
+	}
+	if got := itest.ReadFile(repo.Path("infra/state/access.json")); got != state {
+		t.Errorf("the record was changed under the running move:\n%s", got)
 	}
 }

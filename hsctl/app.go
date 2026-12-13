@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"time"
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/access"
@@ -91,10 +92,22 @@ func newApp(repo paths.Repo) *app {
 	a.access.Servers = func(place string) (access.AppServer, func(), error) { return a.move.Open(place) }
 	// A backup fetches the data of an app that runs elsewhere, so the snapshots keep holding it.
 	a.backup.Fetch = a.move.Pull
+	// And the data of a control plane that runs on a VPS.
+	a.backup.FetchControlPlane = a.access.FetchControlPlane
+	a.secrets.SSHKey = func() (string, string, error) { return access.Keys(repo).Private() }
+	a.access.Saved = func(snapshot string) (string, string, func(), error) {
+		target := repo.Path(paths.Backups, "controlplane-restore")
+		dir, fetched, err := a.backup.ExtractControlPlane(snapshot, target)
+		return dir, fetched, func() { _ = os.RemoveAll(target) }, err
+	}
 	a.install.Elsewhere = a.move.Elsewhere
+	a.install.CheckElsewhere = func() error { return relocate.Check(repo) }
 	// The stack and the backup leave an app alone that runs on another server.
 	away := func() map[string]string { return relocate.Away(repo) }
 	a.stack.Away, a.backup.Away, a.vpn.Away, a.updates.Away = away, away, away, away
+	a.secrets.Away = away
+	// Nor do the updates start the copy of the control plane kept here after it moved to a VPS.
+	a.updates.PlaneHere = func() bool { return a.store.Loaded().ControlPlane == config.OnHomeserver }
 	return a
 }
 
@@ -120,6 +133,31 @@ func (a *app) inRepo(run func(*cobra.Command, []string) error) func(*cobra.Comma
 			return err
 		}
 		if err := access.Check(a.repo); err != nil {
+			return err
+		}
+		// A move of the control plane killed while it recorded its new place is recorded to the
+		// end before anything reads where it runs.
+		// (Under the operation lock: while another hsctl holds it, the half-written record is that
+		// operation's own — a move that is still running — and is left to it.)
+		if a.access.SwitchPending() {
+			if l, err := a.lock.Acquire("finishing the record of a control plane move", 0); err == nil {
+				err = a.access.FinishSwitch()
+				l.Release()
+				if err != nil {
+					return err
+				}
+			}
+		}
+		return run(cmd, args)
+	}
+}
+
+// inCheckout is inRepo without the checks of the records of what was moved and set up outside this
+// box: for the one command that has to answer for those itself (`backup run`, which records every
+// refusal).
+func (a *app) inCheckout(run func(*cobra.Command, []string) error) func(*cobra.Command, []string) error {
+	return func(cmd *cobra.Command, args []string) error {
+		if err := a.repo.Require(); err != nil {
 			return err
 		}
 		return run(cmd, args)

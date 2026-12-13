@@ -18,6 +18,8 @@ and delete an old copy. Each button runs the command shown on this page. Only
 
 1. Stops the app where it runs, so nothing is written to it on the way.
 2. Takes a backup and restores that app's part of the snapshot on the destination.
+   Every volume is then read back there and compared with the snapshot file by file
+   (SHA-256). A copy that differs is not used: the move is undone.
 3. Starts the app there and waits until it answers.
 4. Points the app's VPN name at the new server.
 
@@ -154,6 +156,14 @@ and every [restore](restore.md) works on it.
   earlier snapshots hold the app, and no old snapshot is pruned.
 - **If Vaultwarden can't be started again on its server** after its one-second stop, its
   data is still saved and the backup ends with an error that says it is down there.
+- **If an app isn't running on its server**, its data is copied as it lies and every backup
+  ends with an error that says so, until it is started there.
+- **If the server can't say whether the app runs**, or one of the app's volumes is missing
+  there, nothing is fetched and the backup ends with an error: the app is not taken for
+  stopped, and the copy at home is not passed off as today's data.
+- **If the app also runs on the homeserver** (started by hand, say), the fetch is refused:
+  it would replace the data under the running app. The backup ends with an error that says
+  so.
 - Deleting the copy at home with `apps remove-old` frees the space only until the next
   backup, which fetches the data again.
 
@@ -163,9 +173,14 @@ and every [restore](restore.md) works on it.
 keeps running until it answers at the new place, and whatever changed since that snapshot
 is not moved. Where that newer data stays depends on where the app runs:
 
-- **From the homeserver**, it is in the backup the move takes first, for as long as your
-  retention keeps that snapshot. The old copy at home has it too, but only until the next
-  backup, which replaces that copy with the app's data from the other server.
+- **From the homeserver**, it is in the backup the move takes first, and what is written
+  between that backup and the moment the app is stopped at home is in a second backup the
+  move takes of the copy it leaves, for as long as your retention keeps those snapshots. If
+  that second backup fails, the move is undone. The move prints that snapshot's id. With
+  the default retention (one snapshot kept per day) a later backup on the same day drops
+  both, so bring the data back from that snapshot soon if you need it. The old copy at home
+  has the data too, but only until the next backup, which replaces that copy with the app's
+  data from the other server.
 - **From another server**, no backup is taken. It stays only in the old copy on that
   server. hsctl remembers that: `apps remove-old` deletes it for good, and **moving the app
   back to that server replaces the copy with a snapshot's data**. Both say so and ask you to
@@ -196,6 +211,61 @@ hsctl apps remove-old vaultwarden --unreachable --confirm vaultwarden
 ```
 
 This forgets the copy. Nothing is deleted on that machine.
+
+If such a server comes back later, the copy on it is still there, and hsctl has no record of
+it. A move of the app to that server does not clear it unasked: it says that the copy may
+hold data no backup has, and goes ahead only with `--confirm APP`. Copy the data off the
+server's Docker volumes by hand first if you need it. The same holds for any copy hsctl put
+on a server and has no record of, for instance after the homeserver was rebuilt without its
+`infra/state/apps.json`.
+
+## When a server stops answering during a move
+
+hsctl asks the other server for a sign of life every 15 seconds. A server that freezes,
+loses power or drops off the network during a move is given up on after about a minute:
+the move fails, the app is started again where it was, and its name keeps leading there.
+Run the move again once the server is back; it clears what the broken move left.
+
+## When a move is cut off
+
+A move that fails or is stopped with Ctrl-C undoes itself. A move that is cut off (the
+power goes, the process is killed) can't. hsctl writes down that a move started before it
+touches the new place, and again before the app's name is pointed there, so the next run
+knows what it finds:
+
+- **Cut off before the app's name led to the new place**: the app is still where it was
+  (`sudo hsctl up` starts it if the move had stopped it at home). Run the move again; it
+  clears the half-made copy and starts over.
+- **Cut off after that**: the app may already be in use at the new place. `hsctl apps
+  where` says so. Run the same move again: it finishes from where it stopped and restores
+  nothing over the copy at the new place. Until then the copy at home is not started beside
+  it, no backup fetches over either copy, and every backup ends with an error that says the
+  move is unfinished. Moving the app anywhere else instead asks for `--confirm APP`, because
+  that gives up whatever was written at the new place: the copy there is stopped and its
+  name cleared first, then the move you asked for starts from the app as it is where it was.
+  Anything that move deletes or replaces is asked for again.
+
+An app counts as moved only once the move is recorded as finished. Until then:
+
+- `hsctl apps remove-old` deletes no copy the unfinished move went to: that copy may be the
+  one in use.
+- If the copy at the new place is gone (the server was reinstalled), running the move again
+  says so and starts over from the app as it is where it was.
+- If the new place is gone for good, give the move up: move the app to the place `hsctl apps
+  where` lists it on, with `--confirm APP` (for an app that was leaving home: `sudo hsctl
+  apps move APP --to homeserver --confirm APP`). The app is started there and its name
+  pointed back. A copy at the new place that can still be reached is stopped, never deleted.
+- If the move that is given up was bringing the app to this server, the copy here is
+  backed up first, stopped, and the output names the snapshot. The next backup replaces
+  that copy with the app's data from its server, so anything written to it here is only in
+  that snapshot, for as long as your retention keeps it.
+- A server an unfinished move went to counts as holding the app: `hsctl infra destroy`
+  refuses to delete the VPS until the move is finished or given up.
+- `sudo hsctl down` also stops an app that a cut-off move left running on this server.
+
+In the dashboard, the move form has a **Confirmation name** field for every `--confirm APP`
+a move asks for. Leave it empty unless a move stopped and asked: then type the app's name
+there and move again. It takes no name but that of the app being moved.
 
 ## Limits
 

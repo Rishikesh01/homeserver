@@ -29,7 +29,8 @@
 #                         every app's containers and images, the shared docker network,
 #                         orphans from renamed/removed app dirs, the test sandbox, and
 #                         the generated secrets/config in this repo all go — the app data
-#                         volumes and the backups stay. CONFIRM=yes skips the prompt.
+#                         volumes and the backups stay. CONFIRM=yes skips the prompt;
+#                         with apps on other servers it then also needs LEAVE_APPS=yes.
 #   make uninstall DATA=yes  also delete the app data volumes (ALL APP DATA). Always
 #                         asks for a typed double confirmation, even with CONFIRM=yes.
 #   make uninstall ALL=yes  delete the volumes AND backup.conf, .restic-password,
@@ -74,7 +75,7 @@ PASS_MOUNT := $(if $(wildcard $(PASSFILE)),-v $(abspath $(PASSFILE)):/backup-pas
 .PHONY: sandbox sandbox-restore sandbox-shell sandbox-logs sandbox-down sandbox-purge e2e e2e-up e2e-down e2e-purge uninstall uninstall-all help
 
 help:
-	@sed -n 's/^#\( \|$$\)//p' Makefile | sed -n '1,50p'
+	@sed -n 's/^#\( \|$$\)//p' Makefile | sed -n '1,51p'
 
 sandbox: ## build the sandbox image (with your current hsctl) and start it
 	@mkdir -p sandbox/_build
@@ -148,12 +149,14 @@ e2e-purge: ## remove everything the e2e rig made, the cached images included
 # hsctl is used when present, else one is built from this checkout (needs Go).
 # DATA=yes -> --data (also delete app volumes), ALL=yes -> --all (volumes + backups),
 # CONFIRM=yes -> --yes (skips the prompt for the data-keeping default only; the
-# data-deleting tiers always ask for a typed double confirmation).
+# data-deleting tiers always ask for a typed double confirmation),
+# LEAVE_APPS=yes -> --leave-apps-elsewhere (uninstall although apps are on other servers,
+# which an unattended run otherwise refuses).
 HSCTL_BIN ?= $(shell command -v hsctl || echo ./hsctl/hsctl)
 
 uninstall: ## remove the stack + hsctl; keeps app data and backups (DATA=yes / ALL=yes delete more)
 	@[ -x "$(HSCTL_BIN)" ] || $(MAKE) --no-print-directory -C hsctl build
-	sudo $(HSCTL_BIN) uninstall $(if $(filter yes,$(ALL)),--all,$(if $(filter yes,$(DATA)),--data)) $(if $(filter yes,$(CONFIRM)),--yes)
+	sudo $(HSCTL_BIN) uninstall $(if $(filter yes,$(ALL)),--all,$(if $(filter yes,$(DATA)),--data)) $(if $(filter yes,$(CONFIRM)),--yes) $(if $(filter yes,$(LEAVE_APPS)),--leave-apps-elsewhere)
 
 uninstall-all: ## uninstall EVERYTHING incl. app data + backups (always double-confirms)
 	@$(MAKE) --no-print-directory ALL=yes uninstall

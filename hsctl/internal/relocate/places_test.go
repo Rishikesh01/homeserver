@@ -130,15 +130,20 @@ func TestSourceGone(t *testing.T) {
 	}
 }
 
-// TestInterruptedMove: what a move that was cut off left on a server (hsctl's folder is there,
-// nothing is recorded) is cleared by the next move instead of being taken for someone else's.
+// TestInterruptedMove: hsctl's folder on a server with nothing on record about it (a move by an
+// older hsctl that was cut off, a record that was lost) isn't taken for someone else's — and isn't
+// cleared unasked either: it is replaced once the operator typed the app's name.
 func TestInterruptedMove(t *testing.T) {
 	w := newWorld(t)
 	m := w.machines[serverHost]
 	itest.WriteFile(t, m.root, filepath.Join(relocate.Base, "vaultwarden", "docker-compose.yml"), itest.ReadFile(w.repo.Path("vaultwarden", "docker-compose.yml")))
 	itest.WriteFile(t, m.root, filepath.Join(relocate.Base, "vaultwarden", relocate.Marker), "")
 	itest.WriteFile(t, volume(m.state, layout.VaultwardenVolume), "half.txt", "half a copy")
-	w.mustMove(move("vaultwarden", "nas"))
+	asksFirst(t, w.svc.Move(move("vaultwarden", "nas")), "vaultwarden", "hsctl has no record of that copy")
+	if itest.ReadFile(volume(m.state, layout.VaultwardenVolume, "half.txt")) != "half a copy" {
+		t.Fatal("what was on the server was cleared before the operator said so")
+	}
+	w.mustMove(relocate.MoveOptions{App: "vaultwarden", To: "nas", Confirm: "vaultwarden"})
 	if !strings.Contains(w.out.String(), "clearing what an interrupted move left there") {
 		t.Errorf("output:\n%s", w.out.String())
 	}
@@ -381,6 +386,51 @@ func TestSameMachineUnderTwoNames(t *testing.T) {
 	if !running(w.machines[serverHost].state, "stirling-pdf") || w.index(serverHost+"/stirling: compose down") >= 0 {
 		t.Errorf("the app was touched on the machine it runs on:\n%s", strings.Join(w.log(), "\n"))
 	}
+}
+
+// TestBusyKnowsAServerUnderAnotherName: whoever deletes a server asks by its address. A server
+// that holds an app is that one also when it was registered under a name that resolves to the
+// address, or shows the SSH host key pinned for the address — and with no address to ask by, no
+// server can be told from the one that holds an app.
+func TestBusyKnowsAServerUnderAnotherName(t *testing.T) {
+	const addr = "203.0.113.7" // the address the server to delete is known by
+	w := newWorld(t)
+	s := w.svc
+	wantErr(t, s.Busy(""), "") // no app anywhere: nothing to hold a server
+	w.mustMove(move("stirling", "nas"))
+	wantErr(t, s.Busy(addr), "") // another machine, as far as anything says
+
+	t.Run("its name resolves to the address", func(t *testing.T) {
+		relocate.ResolveTo(t, serverHost, "198.51.100.9", addr)
+		wantErr(t, s.Busy(addr), "stirling runs there")
+		wantErr(t, s.Busy("198.51.100.77"), "")
+	})
+	t.Run("the same SSH host key is pinned for both", func(t *testing.T) {
+		wantErr(t, s.Busy(addr), "")
+		const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGVzdGtleWZvcnRlc3RzMDEyMzQ1Njc4OTAxMjM0NTY3\n"
+		for _, host := range []string{serverHost, addr} {
+			itest.WriteFile(t, filepath.Join(w.dir, "ssh"), "host-"+host+".pub", key)
+		}
+		if fp, _ := s.Keys.Pinned(addr); fp == "" {
+			t.Fatal("the test's host key wasn't read as pinned")
+		}
+		wantErr(t, s.Busy(addr), "stirling runs there")
+		if err := os.Remove(filepath.Join(w.dir, "ssh", "host-"+addr+".pub")); err != nil {
+			t.Fatal(err)
+		}
+		wantErr(t, s.Busy(addr), "")
+	})
+	t.Run("no address on record", func(t *testing.T) {
+		wantErr(t, s.Busy(""), "no address on record")
+		wantErr(t, s.Busy(""), "stirling runs there")
+		// The old copy an app left counts like the app.
+		w.mustMove(relocate.MoveOptions{App: "stirling", To: "homeserver", Latest: true})
+		wantErr(t, s.Busy(""), "the old copy of stirling is kept there")
+		if err := s.RemoveOld("stirling", "stirling", false); err != nil {
+			t.Fatal(err)
+		}
+		wantErr(t, s.Busy(""), "")
+	})
 }
 
 // TestSourceGoneKeepsWhatItRestored: with the app's server gone there's nowhere to go back to. If

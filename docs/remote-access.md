@@ -48,10 +48,48 @@ With a VPS, hsctl creates the server, its fixed IP address and its firewall at t
 and copies the control plane onto it over SSH. The VPS gets no hsctl, no copy of this repo
 and no tokens.
 
+## Backing up a control plane on a VPS
+
+The control plane keeps state: every device and its keys, the users, and the access rules.
+On this server that is in a Docker volume, which every backup takes. On a VPS it is in no
+volume of this server, so each `hsctl backup run` fetches a copy over SSH:
+
+- The control plane is stopped on the VPS for a few seconds while its databases and its
+  certificate are copied, then started again. Devices connected to each other stay
+  connected. The stop, the copy and the start are one script that runs on the VPS, so a
+  connection that drops in the middle doesn't leave the control plane down.
+- The copy is kept in `backups/staging/controlplane/` and is in every snapshot. The key the
+  database is encrypted with is `controlplane/.env`, which every snapshot holds too.
+- **A backup that can't reach the VPS keeps the last copy** and ends with a problem that
+  says so. The apps are backed up as always. The same goes for a VPS that is off hsctl's
+  record (torn down with `hsctl infra destroy`) or whose setup never finished: the copy is
+  kept, and every backup says so until the control plane is restored or set up.
+
+To put it back, onto the VPS or onto a new one when the VPS is gone:
+
+```bash
+sudo hsctl controlplane restore                  # from the newest snapshot
+sudo hsctl controlplane restore --snapshot ID    # from another one (hsctl backup list)
+```
+
+- A VPS that is gone is made again first; the control plane's public name is pointed at it.
+- Devices the control plane knew at that backup reconnect by themselves within a few
+  minutes. Nobody signs in again. A device that joined after that backup joins again.
+- A server that still holds a control plane's data is only overwritten after you type
+  `restore-control-plane` (`--confirm restore-control-plane`).
+- If the copy doesn't arrive whole, the server's data is left as it was and a control
+  plane that was running is started again.
+- `hsctl controlplane setup` on a VPS that holds no data, while a backup has a copy, stops
+  and names the restore instead of starting a new, empty control plane. Run without sudo it
+  may not be able to read that copy; it then stops all the same.
+
+Restore before you run `hsctl infra destroy` on a broken VPS: destroying it also discards
+hsctl's own login to that control plane, and the restored one then needs a new access
+token (sign in as the owner, create one, `hsctl infra token netbird --file <file>`).
+
 > [!NOTE]
-> While the control plane runs on a VPS, its database is **not** in this server's backups.
-> Losing the VPS then means setting remote access up again and every device joining again.
-> It never affects the apps' data.
+> A control plane at NetBird Cloud is NetBird's to back up. Losing a control plane never
+> affects the apps' data.
 
 ## What it needs in every case
 

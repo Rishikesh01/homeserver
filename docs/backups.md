@@ -57,6 +57,7 @@ From now on a backup runs every night ([below](#the-nightly-backup)).
 | Nextcloud's database | Dumped with `pg_dump` while Nextcloud runs. The dump is only kept once `pg_dump` finished, so a snapshot never carries a truncated one |
 | Configuration | Each app's `.env`, `setup.conf`, `backup.conf`, `.backup-env`, `.ui-password`, `pihole/custom.list`, `services.json`, and `infra/state/apps.json`, the record of which apps run on another server |
 | Remote access, if set up | This server's identity on the VPN, and the control plane's settings and databases while it runs on this server. The control plane is stopped for a second or two while its SQLite files (`store.db`, `idp.db`, `events.db`, `access_logs.db`) are copied to `backups/staging/netbird/`, then started again: devices connected to each other stay connected |
+| The control plane on a VPS | Fetched over SSH into `backups/staging/controlplane/`: its databases and its certificate, copied while it is stopped there for a few seconds. See [Backing up a control plane on a VPS](remote-access.md#backing-up-a-control-plane-on-a-vps) |
 
 Not in a snapshot: `.restic-password`, and remote access's tokens, provider keys and
 Terraform state (`infra/.env`, and `infra/state/` apart from `apps.json`). The full list is in
@@ -108,6 +109,11 @@ each backup. Change it with the Backups page's daily, weekly and monthly boxes, 
 hsctl backup config --retention '--keep-daily 14 --keep-weekly 8 --keep-monthly 12'
 sudo hsctl backup forget      # apply it now
 ```
+
+Nothing is pruned, after a backup or by `backup forget`, while a
+[restore broke off](restore.md#restore-the-whole-stack) or the copy of an app on another
+server is incomplete here: the older snapshots may then be the only good ones. The backup
+says so, and what ends it.
 
 Only restic's `--keep-*` options and `--group-by` are accepted. Anything else is refused,
 because restic would read a stray word as a snapshot ID to delete.

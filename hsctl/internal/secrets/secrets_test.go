@@ -303,3 +303,39 @@ func verify(phc, token string) bool {
 	}
 	return subtle.ConstantTimeCompare(argon2.IDKey([]byte(token), salt, it, m, p, uint32(len(want))), want) == 1
 }
+
+// TestShowKeepsTheSSHKeyOutOfTheOutput: hsctl's private SSH key is printed only when asked for in
+// so many words. The dashboard's "Show logins" isn't that: it gets the fingerprint.
+func TestShowKeepsTheSSHKeyOutOfTheOutput(t *testing.T) {
+	s, out := newSecrets(itest.Repo(t))
+	s.SSHKey = func() (string, string, error) { return "-----BEGIN OPENSSH PRIVATE KEY-----\nTHEKEY\n", "SHA256:print", nil }
+	if err := s.Show(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "THEKEY") || !strings.Contains(out.String(), "SHA256:print") || !strings.Contains(out.String(), "secrets show --ssh-key") {
+		t.Errorf("without the flag:\n%s", out.String())
+	}
+	out.Reset()
+	s.ShowSSHKey = true
+	if err := s.Show(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "THEKEY") {
+		t.Errorf("with the flag the key isn't printed:\n%s", out.String())
+	}
+}
+
+// TestRotateVWAdminWhileItIsAway: Vaultwarden was moved to another server. Its container here is
+// the stopped copy it left, which a new token must not start; nothing is written either.
+func TestRotateVWAdminWhileItIsAway(t *testing.T) {
+	repo := itest.Repo(t)
+	itest.WriteFile(t, repo.Root, "vaultwarden/.env", "VW_ADMIN_TOKEN=as-it-was\n")
+	s, out := newSecrets(repo)
+	s.Away = func() map[string]string { return map[string]string{"vaultwarden": "nas"} }
+	if err := s.RotateVWAdmin(); err == nil || !strings.Contains(err.Error(), "runs on nas") {
+		t.Fatalf("RotateVWAdmin = %v\n%s", err, out.String())
+	}
+	if got := itest.ReadFile(repo.Path("vaultwarden", ".env")); got != "VW_ADMIN_TOKEN=as-it-was\n" {
+		t.Errorf("vaultwarden/.env was changed: %q", got)
+	}
+}

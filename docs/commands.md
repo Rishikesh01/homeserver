@@ -69,12 +69,14 @@ Notes:
 | `--data` | `uninstall` | Also delete the app data volumes. Asks you to type `DESTROY` |
 | `--all` | `uninstall` | Delete the app data volumes **and** the backups. Asks you to type `DESTROY` |
 | `--yes` | `uninstall` | Skip the confirmation. Only for the default tier, which keeps data |
+| `--leave-apps-elsewhere` | `uninstall` | Uninstall although apps are on other servers, leaving them there. Needed when nobody is at a terminal to confirm it |
 
 ## Logins
 
 | Command | What it does |
 |---|---|
-| `hsctl secrets show` | Print the generated logins, read from the `.env` files, and the owner login of a NetBird control plane hsctl set up |
+| `hsctl secrets show` | Print the generated logins, read from the `.env` files, and the owner login of a NetBird control plane hsctl set up. hsctl's SSH key is shown as a fingerprint; `--ssh-key` prints the key itself, to save a copy |
+| `hsctl secrets rotate-ssh-key` | Make a new SSH key for hsctl and bring the VPS and every registered server over to it. A server that is off keeps the old key until the command is run again |
 | `hsctl secrets rotate-vw-admin` | Make a new Vaultwarden `/admin` token, store it hashed (Argon2), recreate the container |
 | `hsctl secrets set-ui-password [password]` | Set the dashboard's admin password (random if none is given) and restart the dashboard |
 
@@ -125,6 +127,7 @@ Guides: [Remote access](remote-access.md), [setting it up](remote-access-setup.m
 | `hsctl controlplane setup` | Set remote access up, or finish a setup that stopped half-way. Until one has finished, another `--on` starts over at that place |
 | `sudo hsctl controlplane move` | Move the control plane to a VPS, to this server, or to a VPS at another provider |
 | `hsctl controlplane rollback` | Undo the last move: back to where the control plane was, as it was then. With `--unreachable`, without stopping it on a VPS that is down or gone |
+| `hsctl controlplane restore` | Put a control plane on a VPS back from a backup, onto its server or a new one. Nobody signs in again. `--snapshot ID` picks the snapshot. Needs `sudo` |
 | `hsctl controlplane remove-old` | Delete the control plane's old place after a move or a rebuild. Once the control plane is NetBird Cloud's, its public DNS record goes too |
 | `hsctl controlplane up` | Start a control plane of your own where it runs |
 | `hsctl controlplane down` | Stop it. Its data is kept, and devices keep the direct tunnels they have (relayed ones drop) |
@@ -157,6 +160,7 @@ configuration, as Terraform code in `infra/`.
 | `hsctl infra provider add <folder>` | Add a VPS provider of your own. See [VPS providers](../infra/providers/README.md) |
 | `hsctl infra provider remove <name>` | Remove a provider you added, and its stored keys |
 | `hsctl infra plan` | Preview what the current settings would change outside this server. Applies nothing |
+| `hsctl infra ssh-key --file F` | Put a saved copy of hsctl's SSH key back, on a rebuilt homeserver |
 | `hsctl infra destroy {<provider>\|dns\|netbird}` | Tear down everything one part made. Asks for its name. For `netbird`, hsctl's own login and the group people's devices are in stay, and the control plane has to be running. Deleting the VPS the control plane runs on is said before it asks, and refused while a copy from the last move is kept |
 
 | Flag | On | Meaning |

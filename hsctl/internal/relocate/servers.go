@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -116,6 +118,17 @@ type ServerStatus struct {
 	Name string
 	Server
 	Uses []string // what's on it, one phrase per app
+}
+
+// Logins are the servers on record as machines hsctl logs in to over SSH, for a change of its key.
+func (s *Service) Logins() []remote.Target {
+	st := s.LoadState()
+	var out []remote.Target
+	for _, name := range slices.Sorted(maps.Keys(st.Servers)) {
+		srv := st.Servers[name]
+		out = append(out, remote.Target{Name: name, Addr: srv.addr(), User: srv.User})
+	}
+	return out
 }
 
 // Servers lists the servers, by name.

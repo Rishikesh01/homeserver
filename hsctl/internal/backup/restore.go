@@ -2,6 +2,7 @@ package backup
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Rishikesh01/homeserver/hsctl/internal/config"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/docker"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/fsutil"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/layout"
@@ -74,16 +76,28 @@ func (s *Service) Restore(o RestoreOptions) error {
 	} else if err := PrepareTarget(target); err != nil {
 		return err
 	}
+	// With an app on another server, the restore names the snapshot by its id: the command that
+	// rolls such an app back too must mean this snapshot, also after tonight's backup made a
+	// newer "latest".
+	label := ""
+	if o.IntoVolumes && len(s.Away()) > 0 {
+		if snaps, err := s.SnapshotList(); err == nil {
+			if sn, err := FindSnapshot(snaps, snap); err == nil {
+				snap, label = sn.ID, sn.Short
+			}
+		}
+	}
 	if err := s.Restic.Run(cfg.Repo, "restore", snap, "--target", target); err != nil {
 		return err
 	}
 	fmt.Fprintf(s.Out, "\nExtracted snapshot %q to %s (DB dump + volume data + config files).\n", snap, target)
 
 	if o.IntoVolumes {
+		// Said whether or not it asks (the dashboard never does): what this restore leaves alone.
+		s.sayAway(label, false)
 		if !o.Yes {
-			fmt.Fprintln(s.Out, "\n--into-volumes will STOP the stack, WIPE each data volume on this server, and overwrite it")
-			fmt.Fprintln(s.Out, "with the snapshot's contents (Vaultwarden from its staged copy), then start the stack.")
-			s.sayAway(snap, false)
+			fmt.Fprintln(s.Out, "\n--into-volumes will STOP the stack, WIPE each data volume of the apps that run on this server, and")
+			fmt.Fprintln(s.Out, "overwrite it with the snapshot's contents (Vaultwarden from its staged copy), then start the stack.")
 			if !s.Ask.CanAsk() || !s.Ask.YesNo("Proceed with this destructive restore?", false) {
 				fmt.Fprintln(s.Out, "aborted — the snapshot is still extracted at", target)
 				return nil
@@ -91,12 +105,13 @@ func (s *Service) Restore(o RestoreOptions) error {
 		}
 		err := s.IntoVolumes(target)
 		if err == nil {
-			s.sayAway(snap, true)
+			s.sayAway(label, true)
 		}
 		// The extraction holds plaintext copies of every secret and database; whether the put-back
 		// worked or not, the snapshot still has it all, so the copy goes. (A --target you chose is
-		// yours to keep.)
-		if !userTarget {
+		// yours to keep — and so is one a refusal just pointed into, for a file to copy out.)
+		var keep *AppsStateError
+		if !userTarget && !errors.As(err, &keep) {
 			if rerr := os.RemoveAll(target); rerr == nil {
 				fmt.Fprintln(s.Out, "\nremoved the extracted copy at", target)
 			}
@@ -245,10 +260,43 @@ func (s *Service) IntoVolumes(target string) (err error) {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(s.Out, "\nthe snapshot holds %d volume(s): %s\n", len(plan.Volumes), strings.Join(plan.Volumes, " "))
+	if err := s.checkAppsState(target); err != nil {
+		return err
+	}
+	// An app that runs on another server isn't part of this: the copy of its data on this box is
+	// the backups' own, kept in step with the app by the nightly fetch. Rolled back here it would
+	// pass, in the next snapshot that can't reach the app's server, for the app's last good data.
+	// Its volumes, its staged database and the mark of an incomplete copy stay as they are.
+	away := s.Away()
+	for _, app := range layout.Apps() {
+		if away[app] == "" {
+			continue
+		}
+		var left []string
+		plan, left = plan.without(app)
+		if len(left) > 0 {
+			fmt.Fprintf(s.Out, "\nleft as they are (%s runs on %s): %s\n", app, away[app], strings.Join(left, " "))
+		}
+	}
+	if len(plan.Volumes) == 0 && plan.VWStaging == "" {
+		return fmt.Errorf("the snapshot holds nothing to put back on this server: what it has belongs to apps that run " +
+			"on another one (hsctl apps where) — nothing was changed")
+	}
+	fmt.Fprintf(s.Out, "\nputting back %d volume(s): %s\n", len(plan.Volumes), strings.Join(plan.Volumes, " "))
 
+	// From the first volume wiped until every one is back, the volumes aren't the stack's data: the
+	// mark keeps a backup from pruning older snapshots behind one taken of them (RestoreMark).
+	mark := RestoreMark(s.Repo)
+	if err := fsutil.MkdirAllOwned(s.Repo.Path(paths.Backups), 0755); err != nil {
+		return fmt.Errorf("%w — nothing was changed", err)
+	}
+	if err := fsutil.WritePrivate(mark, "a restore into the volumes was under way: until one goes through, the volumes "+
+		"on this server may be part old, part restored\n"); err != nil {
+		return fmt.Errorf("%w — nothing was changed", err)
+	}
 	fmt.Fprintln(s.Out, "\n== stopping the stack ==")
 	if err := s.Stack.Down(false, false); err != nil {
+		_ = os.Remove(mark) // no volume was touched
 		return fmt.Errorf("stack down: %w", err)
 	}
 	// From here on the stack is down. If anything fails, say exactly what was and wasn't put back,
@@ -270,6 +318,7 @@ func (s *Service) IntoVolumes(target string) (err error) {
 			}
 		}
 		fmt.Fprintf(s.Err, "\nrestore failed part-way. Restored: %s. NOT restored: %s.\n", listOrNone(done), listOrNone(left))
+		fmt.Fprintln(s.Err, restoreMarkAdvice(mark))
 		fmt.Fprintln(s.Err, "The apps are stopped. Bringing Caddy back up so the dashboard is reachable...")
 		_ = s.Stack.StartProxy()
 	}()
@@ -278,26 +327,145 @@ func (s *Service) IntoVolumes(target string) (err error) {
 		return err
 	}
 	restoredAll = true
-	// Nextcloud on another server: its database was rebuilt in the copy here, and that started
-	// Postgres. Nothing of an away app runs on this box — the next fetch empties that volume.
-	if s.Away()[layout.NextcloudFolder] != "" {
-		_, _ = combined(s.Here(), layout.NextcloudFolder, "compose", "stop", layout.NextcloudDBSvc)
-	}
-	// An away app's copy here that a fetch had left incomplete is whole again, if the snapshot
-	// held it.
-	for _, app := range layout.Apps() {
-		if len(AppVolumes(done, app)) > 0 {
-			_ = os.Remove(IncompleteMark(s.Repo, app))
-		}
+	if rerr := os.Remove(mark); rerr != nil && !os.IsNotExist(rerr) {
+		fmt.Fprintf(s.Err, "\nevery volume was restored, but %s couldn't be removed (%v): delete it, or the backups keep "+
+			"every old snapshot and report a restore that broke off\n", mark, rerr)
 	}
 	fmt.Fprintf(s.Out, "\nrestored %d volume(s). starting the stack...\n\n== starting the stack ==\n", len(done))
 	return s.Stack.Up()
 }
 
-// sayAway says what a put-back on this server doesn't reach: the apps that run on another one.
-// Only their stopped copies here are rolled back, and the next backup overwrites those with the
-// apps' data from their servers. done: the put-back is through.
-func (s *Service) sayAway(snap string, done bool) {
+// RestoreMark is the file that says a restore into the volumes was begun and didn't go through:
+// some volume on this box may be wiped, or part old and part restored. IntoVolumes makes it before
+// it stops the stack and removes it once every volume is back. While it's there a backup still
+// takes its snapshot, but says so and prunes nothing — here or on the replica: the snapshot it just
+// took may be of the wreck, and the older ones are then the only good ones.
+func RestoreMark(repo paths.Repo) string { return repo.Path(paths.Backups, "restore-in-progress") }
+
+// restoreMarkAdvice is what to do about a restore that broke off.
+func restoreMarkAdvice(mark string) string {
+	return fmt.Sprintf("Until a restore goes through, the backups prune nothing. Run the restore again once what stopped it is "+
+		"fixed: sudo hsctl backup restore <snapshot> --into-volumes. Or, if you've decided the volumes are right as they are "+
+		"(you put them back by hand), delete %s", mark)
+}
+
+// pruneBlocked says why old snapshots mustn't be pruned right now, "" when they may: a restore
+// that broke off, or an app on another server whose copy here a fetch left incomplete. Either way
+// the newest snapshots may lack good data that only older ones hold.
+func (s *Service) pruneBlocked() string {
+	if mark := RestoreMark(s.Repo); fsutil.Exists(mark) {
+		return "a restore into the volumes was begun and didn't go through. " + restoreMarkAdvice(mark)
+	}
+	for _, app := range layout.Apps() {
+		if mark := IncompleteMark(s.Repo, app); fsutil.Exists(mark) {
+			return fmt.Sprintf("the copy of %s's data on this server is incomplete (%s), so the newest snapshots don't hold %s: "+
+				"the older ones are kept until a backup has fetched its data whole again (sudo hsctl backup run)", app, mark, app)
+		}
+	}
+	return ""
+}
+
+// AppsStateError refuses a put-back on a box that doesn't know the snapshot's apps run elsewhere.
+// The extraction is kept for it: the file to copy is in there.
+type AppsStateError struct {
+	Apps     []string // "<app> on <server>", as the snapshot records them
+	From, To string   // the snapshot's apps.json in the extraction, and where it belongs here
+}
+
+func (e *AppsStateError) Error() string {
+	return fmt.Sprintf("this snapshot was taken while %s ran on another server, and this server has no record of that: "+
+		"restored like this, the stack would start a second copy of each on the data kept here, and the backups would stop "+
+		"fetching the real one's. Put the snapshot's record in place first, then run the restore again:\n"+
+		"  sudo mkdir -p %s && sudo cp -a %s %s\n"+
+		"(the extraction is kept for that; it holds plaintext copies of your data, and the next restore replaces it). "+
+		"Nothing was changed", strings.Join(e.Apps, ", "), filepath.Dir(e.To), e.From, e.To)
+}
+
+// checkAppsState refuses to put a snapshot back on a box that takes for its own an app the
+// snapshot records as running on another server: a rebuilt machine whose infra/state/apps.json
+// wasn't copied out of the snapshot first (docs/restore.md, Onto a new machine). Such an app is
+// fine when this box records where it runs, wherever that is now — or when it isn't recorded but
+// has data volumes here: it was brought home since, and its old copy deleted.
+func (s *Service) checkAppsState(target string) error {
+	from := findAppsState(target)
+	if from == "" {
+		return nil
+	}
+	recorded := func(path string) (map[string]string, bool) {
+		var st struct {
+			Apps map[string]struct {
+				On string `json:"on"`
+			} `json:"apps"`
+		}
+		b, err := os.ReadFile(path)
+		if err != nil || json.Unmarshal(b, &st) != nil {
+			return nil, false
+		}
+		out := map[string]string{}
+		for app, a := range st.Apps {
+			out[app] = a.On
+		}
+		return out, true
+	}
+	snap, ok := recorded(from)
+	if !ok {
+		return nil // nothing to learn from it
+	}
+	to := s.Repo.Path(paths.AppsState)
+	here, haveFile := recorded(to)
+	var all []string
+	if haveFile {
+		all, _ = s.Docker.Volumes()
+	}
+	var missing []string
+	for _, app := range layout.Apps() {
+		on := snap[app]
+		if on == "" || on == config.OnHomeserver {
+			continue
+		}
+		if _, known := here[app]; known {
+			continue
+		}
+		if haveFile && len(AppVolumes(all, app)) > 0 {
+			continue
+		}
+		missing = append(missing, app+" on "+on)
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return &AppsStateError{Apps: missing, From: from, To: to}
+}
+
+// findAppsState returns the snapshot's infra/state/apps.json under target, wherever the repo
+// lived when the backup was taken; "" when the snapshot has none.
+func findAppsState(target string) string {
+	volsRoot := filepath.Join(target, "var", "lib", "docker", "volumes")
+	suffix := string(filepath.Separator) + filepath.FromSlash(paths.AppsState)
+	found := ""
+	_ = filepath.WalkDir(target, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if path == volsRoot {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(path, suffix) {
+			found = path
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return found
+}
+
+// sayAway says what a put-back on this server leaves alone: the apps that run on another one, and
+// the copies of their data here. snapshot is the short id of the one being restored ("" when it
+// couldn't be told); done: the put-back is through.
+func (s *Service) sayAway(snapshot string, done bool) {
 	away := s.Away()
 	if len(away) == 0 {
 		return
@@ -307,9 +475,9 @@ func (s *Service) sayAway(snap string, done bool) {
 		apps = append(apps, app)
 	}
 	sort.Strings(apps)
-	which := "--snapshot " + snap
-	if snap == "latest" {
-		which = "--latest"
+	which := "--snapshot " + snapshot
+	if snapshot == "" {
+		which = "--snapshot <id>   (this snapshot's id: hsctl backup list)"
 	}
 	verb := "is NOT rolled back by this"
 	if done {
@@ -317,8 +485,8 @@ func (s *Service) sayAway(snap string, done bool) {
 	}
 	fmt.Fprintln(s.Out)
 	for _, app := range apps {
-		fmt.Fprintf(s.Out, "!! %s runs on %s and %s: it keeps running there with the data it has. Only its stopped copy on this\n"+
-			"   server is replaced, and the next backup overwrites that copy with the app's data from %s.\n"+
+		fmt.Fprintf(s.Out, "!! %s runs on %s and %s: it keeps running there with the data it has, and the copy of that data on\n"+
+			"   this server — the backups' own, kept in step with %s — is left as it is too.\n"+
 			"   To roll %s back to this snapshot as well, bring it here from it: sudo hsctl apps move %s --to homeserver %s\n",
 			app, away[app], verb, away[app], app, app, which)
 	}
@@ -330,11 +498,45 @@ func (s *Service) sayAway(snap string, done bool) {
 // Vaultwarden's database laid over its volume, and Nextcloud's rebuilt from its dump (which
 // leaves Nextcloud's Postgres running at to).
 func (s *Service) Put(plan Plan, to Place) (done []string, err error) {
+	// Every volume is read back once it is filled and compared with the snapshot's data by
+	// checksum, file by file: a copy that went wrong without saying so is never taken for the
+	// app's data (and a move whose copy went wrong is undone).
+	want := map[string]Sums{}
 	for _, name := range plan.Volumes {
-		if err := to.PutVolume(name, filepath.Join(plan.VolsRoot, name, "_data")); err != nil {
+		src := filepath.Join(plan.VolsRoot, name, "_data")
+		if err := to.PutVolume(name, src); err != nil {
 			return done, fmt.Errorf("restore volume %s: %w", name, err)
 		}
+		// (Counted as put back from here: it was emptied and filled, whatever the check says.)
 		done = append(done, name)
+		if _, ok := to.(Summer); ok {
+			sums, err := SumsOf(src)
+			if err != nil {
+				return done, fmt.Errorf("restore volume %s: reading the snapshot's data: %w", name, err)
+			}
+			want[name] = sums
+			if err := verify(to, name, sums); err != nil {
+				return done, fmt.Errorf("restore volume %s: %w", name, err)
+			}
+		}
+	}
+	if len(want) > 0 {
+		fmt.Fprintf(s.Out, "  checked: %d volume(s) hold the snapshot's data, file by file (SHA-256)\n", len(want))
+	}
+	// overlaid checks a volume again after files were laid over it.
+	overlaid := func(volume string, files []string) error {
+		sums, ok := want[volume]
+		if !ok {
+			return nil
+		}
+		for _, f := range files {
+			one, err := SumsOf(f)
+			if err != nil {
+				return err
+			}
+			sums["./"+filepath.Base(f)] = one["./."]
+		}
+		return verify(to, volume, sums)
 	}
 
 	// Vaultwarden — handle both snapshot layouts:
@@ -354,6 +556,9 @@ func (s *Service) Put(plan Plan, to Place) (done []string, err error) {
 		if err := to.Overlay(layout.VaultwardenVolume, files); err != nil {
 			return done, fmt.Errorf("cannot overlay the Vaultwarden DB: %w", err)
 		}
+		if err := overlaid(layout.VaultwardenVolume, files); err != nil {
+			return done, fmt.Errorf("cannot overlay the Vaultwarden DB: %w", err)
+		}
 		fmt.Fprintln(s.Out, "  restored vaultwarden SQLite fileset (db.sqlite3 + WAL)")
 	case !plan.VWInLoop && plan.VWStaging != "":
 		// Older snapshot: staging holds the entire volume.
@@ -368,6 +573,9 @@ func (s *Service) Put(plan Plan, to Place) (done []string, err error) {
 	if plan.NBStaging != "" && slices.Contains(plan.Volumes, layout.NetBirdVolume) {
 		files, _ := filepath.Glob(filepath.Join(plan.NBStaging, "*"))
 		if err := to.Overlay(layout.NetBirdVolume, files); err != nil {
+			return done, fmt.Errorf("cannot put back the control plane's databases: %w", err)
+		}
+		if err := overlaid(layout.NetBirdVolume, files); err != nil {
 			return done, fmt.Errorf("cannot put back the control plane's databases: %w", err)
 		}
 		fmt.Fprintln(s.Out, "  restored the control plane's databases")
@@ -429,6 +637,15 @@ func (h here) PutVolume(name, src string) error {
 	}
 	fmt.Fprintf(s.Out, "  restored %s\n", name)
 	return nil
+}
+
+// Sums reads back what the volume holds.
+func (h here) Sums(volume string) (Sums, error) {
+	mp, err := h.s.Docker.VolumeMountpoint(volume)
+	if err != nil {
+		return nil, err
+	}
+	return SumsOf(mp)
 }
 
 // Overlay copies files into the volume, owned like the volume they land in (a staged copy belongs

@@ -89,8 +89,13 @@ puts fake data in Vaultwarden, Nextcloud and Pi-hole, and sets up backups.
 
 | Scenario | What it shows |
 |---|---|
+| `everyday` | The ordinary life of an install, with nothing going wrong: remote access set up, a phone joins, the vault moves to a machine of your own and on to the VPS, Nextcloud to the VPS, both are used from the phone and backed up nightly while away, both come home, a snapshot is put back, the control plane moves home and back. After every step each app's name leads to where it runs, the phone opens it with everything written so far, and a backup passes |
 | `remote-access` | The control plane set up on the VPS. The phone joins and opens the apps at their VPN names with a trusted certificate. The control plane moves to the homeserver and back, and the phone keeps its place |
 | `move-app` | Vaultwarden moves to "mybox", Nextcloud to the VPS, and back: what is refused, who can reach what, the homeserver off, backups of an app that is away, a server that reboots, older data by snapshot, an interrupted move |
+| `move-safety` | What a move must not cost when it can't undo itself: a copy on a server that came back after `--source-gone` is not cleared unasked, a move killed after the app's name went to its new place is finished and not started over, an app that also runs at home is not overwritten by the backup's fetch, and what is written during a move by snapshot is backed up |
+| `move-paths` | The app's name leads to where the app runs, whichever way a move goes or stops: from one server straight to another, a move killed before the name moved, a server that freezes in the middle of a move. What arrives is compared with the snapshot by checksum |
+| `corrupt-copy` | A copy that arrives changed is never used: mybox's disk spoils a file of the volume, drops one, then spoils the database laid over it. Each time the move notices by checksum, undoes itself, and the app runs at home with its data and its name leading home |
+| `controlplane-backup` | A backup fetches the control plane's database from the VPS; the VPS loses it and `controlplane restore` puts it back without the phone joining again; a backup that can't reach the VPS keeps the last copy; hsctl's SSH key is shown, rotated (with one server off) and put back |
 
 The data check logs in to the vault as a Bitwarden client does and decrypts every login, so
 it shows the data arrived whole, not just that a page loads

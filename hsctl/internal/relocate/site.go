@@ -216,11 +216,18 @@ func (x *site) down(app string) error {
 // left running (rest), with nothing writing to it any more: the backup dumps it, and a restore
 // rebuilds the database from that dump — which, unlike its files, any machine can read.
 func (x *site) quiesce(app string) (rest bool, err error) {
-	if app != layout.NextcloudFolder || !x.running(layout.NextcloudDB) {
+	if app != layout.NextcloudFolder {
+		return false, x.down(app)
+	}
+	if on, err := x.running(layout.NextcloudDB); err != nil {
+		return false, err
+	} else if !on {
 		return false, x.down(app)
 	}
 	for _, c := range layout.AppContainers(app) {
-		if c == layout.NextcloudDB || !x.running(c) {
+		if on, err := x.running(c); err != nil {
+			return true, err
+		} else if c == layout.NextcloudDB || !on {
 			continue
 		}
 		if _, err := x.docker("", "stop", c); err != nil {
@@ -491,6 +498,18 @@ func (p *serverPlace) PutVolume(name, src string) error {
 	}
 	fmt.Fprintf(p.out, "  restored %s on %s\n", name, p.m.Name())
 	return nil
+}
+
+// Sums reads back what the volume holds on the server: every file's checksum, worked out there by
+// a throwaway container that has the volume mounted read-only.
+func (p *serverPlace) Sums(volume string) (backup.Sums, error) {
+	var out, errb bytes.Buffer
+	err := p.m.Docker("", nil, &out, &errb, "run", "--rm", "--network", "none", "-v", volume+":/data:ro",
+		"--entrypoint", "sh", p.image, "-c", "cd /data && "+backup.SumsScript, "sh")
+	if err != nil {
+		return nil, fmt.Errorf("%w %s", err, strings.TrimSpace(errb.String()))
+	}
+	return backup.ParseSums(out.String())
 }
 
 // Overlay adds files to the volume's top folder, owned like the volume (the staged copies belong
