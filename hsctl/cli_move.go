@@ -60,8 +60,8 @@ func (a *app) addMoveCmds(apps *cobra.Command) {
 			return nil
 		})}
 
-	move := &cobra.Command{Use: "move APP", Short: "Move an app to another server, or back to this one; the old copy is kept until remove-old [root]",
-		Long: "Moves one app to a server registered with `hsctl server add`, to the control plane's VPS (--to vps,\n" +
+	move := &cobra.Command{Use: "move APP... | --all", Short: "Move apps to another server, or back to this one; the old copy is kept until remove-old [root]",
+		Long: "Moves an app to a server registered with `hsctl server add`, to the control plane's VPS (--to vps,\n" +
 			"while the control plane runs on one hsctl made), or back here (--to homeserver). Pi-hole stays at home.\n\n" +
 			"The app is stopped where it runs, backed up as it is at that moment, restored from that snapshot at\n" +
 			"the new place and started there: nothing written to it is lost on the way. The place it leaves keeps\n" +
@@ -79,25 +79,67 @@ func (a *app) addMoveCmds(apps *cobra.Command) {
 			"replaces it, and asks for the app's name first. --source-gone brings an app back from a server that\n" +
 			"can't be reached any more, out of a snapshot (--snapshot or --latest).\n\n" +
 			"An app on another server isn't updated by `hsctl update`: it keeps the image versions it moved with\n" +
-			"until it's moved again.",
-		Args: cobra.ExactArgs(1), RunE: a.inRepo(a.locked("apps move", 0, func(c *cobra.Command, args []string) error {
+			"until it's moved again.\n\n" +
+			"Name several apps, or --all for every app that can go there, and they are moved one after the other,\n" +
+			"each as above. Every app is checked before the first one moves; with --all, one that can't go is left\n" +
+			"out and said why. When a move fails, that app is started again where it was, the ones before it stay\n" +
+			"moved and the rest aren't started: the same command again moves what is left.",
+		Args: cobra.ArbitraryArgs, RunE: a.inRepo(a.locked("apps move", 0, func(c *cobra.Command, args []string) error {
 			// The backup a move starts with reads Docker's volume files, and the files it restores
 			// keep their owners only when root extracts them.
 			if err := backup.RequireRoot("apps move", "it takes a backup and restores the app's files with their owners"); err != nil {
 				return err
 			}
-			o := relocate.MoveOptions{App: args[0]}
+			var o relocate.MoveOptions
 			o.To, _ = c.Flags().GetString("to")
 			o.Snapshot, _ = c.Flags().GetString("snapshot")
 			o.Latest, _ = c.Flags().GetBool("latest")
 			o.SourceGone, _ = c.Flags().GetBool("source-gone")
-			// Asked for only when the move would replace an old copy that holds what no backup has.
+			all, _ := c.Flags().GetBool("all")
+			switch {
+			case all && len(args) > 0:
+				return errors.New("name the apps to move, or --all for every app that can go: not both")
+			case !all && len(args) == 0:
+				return errors.New("say which app to move (hsctl apps where lists them), or --all for every app that can go")
+			case all && strings.TrimSpace(o.To) == "":
+				return errors.New("say where to: --to <server>, --to vps or --to homeserver (the servers: hsctl server list)")
+			case all && o.SourceGone:
+				return errors.New("--source-gone gives up an app's copy on its server without stopping it, so it isn't for every app at once: " +
+					"name the apps that were on the server that is gone")
+			}
+			if len(args) == 1 {
+				o.App = args[0]
+				// Asked for only when the move would replace an old copy that holds what no backup has.
+				return a.confirmed(c, func(confirm string) error {
+					o.Confirm = confirm
+					return a.move.Move(o)
+				})
+			}
+			apps := args
+			if all {
+				var left []string
+				apps, left = a.move.Movable(o.To, o)
+				for _, l := range left {
+					fmt.Printf("left out: %s\n", l)
+				}
+				switch {
+				case len(apps) == 0 && len(left) == 0:
+					fmt.Printf("Every app that can move is on %s already.\n", o.To)
+					return nil
+				case len(apps) == 0:
+					return fmt.Errorf("no app can be moved to %s as things are", o.To)
+				}
+				fmt.Printf("Moving to %s, one after the other: %s\n", o.To, strings.Join(apps, ", "))
+			}
+			// A confirmation names one app, and goes to that app's move alone: the moves before it
+			// are passed over when it is run again with the name.
 			return a.confirmed(c, func(confirm string) error {
 				o.Confirm = confirm
-				return a.move.Move(o)
+				return a.move.MoveMany(apps, o)
 			})
 		}))}
 	move.Flags().String("confirm", "", "the app's name, when the move replaces a copy that may hold data no backup has (the move says so and asks)")
+	move.Flags().Bool("all", false, "every app that can go there: not Pi-hole, not one switched off, and none already there")
 	move.Flags().String("to", "", "where to: a server's name (hsctl server list), vps, or homeserver")
 	move.Flags().String("snapshot", "", "restore this older snapshot's data instead of the app as it is now (ids: hsctl backup list)")
 	move.Flags().Bool("latest", false, "from a server: restore the newest snapshot there is, without fetching what changed on the server since")

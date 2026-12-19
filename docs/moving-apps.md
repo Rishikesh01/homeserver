@@ -1,15 +1,16 @@
 # Moving an app to another server
 
-How to run one app on another machine and bring it back. Any app but Pi-hole can move, one
-at a time, to a machine of your own, to a server hsctl makes for it at a VPS provider, or to
-the control plane's VPS. It needs [remote access](remote-access.md) set up first, with NetBird
+How to run apps on another machine and bring them back. Any app but Pi-hole can move to a
+machine of your own, to a server hsctl makes for it at a VPS provider, or to the control
+plane's VPS: one app, several, or all of them in one go. It needs [remote access](remote-access.md) set up first, with NetBird
 Cloud or a control plane of your own: a moved app is reached at its VPN name only.
 
 Every command and flag is in the [command reference](commands.md#moving-an-app-to-another-server).
 
 All of it can be done in the dashboard too, on **Admin → Apps**, in the panel **Move an app
 to another server**: store the token, add and check a machine, make a server at a VPS
-provider and delete it again, move an app there and back, and delete an old copy. Each button
+provider and delete it again, move apps there and back (tick several, or **All of them**),
+and delete an old copy. Each button
 runs the command shown on this page. Only
 [a server that is gone](#when-the-other-server-is-gone) needs the terminal (`--source-gone`,
 `--latest`, `--unreachable`).
@@ -126,8 +127,9 @@ What you get:
 - **hsctl's key on it, and its SSH host key pinned** at the first login, as for the control
   plane's VPS.
 - **A place to move apps to.** hsctl waits until it answers with Docker installed, then lists
-  it: `hsctl server list` says where it was made. Move an app there as to any machine:
-  `sudo hsctl apps move vaultwarden --to media`.
+  it: `hsctl server list` says where it was made. Move apps there as to any machine:
+  `sudo hsctl apps move vaultwarden --to media`, or every app that can go with
+  `sudo hsctl apps move --all --to media`.
 - **A Terraform state of its own**, in `infra/state/servers/<provider>/media/`, so several such
   servers can stand at once.
 
@@ -180,6 +182,29 @@ sudo hsctl apps move vaultwarden --to nas
 
 Use `--to vps` for the control plane's VPS. `hsctl apps where` shows where each app runs
 and where its name leads.
+
+### Several apps at once
+
+```
+sudo hsctl apps move vaultwarden nextcloud --to nas
+sudo hsctl apps move --all --to nas
+```
+
+`--all` takes every app that can go there. Pi-hole stays at home, and an app that is
+switched off, or whose old copy is kept on another server, is left out and the output says
+why. In the dashboard, choose the place, then tick the apps, or **All of them**: an app that
+can't go to that place is greyed out.
+
+The apps are moved one after the other, each exactly as a move of one app: stopped, backed
+up, restored and started at the new place before the next one begins, so each app is down
+only during its own move. Before the first one moves, every app is checked against what
+hsctl knows (switched off, an old copy kept elsewhere, remote access missing): if one fails
+that, nothing is moved. If a move fails on the way, that app is started again where it was,
+the apps before it stay moved, and the ones after it aren't started. Run the same command
+again to move the rest: an app that is there already is passed over.
+
+`sudo hsctl apps move --all --to homeserver` brings every app home. `--source-gone` doesn't
+go with `--all`: name the apps that were on the server that is gone.
 
 What hsctl puts on the other machine, all under `~/homeserver-apps`:
 

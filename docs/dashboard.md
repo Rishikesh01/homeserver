@@ -53,9 +53,11 @@ The Apps page also moves an app to another server. An app that runs elsewhere sa
 its row, with its VPN address, and its switch is off limits until it is back. The rest is
 in the panel **Move an app to another server**, closed until you open it:
 
-- **The move form**: the app, where to, and the data to move with: a fresh backup taken
-  now, or an older snapshot. It offers only the moves that can work. What is missing is
-  said above it: remote access, the Cloudflare token for the other servers, or a machine.
+- **The move form**: where to, the apps to move (tick several, or **All of them**), and the
+  data to move with: a fresh backup taken now, or an older snapshot. It offers only the
+  moves that can work: an app that can't go to the place chosen is greyed out. Several apps
+  are moved one after the other. What is missing is said above it: remote access, the
+  Cloudflare token for the other servers, or a machine.
 - **Servers**: the machines you registered, the servers this server made, and what is on
   each, with **Check** and **Remove** (for a server it made, **Delete**, at its provider).
   **Make a server for apps at a VPS provider** rents one with a provider's stored keys.

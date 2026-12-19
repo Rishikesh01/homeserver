@@ -124,7 +124,8 @@ var (
 	movePanel   = regexp.MustCompile(`(?s)<details class="panel" id="move">.*?\n</details>\n`)
 	moveForm    = regexp.MustCompile(`(?s)<form method="post" action="/admin/apps/move".*?</form>`)
 	oldPanel    = regexp.MustCompile(`(?s)<section class="panel warn" id="old">.*?</section>`)
-	appOption   = regexp.MustCompile(`<option value="([a-z-]+)" data-to="([a-z0-9 -]*)">([^<]*)</option>`)
+	appBox      = regexp.MustCompile(`<input type="checkbox" name="app" value="([a-z-]+)" data-to="([a-z0-9 -]*)">`)
+	appBoxes    = regexp.MustCompile(`(?s)<div id="mvapps">.*?</div>`)
 	plainOption = regexp.MustCompile(`<option value="([a-z0-9-]*)">([^<]*)</option>`)
 	selectOf    = func(id string) *regexp.Regexp {
 		return regexp.MustCompile(`(?s)<select class="in" id="` + id + `".*?</select>`)
@@ -185,7 +186,7 @@ func TestAppsMovePage(t *testing.T) {
 			mover:    fakeMover{servers: []relocate.ServerStatus{nas}, snaps: []backup.Snapshot{older, newer}},
 			wantApps: []string{"vaultwarden>nas", "it-tools>nas", "imagetools>nas"}, wantPlaces: []string{"nas=nas (nas.example.net)"},
 			wantSnaps: []string{"", newer.ID, older.ID},
-			want:      []string{"A fresh backup taken now", "(b2b2b2b2)", "(a1a1a1a1)", "Passwords (on this server)"},
+			want:      []string{"A fresh backup taken now", "(b2b2b2b2)", "(a1a1a1a1)", "<b>Passwords</b><small>on this server</small>"},
 			not:       []string{noRem, noToken, noSrv, "Runs on", "Its old copy is kept"}},
 		{name: "the control plane's VPS and no machine", remote: true, token: true, mover: fakeMover{vps: "203.0.113.7"},
 			wantApps: []string{"vaultwarden>vps", "it-tools>vps", "imagetools>vps"}, wantPlaces: []string{"vps=The control plane's VPS (203.0.113.7)"},
@@ -201,7 +202,7 @@ func TestAppsMovePage(t *testing.T) {
 			// While its old copy is at home, the only way for it is back.
 			wantApps:   []string{"vaultwarden>homeserver", "it-tools>nas vps", "imagetools>nas vps"},
 			wantPlaces: []string{"homeserver=This server", "nas=nas (nas.example.net)", "vps=The control plane's VPS (203.0.113.7)"}, wantSnaps: []string{""},
-			want: []string{"Passwords (on nas)"},
+			want: []string{"<b>Passwords</b><small>on nas</small>"},
 			rows: map[string][]string{
 				"Passwords": {`<span class="tag">on nas</span>`, "Runs on <b>nas</b>", `<a href="https://vault.home.example.com">https://vault.home.example.com</a>`,
 					"It can't be switched here while it is there", "Its old copy is kept on this server", "disabled", "!data-post", "!running", "!stopped"},
@@ -271,7 +272,7 @@ func TestAppsMovePage(t *testing.T) {
 				t.Fatalf("a form to move an app: %v, want %v", form != "", len(c.wantApps) > 0)
 			}
 			var apps, places, snaps []string
-			for _, m := range appOption.FindAllStringSubmatch(selectOf("mvapp").FindString(form), -1) {
+			for _, m := range appBox.FindAllStringSubmatch(appBoxes.FindString(form), -1) {
 				apps = append(apps, m[1]+">"+m[2])
 			}
 			for _, m := range plainOption.FindAllStringSubmatch(selectOf("mvto").FindString(form), -1) {
@@ -285,6 +286,10 @@ func TestAppsMovePage(t *testing.T) {
 			}
 			if !slices.Equal(apps, c.wantApps) {
 				t.Errorf("the apps that can be moved = %q\nwant %q", apps, c.wantApps)
+			}
+			// Several apps can be ticked at once, and "All of them" ticks every one that can go.
+			if all := strings.Contains(form, `<input type="checkbox" id="mvall">`); all != (len(c.wantApps) > 1) {
+				t.Errorf("the shortcut to tick all apps: %v, want %v", all, len(c.wantApps) > 1)
 			}
 			if !slices.Equal(places, c.wantPlaces) {
 				t.Errorf("the places to move to = %q\nwant %q", places, c.wantPlaces)
@@ -381,6 +386,11 @@ func TestAppsMoveForms(t *testing.T) {
 			{"move: past the old copy that is kept", move, url.Values{"app": {"vaultwarden"}, "to": {"box2"}}, 400, "vaultwarden can't be moved to box2"},
 			{"move: another app's name to confirm", move, url.Values{"app": {"imagetools"}, "to": {"nas"}, "confirm": {"vaultwarden"}}, 400, "takes the name of the app being moved (imagetools)"},
 			{"move: a flag to confirm", move, url.Values{"app": {"imagetools"}, "to": {"nas"}, "confirm": {"imagetools --source-gone"}}, 400, "nothing was started"},
+			{"move several: one that can't go there", move, url.Values{"app": {"imagetools", "vaultwarden"}, "to": {"box2"}}, 400, "vaultwarden can't be moved to box2"},
+			{"move several: one that isn't an app", move, url.Values{"app": {"imagetools", "../../etc"}, "to": {"nas"}}, 400, "Choose the app"},
+			{"move several: Pi-hole among them", move, url.Values{"app": {"imagetools", "pihole"}, "to": {"nas"}}, 400, "pihole can't be moved"},
+			{"move several: a name to confirm that isn't one of them", move, url.Values{"app": {"imagetools", "it-tools"}, "to": {"nas"}, "confirm": {"vaultwarden"}},
+				400, "takes the name of the app being moved (imagetools, it-tools)"},
 			{"move: a snapshot that is a flag", move, url.Values{"app": {"imagetools"}, "to": {"nas"}, "snapshot": {"--latest"}}, 400, "snapshot ID"},
 			{"move: the snapshot called latest", move, url.Values{"app": {"imagetools"}, "to": {"nas"}, "snapshot": {"latest"}}, 400, "snapshot ID"},
 			{"move: a snapshot of two words", move, url.Values{"app": {"imagetools"}, "to": {"nas"}, "snapshot": {"a1a1a1a1 --source-gone"}}, 400, "snapshot ID"},
@@ -483,6 +493,10 @@ func TestAppsMoveForms(t *testing.T) {
 				"apps-move", "Move vaultwarden to this server", []string{"apps", "move", "vaultwarden", "--to", "homeserver"}},
 			{"move again after a run asked for the app's name", "/admin/apps/move", url.Values{"app": {"imagetools"}, "to": {"nas"}, "confirm": {" imagetools\n"}},
 				"apps-move", "Move imagetools to nas", []string{"apps", "move", "imagetools", "--to", "nas", "--confirm", "imagetools"}},
+			{"move several to a machine", "/admin/apps/move", url.Values{"app": {"imagetools", "it-tools"}, "to": {"nas"}},
+				"apps-move", "Move imagetools and it-tools to nas", []string{"apps", "move", "imagetools", "it-tools", "--to", "nas"}},
+			{"move several, one ticked twice, with one's name typed", "/admin/apps/move", url.Values{"app": {"imagetools", "it-tools", "imagetools"}, "to": {"nas"}, "confirm": {"it-tools"}},
+				"apps-move", "Move imagetools and it-tools to nas", []string{"apps", "move", "imagetools", "it-tools", "--to", "nas", "--confirm", "it-tools"}},
 			{"move back to the old copy on a machine, from a snapshot", "/admin/apps/move", url.Values{"app": {"it-tools"}, "to": {"nas"}, "snapshot": {"a1a1a1a1"}},
 				"apps-move", "Move it-tools to nas", []string{"apps", "move", "it-tools", "--to", "nas", "--snapshot", "a1a1a1a1"}},
 			{"delete an old copy: the word as hsctl has it, however it was typed", "/admin/apps/remove-old", url.Values{"app": {"vaultwarden"}, "confirm": {"  bin-vaultwarden\n"}, "unreachable": {"1"}},
@@ -631,7 +645,7 @@ func TestAppsMoveReal(t *testing.T) {
 	for _, want := range []string{
 		"Utilities: kept on nas since 1 Dec 2026, ", "Delete the stopped copy of it-tools on nas", "Type <code>it-tools</code> to confirm",
 		"<code>ops@127.0.0.1:1</code>", "the old copy of it-tools is kept there",
-		`<option value="it-tools" data-to="nas">`, `<option value="vaultwarden" data-to="nas">`,
+		`<input type="checkbox" name="app" value="it-tools" data-to="nas">`, `<input type="checkbox" name="app" value="vaultwarden" data-to="nas">`,
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("the page lacks %q:\n%s", want, oldPanel.FindString(page)+movePanel.FindString(page))

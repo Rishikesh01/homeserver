@@ -209,11 +209,12 @@ a VPS provider, or on the control plane's VPS, and come back. The steps and what
 | `hsctl server destroy NAME` | Delete a server hsctl made, at its provider, and forget it. Asks for its name. Refused while an app, an app's old copy or an unfinished move is on it, unless `--force` |
 | `hsctl infra token cloudflare-servers --file FILE` | Store the Cloudflare token the other servers get certificates with. Needed once, before the first move away |
 | `hsctl apps where` | Where each app runs, its VPN name and where that name leads |
-| `sudo hsctl apps move APP --to NAME` | Move an app to a registered machine, to `vps`, or back with `--to homeserver` |
+| `sudo hsctl apps move APP... --to NAME` | Move one app or several to a registered machine, to `vps`, or back with `--to homeserver`. Several are moved one after the other |
 | `hsctl apps remove-old APP --confirm APP` | Delete the stopped copy the app left where it ran before |
 
 | Flag | On | Meaning |
 |---|---|---|
+| `--all` | `apps move` | Instead of naming apps: every app that can go there. Pi-hole, an app that is switched off and one whose old copy is kept elsewhere are left out, and said why |
 | `--snapshot ID` | `apps move` | Restore this older snapshot instead of the app as it is now (ids: `hsctl backup list`). What changed since stays behind in the old copy |
 | `--latest` | `apps move` | From a server: restore the newest snapshot there is, without fetching what changed on the server since |
 | `--source-gone` | `apps move` | The server the app runs on can't be reached: nothing is stopped or fetched there and no old copy is kept. Needs `--snapshot` or `--latest` |
@@ -227,6 +228,9 @@ a VPS provider, or on the control plane's VPS, and come back. The steps and what
 - A move stops the app where it runs, backs it up, restores that snapshot at the new place
   and starts it there. If any step fails, or you press Ctrl-C, the app is started again
   where it was and what was made at the new place is removed.
+- Several apps (named, or `--all`) are moved one after the other, each as above. Every app
+  is checked before the first one moves. If a move fails, the apps before it stay moved
+  and the rest aren't started: the same command again moves what is left.
 - `hsctl updates` doesn't check or update an app on another server.
 - After a move away the app is reached at its VPN name only, also while this server is off.
   Its port is published on the other machine's `127.0.0.1` too, for `ssh -L`. Nothing is

@@ -263,21 +263,35 @@ func (s *Server) handleAppsToggle(w http.ResponseWriter, r *http.Request) {
 // snapshotShape is a snapshot as the move form names it: restic's hex id, or the start of one.
 var snapshotShape = regexp.MustCompile(`^[0-9a-f]{8,64}$`)
 
-// handleAppsMove starts `hsctl apps move APP --to PLACE [--snapshot ID]`, for an app and a place
-// the page offers together.
+// handleAppsMove starts `hsctl apps move APP... --to PLACE [--snapshot ID]`, for apps and a place
+// the page offers together: every app ticked has to be able to go there.
 func (s *Server) handleAppsMove(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/admin/apps", http.StatusSeeOther)
 		return
 	}
-	app, to, snap := r.FormValue("app"), r.FormValue("to"), strings.TrimSpace(r.FormValue("snapshot"))
+	to, snap := r.FormValue("to"), strings.TrimSpace(r.FormValue("snapshot"))
+	var apps []string
+	for _, app := range r.Form["app"] {
+		if !slices.Contains(apps, app) {
+			apps = append(apps, app)
+		}
+	}
+	if len(apps) == 0 {
+		http.Error(w, "Choose the apps to move.", http.StatusBadRequest)
+		return
+	}
+	for _, app := range apps {
+		switch {
+		case !layout.IsApp(app):
+			http.Error(w, "Choose the apps to move.", http.StatusBadRequest)
+			return
+		case layout.HomeOnly[app] != "":
+			http.Error(w, app+" can't be moved: "+layout.HomeOnly[app]+".", http.StatusBadRequest)
+			return
+		}
+	}
 	switch {
-	case !layout.IsApp(app):
-		http.Error(w, "Choose the app to move.", http.StatusBadRequest)
-		return
-	case layout.HomeOnly[app] != "":
-		http.Error(w, app+" can't be moved: "+layout.HomeOnly[app]+".", http.StatusBadRequest)
-		return
 	case to != relocate.Home && to != relocate.VPS && relocate.ValidName(to) != nil:
 		http.Error(w, "Choose where to move it.", http.StatusBadRequest)
 		return
@@ -286,36 +300,45 @@ func (s *Server) handleAppsMove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	plan := s.movePlan(nil)
-	i := slices.IndexFunc(plan.Apps, func(a moveApp) bool { return a.Dir == app })
-	if i < 0 || !slices.Contains(plan.Apps[i].To, to) {
-		http.Error(w, app+" can't be moved to "+placeWords(to)+" as things are — nothing was started. The Apps page says what is missing.", http.StatusBadRequest)
-		return
+	for _, app := range apps {
+		i := slices.IndexFunc(plan.Apps, func(a moveApp) bool { return a.Dir == app })
+		if i < 0 || !slices.Contains(plan.Apps[i].To, to) {
+			http.Error(w, app+" can't be moved to "+placeWords(to)+" as things are — nothing was started. The Apps page says what is missing.", http.StatusBadRequest)
+			return
+		}
 	}
-	args := []string{"apps", "move", app, "--to", to}
+	args := append(append([]string{"apps", "move"}, apps...), "--to", to)
 	if snap != "" {
 		args = append(args, "--snapshot", snap)
 	}
 	// Checked here as well as by hsctl, like the deletion of an old copy: the move back replaces
 	// the only copy of what was written to the app on that server.
 	confirm := strings.TrimSpace(r.FormValue("confirm"))
-	if slices.ContainsFunc(plan.Unsaved, func(u unsavedCopy) bool { return u.App == app }) && confirm != app {
-		http.Error(w, "The copy of "+app+" kept on "+placeWords(to)+" holds data no backup has, and this move replaces it. Type "+
-			app+" in the confirmation field to go ahead — nothing was started.", http.StatusForbidden)
-		return
+	for _, app := range apps {
+		if slices.ContainsFunc(plan.Unsaved, func(u unsavedCopy) bool { return u.App == app }) && confirm != app {
+			http.Error(w, "The copy of "+app+" kept on "+placeWords(to)+" holds data no backup has, and this move replaces it. Type "+
+				app+" in the confirmation field to go ahead — nothing was started.", http.StatusForbidden)
+			return
+		}
 	}
 	// A move can also meet a copy nothing here records (one a cut-off move left at the new
 	// place): it stops then and asks for the app's name, which is typed here for the next run.
-	// Only ever the name of the app being moved: anything else is a slip.
-	switch confirm {
-	case "":
-	case app:
-		args = append(args, "--confirm", app)
+	// Only ever the name of an app being moved: anything else is a slip.
+	switch {
+	case confirm == "":
+	case slices.Contains(apps, confirm):
+		args = append(args, "--confirm", confirm)
 	default:
-		http.Error(w, "The confirmation field takes the name of the app being moved ("+app+"), and only when a move asked for it. "+
-			"Empty it, or type "+app+" — nothing was started.", http.StatusBadRequest)
+		names := strings.Join(apps, ", ")
+		http.Error(w, "The confirmation field takes the name of the app being moved ("+names+"), and only when a move asked for it. "+
+			"Empty it, or type the name it asked for — nothing was started.", http.StatusBadRequest)
 		return
 	}
-	if j, ok := s.startJob(w, r, "apps-move", "Move "+app+" to "+placeWords(to), args); ok {
+	title := "Move " + apps[0] + " to " + placeWords(to)
+	if len(apps) > 1 {
+		title = "Move " + strings.Join(apps[:len(apps)-1], ", ") + " and " + apps[len(apps)-1] + " to " + placeWords(to)
+	}
+	if j, ok := s.startJob(w, r, "apps-move", title, args); ok {
 		writeJobID(w, j)
 	}
 }
@@ -553,12 +576,15 @@ const appsTmpl = `{{head "Apps"}}{{shell "apps"}}
 {{if .NoToken}}<div class="note">The other servers need a Cloudflare token of their own, for the certificate of the app names. Store it below.</div>{{end}}
 {{if .NoServers}}<div class="note">There's no machine to move an app to yet. Make one at a VPS provider, or add one of your own, under Servers below.</div>{{end}}
 
-{{if .Apps}}<form method="post" action="/admin/apps/move" data-job="1" data-reload="1" data-confirm="Move the app now? It is stopped until it runs at the new place, which can take several minutes. If anything fails, it is started again where it was.">
+{{if .Apps}}<form method="post" action="/admin/apps/move" data-job="1" data-reload="1" data-confirm="Move now? Each app is stopped until it runs at the new place, one after the other, which can take several minutes each. If a move fails, that app is started again where it was, and the apps after it aren't moved.">
+  <div class="field"><label for="mvto">Move to</label>
+    <select class="in" id="mvto" name="to" style="max-width:28em">{{range .Places}}<option value="{{.ID}}">{{.Label}}</option>{{end}}</select></div>
+  <div class="field"><label>Apps</label>
+    <div id="mvapps">{{if gt (len .Apps) 1}}<label class="pick"><input type="checkbox" id="mvall"><span><b>All of them</b><small>Every app below that can go there, moved one after the other</small></span></label>{{end}}
+{{range .Apps}}<label class="pick"><input type="checkbox" name="app" value="{{.Dir}}" data-to="{{.ToList}}"><span><b>{{.Name}}</b><small>on {{.On}}</small></span></label>
+{{end}}</div>
+    <p class="hint">An app that can't go to the place chosen is greyed out: one whose old copy is kept somewhere goes back only there.</p></div>
   <div class="cols">
-  <div class="field"><label for="mvapp">App</label>
-    <select class="in" id="mvapp" name="app">{{range .Apps}}<option value="{{.Dir}}" data-to="{{.ToList}}">{{.Name}} (on {{.On}})</option>{{end}}</select></div>
-  <div class="field"><label for="mvto">Move it to</label>
-    <select class="in" id="mvto" name="to">{{range .Places}}<option value="{{.ID}}">{{.Label}}</option>{{end}}</select></div>
   <div class="field"><label for="mvsnap">With its data from</label>
     <select class="in" id="mvsnap" name="snapshot"><option value="">A fresh backup taken now</option>{{range .Snapshots}}<option value="{{.ID}}">The snapshot of {{.Label}}</option>{{end}}</select>
     <p class="hint">{{if .SnapErr}}The older snapshots can't be listed: {{.SnapErr}}{{else}}With an older snapshot, what changed since then is not moved. From this server, it is in the backup the move takes first, and in the old copy here only until the next backup. From another server no backup is taken: it stays only in the old copy there.{{end}}</p></div>
@@ -639,15 +665,30 @@ const appsTmpl = `{{head "Apps"}}{{shell "apps"}}
   function byHash(){ if(location.hash==='#move') p.open=true; }
   window.addEventListener('hashchange', byHash); byHash();
   p.addEventListener('toggle', function(){ try{ sessionStorage.setItem('hsmove', p.open?'1':''); }catch(e){} });
-  // Only the places the chosen app can go to are offered.
-  var app=document.getElementById('mvapp'), to=document.getElementById('mvto');
-  if(!app || !to) return;
+  // Only the apps that can go to the place chosen can be ticked; "All of them" ticks every one.
+  var to=document.getElementById('mvto'), all=document.getElementById('mvall');
+  var boxes=document.querySelectorAll('#mvapps input[name=app]');
+  if(!to || !boxes.length) return;
+  var btn=to.form.querySelector('button.btn');
   function fit(){
-    var ok=(app.options[app.selectedIndex].dataset.to||'').split(' '), first=null;
-    for(var i=0;i<to.options.length;i++){ var o=to.options[i], on=ok.indexOf(o.value)>=0; o.hidden=!on; o.disabled=!on; if(on && !first) first=o; }
-    if(first && (to.selectedIndex<0 || to.options[to.selectedIndex].disabled)) first.selected=true;
+    var can=0, n=0;
+    for(var i=0;i<boxes.length;i++){
+      var b=boxes[i], ok=(b.dataset.to||'').split(' ').indexOf(to.value)>=0;
+      b.disabled=!ok; if(!ok) b.checked=false;
+      b.parentNode.style.opacity=ok?'':'.5';
+      if(ok){ can++; if(boxes.length===1) b.checked=true; }
+      if(b.checked) n++;
+    }
+    if(all){ all.disabled=can===0; all.checked=can>0 && n===can; all.indeterminate=n>0 && n<can; }
+    if(btn) btn.disabled=n===0;
   }
-  app.addEventListener('change', fit); fit();
+  to.addEventListener('change', fit);
+  for(var i=0;i<boxes.length;i++) boxes[i].addEventListener('change', fit);
+  if(all) all.addEventListener('change', function(){
+    for(var i=0;i<boxes.length;i++){ if(!boxes[i].disabled) boxes[i].checked=all.checked; }
+    fit();
+  });
+  fit();
 })();
 (function(){
   // The regions and plans offered are the chosen provider's.
