@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/infra"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/layout"
@@ -19,7 +20,8 @@ import (
 // command again moves the rest, since an app that is there already is passed over.
 
 // MoveMany moves apps to o.To in the order given, each as Move moves it, with o's choices (o.App
-// is ignored). o.Confirm is an app's name, and goes to that app's move alone.
+// is ignored). o.Confirm names the apps whose moves were confirmed (ConfirmNames): each name goes
+// to that app's move alone, so that several apps that each ask can be moved together.
 func (s *Service) MoveMany(apps []string, o MoveOptions) error {
 	to := strings.TrimSpace(o.To)
 	cfg, st := s.Store.Loaded(), s.LoadState()
@@ -93,13 +95,21 @@ func (s *Service) Movable(to string, o MoveOptions) (apps, left []string) {
 	return apps, left
 }
 
-// one is o for app's own move: the confirmation goes along only when it is app's name.
+// one is o for app's own move: the confirmation goes along only when it names app.
 func one(o MoveOptions, app string) MoveOptions {
 	o.App = app
-	if strings.TrimSpace(o.Confirm) != app {
+	if slices.Contains(ConfirmNames(o.Confirm), app) {
+		o.Confirm = app
+	} else {
 		o.Confirm = ""
 	}
 	return o
+}
+
+// ConfirmNames are the apps' names a confirmation for a move of several apps holds, separated by
+// commas or spaces: --confirm vaultwarden,nextcloud.
+func ConfirmNames(confirm string) []string {
+	return strings.FieldsFunc(confirm, func(r rune) bool { return r == ',' || unicode.IsSpace(r) })
 }
 
 // there reports whether app runs on to already, with nothing to give up first: Move would say

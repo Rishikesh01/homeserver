@@ -390,7 +390,7 @@ func TestAppsMoveForms(t *testing.T) {
 			{"move several: one that isn't an app", move, url.Values{"app": {"imagetools", "../../etc"}, "to": {"nas"}}, 400, "Choose the app"},
 			{"move several: Pi-hole among them", move, url.Values{"app": {"imagetools", "pihole"}, "to": {"nas"}}, 400, "pihole can't be moved"},
 			{"move several: a name to confirm that isn't one of them", move, url.Values{"app": {"imagetools", "it-tools"}, "to": {"nas"}, "confirm": {"vaultwarden"}},
-				400, "takes the name of the app being moved (imagetools, it-tools)"},
+				400, "takes the names of the apps being moved (imagetools, it-tools)"},
 			{"move: a snapshot that is a flag", move, url.Values{"app": {"imagetools"}, "to": {"nas"}, "snapshot": {"--latest"}}, 400, "snapshot ID"},
 			{"move: the snapshot called latest", move, url.Values{"app": {"imagetools"}, "to": {"nas"}, "snapshot": {"latest"}}, 400, "snapshot ID"},
 			{"move: a snapshot of two words", move, url.Values{"app": {"imagetools"}, "to": {"nas"}, "snapshot": {"a1a1a1a1 --source-gone"}}, 400, "snapshot ID"},
@@ -497,6 +497,8 @@ func TestAppsMoveForms(t *testing.T) {
 				"apps-move", "Move imagetools and it-tools to nas", []string{"apps", "move", "imagetools", "it-tools", "--to", "nas"}},
 			{"move several, one ticked twice, with one's name typed", "/admin/apps/move", url.Values{"app": {"imagetools", "it-tools", "imagetools"}, "to": {"nas"}, "confirm": {"it-tools"}},
 				"apps-move", "Move imagetools and it-tools to nas", []string{"apps", "move", "imagetools", "it-tools", "--to", "nas", "--confirm", "it-tools"}},
+			{"move several, with two names typed", "/admin/apps/move", url.Values{"app": {"imagetools", "it-tools"}, "to": {"nas"}, "confirm": {" it-tools, imagetools  it-tools"}},
+				"apps-move", "Move imagetools and it-tools to nas", []string{"apps", "move", "imagetools", "it-tools", "--to", "nas", "--confirm", "it-tools,imagetools"}},
 			{"move back to the old copy on a machine, from a snapshot", "/admin/apps/move", url.Values{"app": {"it-tools"}, "to": {"nas"}, "snapshot": {"a1a1a1a1"}},
 				"apps-move", "Move it-tools to nas", []string{"apps", "move", "it-tools", "--to", "nas", "--snapshot", "a1a1a1a1"}},
 			{"delete an old copy: the word as hsctl has it, however it was typed", "/admin/apps/remove-old", url.Values{"app": {"vaultwarden"}, "confirm": {"  bin-vaultwarden\n"}, "unreachable": {"1"}},
@@ -723,6 +725,29 @@ func TestAppsMoveOverUnsavedCopy(t *testing.T) {
 		t.Fatalf("another app's move: %d %q", resp.StatusCode, body)
 	}
 	if want := []string{"apps", "move", "imagetools", "--to", "nas"}; len(jr.started) != 1 || !slices.Equal(jr.started[0].args, want) {
+		t.Errorf("started %+v, want %v", jr.started, want)
+	}
+
+	// Two apps that each replace such a copy are moved together once both names are typed.
+	d.s.Move = &fakeMover{servers: []relocate.ServerStatus{server("nas", "ops", "nas.example.net", 0)},
+		apps: map[string]relocate.Placement{"it-tools": {On: "homeserver", Previous: "nas", Unsaved: true},
+			"vaultwarden": {On: "homeserver", Previous: "nas", Unsaved: true}}}
+	jr.started = nil
+	both := []string{"vaultwarden", "it-tools"}
+	for _, typed := range []string{"", "it-tools", "vaultwarden", "vaultwarden it-tools nas"} {
+		resp, body := d.post("/admin/apps/move", url.Values{"app": both, "to": {"nas"}, "confirm": {typed}})
+		if resp.StatusCode != 403 || !strings.Contains(body, "holds data no backup has") {
+			t.Errorf("both moved back with %q typed: %d %q", typed, resp.StatusCode, body)
+		}
+	}
+	if len(jr.started) != 0 {
+		t.Fatalf("a refused move started a job: %+v", jr.started)
+	}
+	if resp, body := d.post("/admin/apps/move", url.Values{"app": both, "to": {"nas"}, "confirm": {"it-tools vaultwarden"}}); resp.StatusCode != 200 {
+		t.Fatalf("both moved back, confirmed: %d %q", resp.StatusCode, body)
+	}
+	if want := []string{"apps", "move", "vaultwarden", "it-tools", "--to", "nas", "--confirm", "it-tools,vaultwarden"}; len(jr.started) != 1 ||
+		!slices.Equal(jr.started[0].args, want) {
 		t.Errorf("started %+v, want %v", jr.started, want)
 	}
 }

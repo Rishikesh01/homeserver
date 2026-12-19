@@ -219,11 +219,11 @@ a VPS provider, or on the control plane's VPS, and come back. The steps and what
 | `--latest` | `apps move` | From a server: restore the newest snapshot there is, without fetching what changed on the server since |
 | `--source-gone` | `apps move` | The server the app runs on can't be reached: nothing is stopped or fetched there and no old copy is kept. Needs `--snapshot` or `--latest` |
 | `--unreachable` | `apps remove-old` | If the server with the old copy can't be reached, forget the copy instead. Nothing is deleted on that machine |
-| `--confirm APP` | `apps move` | Only when the move replaces an old copy that holds data no backup has (after a move away from a server with `--snapshot` or `--latest`). The move says so and asks |
+| `--confirm APP` | `apps move` | Only when the move replaces an old copy that holds data no backup has (after a move away from a server with `--snapshot` or `--latest`). The move says so and asks. Moving several apps, it asks for each in turn; without a terminal, name them all with commas between: `--confirm vaultwarden,nextcloud` |
 | `--provider`, `--region` | `server create` | The VPS provider (one whose manifest says `app_servers`: `hsctl infra providers`) and its region. Both may be left out when the server was made before |
 | `--plan` | `server create` | The server's size (default: the provider's own default) |
 | `--confirm` | `server create`, `server destroy` | The name to type: for `create`, when Terraform would make the server anew; for `destroy`, the server's name |
-| `--force` | `server destroy` | Delete it with apps on it: bring each one home first (from its newest snapshot if the server doesn't answer), delete their old copies there and give up unfinished moves there. Needs `sudo` while anything of an app is on it |
+| `--force` | `server destroy` | Delete it with apps on it: bring each one home first, or back to the server its old copy is kept on (from its newest snapshot if the server doesn't answer), delete their old copies there and give up unfinished moves there. Needs `sudo` while anything of an app is on it |
 
 - A move stops the app where it runs, backs it up, restores that snapshot at the new place
   and starts it there. If any step fails, or you press Ctrl-C, the app is started again

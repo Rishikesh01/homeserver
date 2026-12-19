@@ -113,6 +113,10 @@ run "an_app_server_opens_only_ssh_from_the_homeserver" {
     error_message = "An app server's first boot must install hsctl's key, then run launch.sh."
   }
   assert {
+    condition     = strcontains(digitalocean_droplet.control_plane.user_data, "chage -d")
+    error_message = "An app server has no key record, so DigitalOcean expires its root password: the first boot must lift that, or hsctl's logins are refused."
+  }
+  assert {
     condition     = digitalocean_tag.hsctl.name == "managed-by-hsctl-homeserver-apps-media"
     error_message = "An app server's tag must be its own, so deleting it leaves the others' tags alone."
   }

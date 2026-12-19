@@ -159,12 +159,14 @@ sudo hsctl server destroy media --force
 ```
 
 (the **Force** box in the dashboard). First, each app on the server is brought home with its
-data as it is there. Only if the server doesn't answer is an app brought home from its newest
-snapshot instead, and what was written to it there since that backup is lost. If the server
-answers but an app can't be brought home, it stops there and the server is kept. Old copies on
-the server are deleted (or forgotten, if the server doesn't answer), so that app's last move
-can't be undone any more, and an unfinished move there is given up: the app stays where it runs.
-Only then is the server deleted.
+data as it is there, or back to the server its old copy is kept on, if that is another one: a
+move goes back only there. Only if the server doesn't answer is an app brought back from its
+newest snapshot instead, and what was written to it there since that backup is lost. If the
+server answers but an app can't be brought back, it stops there and the server is kept, and
+so it is when you press Ctrl-C. Old copies on the server are deleted (or forgotten, if the
+server doesn't answer), so that app's last move can't be undone any more, and an unfinished
+move there is given up: the app stays where it runs, and is started again if that move had
+stopped it. Only then is the server deleted.
 
 While a server for apps stands, the provider of your own that made it can't be replaced or
 removed, and `hsctl uninstall` names it with the command that deletes it.

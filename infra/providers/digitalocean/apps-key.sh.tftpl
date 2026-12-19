@@ -12,3 +12,8 @@ for home in /root $(getent passwd 1000 | cut -d: -f6); do
   chmod 600 "$home/.ssh/authorized_keys"
   chown -R "$(stat -c %u:%g "$home")" "$home/.ssh"
 done
+# A Droplet made without a key record at DigitalOcean, as an app server is, gets a root password
+# that is mailed to the account and expired, so that the first login has to change it. hsctl's
+# logins have no terminal to change it at, and would be refused: root logs in with the key above,
+# so the change is no longer asked for. (No other password is set or changed.)
+chage -d "$(date +%Y-%m-%d)" root || true

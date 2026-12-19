@@ -311,11 +311,23 @@ func (s *Server) handleAppsMove(w http.ResponseWriter, r *http.Request) {
 	if snap != "" {
 		args = append(args, "--snapshot", snap)
 	}
+	// The confirmation field names the apps whose moves asked for their names: several, with
+	// spaces or commas between. Only ever apps being moved: anything else is a slip, and then
+	// nothing typed there counts.
+	var confirmed []string
+	slip := false
+	for _, n := range relocate.ConfirmNames(r.FormValue("confirm")) {
+		switch {
+		case !slices.Contains(apps, n):
+			slip = true
+		case !slices.Contains(confirmed, n):
+			confirmed = append(confirmed, n)
+		}
+	}
 	// Checked here as well as by hsctl, like the deletion of an old copy: the move back replaces
 	// the only copy of what was written to the app on that server.
-	confirm := strings.TrimSpace(r.FormValue("confirm"))
 	for _, app := range apps {
-		if slices.ContainsFunc(plan.Unsaved, func(u unsavedCopy) bool { return u.App == app }) && confirm != app {
+		if slices.ContainsFunc(plan.Unsaved, func(u unsavedCopy) bool { return u.App == app }) && (slip || !slices.Contains(confirmed, app)) {
 			http.Error(w, "The copy of "+app+" kept on "+placeWords(to)+" holds data no backup has, and this move replaces it. Type "+
 				app+" in the confirmation field to go ahead — nothing was started.", http.StatusForbidden)
 			return
@@ -323,16 +335,17 @@ func (s *Server) handleAppsMove(w http.ResponseWriter, r *http.Request) {
 	}
 	// A move can also meet a copy nothing here records (one a cut-off move left at the new
 	// place): it stops then and asks for the app's name, which is typed here for the next run.
-	// Only ever the name of an app being moved: anything else is a slip.
 	switch {
-	case confirm == "":
-	case slices.Contains(apps, confirm):
-		args = append(args, "--confirm", confirm)
-	default:
-		names := strings.Join(apps, ", ")
-		http.Error(w, "The confirmation field takes the name of the app being moved ("+names+"), and only when a move asked for it. "+
+	case slip && len(apps) == 1:
+		http.Error(w, "The confirmation field takes the name of the app being moved ("+apps[0]+"), and only when a move asked for it. "+
 			"Empty it, or type the name it asked for — nothing was started.", http.StatusBadRequest)
 		return
+	case slip:
+		http.Error(w, "The confirmation field takes the names of the apps being moved ("+strings.Join(apps, ", ")+"), and only those "+
+			"a move asked for. Empty it, or type the names they asked for, with spaces between — nothing was started.", http.StatusBadRequest)
+		return
+	case len(confirmed) > 0:
+		args = append(args, "--confirm", strings.Join(confirmed, ","))
 	}
 	title := "Move " + apps[0] + " to " + placeWords(to)
 	if len(apps) > 1 {
@@ -592,7 +605,7 @@ const appsTmpl = `{{head "Apps"}}{{shell "apps"}}
   <div class="field"><label for="mvconfirm">Confirmation name</label>
     {{range .Unsaved}}<p class="hint" style="margin:0 0 8px">Moving {{.Name}} back to {{.On}} replaces the copy kept there, which holds data no backup has. To go ahead, type <code>{{.App}}</code>.</p>{{end}}
     <input class="in" id="mvconfirm" name="confirm" placeholder="(usually empty)" autocomplete="off" style="max-width:20em">
-    <p class="hint">Only if {{if .Unsaved}}an app is named above, or {{end}}an earlier move stopped and asked for <code>--confirm</code> with the app's name: it found a copy of the app at the new place that it would replace. Type that name here and move again.</p></div>
+    <p class="hint">Only if {{if .Unsaved}}an app is named above, or {{end}}an earlier move stopped and asked for <code>--confirm</code> with the app's name: it found a copy of the app at the new place that it would replace. Type that name here and move again. Several: with spaces between.</p></div>
   <button class="btn">Move</button>
 </form>{{else if not (or .RemoteOff .NoToken .NoServers)}}<p class="hint">No app can be moved right now: an app has to be switched on to move.</p>{{end}}
 
@@ -606,7 +619,7 @@ const appsTmpl = `{{head "Apps"}}{{shell "apps"}}
 <form method="post" action="/admin/apps/server/destroy" data-job="1" data-reload="1">
   <input type="hidden" name="name" value="{{.Name}}">
   <p class="hint" style="margin:0 0 8px">Deletes the server at its provider, with its address and firewall, and everything on it. {{if .Uses}}It still holds: {{range .Uses}}{{.}}; {{end}}so it is only deleted with the box below ticked.{{else}}Nothing of the apps is on it.{{end}} Type <code>{{.Name}}</code> to confirm.</p>
-  <p><label><input type="checkbox" name="force" value="1"> Force: first bring every app on it home (with its data as it is there if the server answers, otherwise from its newest backup — then what was written there since that backup is lost), and give up its old copies and unfinished moves</label></p>
+  <p><label><input type="checkbox" name="force" value="1"> Force: first bring every app on it home, or back to the machine its old copy is kept on (with its data as it is there if the server answers, otherwise from its newest backup — then what was written there since that backup is lost), and give up its old copies and unfinished moves</label></p>
   <div class="row"><input class="in" name="confirm" autocomplete="off" required aria-label="Type {{.Name}} to confirm" style="max-width:20em">
   <button class="btn red">Delete the server</button></div>
 </form></details></td></tr>{{end}}

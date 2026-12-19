@@ -142,3 +142,35 @@ func TestMovable(t *testing.T) {
 		t.Errorf("--all home moves %q, leaves out %q", apps, left)
 	}
 }
+
+// TestMoveManyTakesANameForEach: when more than one of the apps asks for its name, each name
+// goes to its own app's move, and the apps move together once every one is given.
+func TestMoveManyTakesANameForEach(t *testing.T) {
+	w := newWorld(t)
+	w.killed(t, "publish vaultwarden nas", move("vaultwarden", "nas"))
+	w.killed(t, "publish stirling nas", move("stirling", "nas"))
+	home := relocate.MoveOptions{To: relocate.Home}
+	both := []string{"vaultwarden", "stirling"}
+
+	asksFirst(t, w.svc.MoveMany(both, home), "vaultwarden", "Give up the move")
+	home.Confirm = "vaultwarden"
+	asksFirst(t, w.svc.MoveMany(both, home), "stirling", "Give up the move")
+	home.Confirm = "stirling"
+	asksFirst(t, w.svc.MoveMany(both, home), "vaultwarden", "Give up the move")
+	if len(w.state().Apps) != 2 {
+		t.Fatalf("a move was given up before both were confirmed: %+v", w.state().Apps)
+	}
+
+	home.Confirm = "stirling, vaultwarden"
+	if err := w.svc.MoveMany(both, home); err != nil {
+		t.Fatalf("%v\n%s", err, w.out.String())
+	}
+	if len(w.state().Apps) != 0 {
+		t.Errorf("still recorded: %+v", w.state().Apps)
+	}
+	for _, c := range []string{"vaultwarden", "stirling-pdf"} {
+		if !running(w.home, c) {
+			t.Errorf("%s doesn't run at home", c)
+		}
+	}
+}

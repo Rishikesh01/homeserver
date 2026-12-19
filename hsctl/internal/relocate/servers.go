@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Rishikesh01/homeserver/hsctl/internal/interrupt"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/layout"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/remote"
 )
@@ -262,13 +263,15 @@ func (s *Service) Uses(name string) []string { return s.LoadState().uses(name) }
 // Evacuate clears everything of the apps off a server that is about to be deleted with all on it
 // (hsctl server destroy --force):
 //
-//   - an app that runs there comes home. With its data as it is there when the server answers and
-//     the move works; otherwise from its newest snapshot, and what was written there since that
-//     backup is lost;
+//   - an app that runs there comes home, or back to the place its old copy is kept (EvacuatesTo).
+//     With its data as it is there when the server answers and the move works; otherwise from its
+//     newest snapshot, and what was written there since that backup is lost;
 //   - an app's old copy there is deleted, or forgotten when the server can't be reached;
-//   - a move there that never finished is given up: the app stays where it runs.
+//   - a move there that never finished is given up: the app stays where it runs, and is started
+//     there again if that move had stopped it.
 //
-// It stops at the first thing it can't do, and says what it has done by then.
+// It stops at the first thing it can't do, and when it is told to stop (Ctrl-C), and says what it
+// has done by then.
 func (s *Service) Evacuate(name string) error {
 	if name == Home || name == VPS {
 		return fmt.Errorf("%s isn't a server hsctl made", name)
@@ -280,26 +283,37 @@ func (s *Service) Evacuate(name string) error {
 		}
 		switch {
 		case a.place() == name:
-			s.say("\n== bringing %s home from %s ==", app, name)
-			err := s.Move(MoveOptions{App: app, To: Home, Confirm: app})
+			to := evacuatesTo(a)
+			if to == Home {
+				s.say("\n== bringing %s home from %s ==", app, name)
+			} else {
+				s.say("\n== bringing %s back to %s from %s: its old copy is kept there ==", app, placeWords(to), name)
+			}
+			err := s.Move(MoveOptions{App: app, To: to, Confirm: app})
+			// Told to stop, the operator stopped the deletion: nothing more is moved, and above all
+			// no app is brought back as an older snapshot has it.
+			if errors.Is(err, interrupt.ErrStopped) {
+				return fmt.Errorf("bringing %s %s from %s: %w\nThe server is not deleted", app, toWords(to), name, err)
+			}
 			// Only a server that can't be reached has its data given up for the newest snapshot: one
 			// that answers would be deleted with what was written to the app there since.
 			if err != nil && s.answers(name) {
-				return fmt.Errorf("bringing %s home from %s: %w\n%s answers, so %s isn't brought home from an older snapshot instead, "+
-					"and the server is not deleted. To do that all the same: sudo hsctl apps move %s --to homeserver --source-gone --latest",
-					app, name, err, name, app, app)
+				return fmt.Errorf("bringing %s %s from %s: %w\n%s answers, so %s isn't brought %s from an older snapshot instead, "+
+					"and the server is not deleted. To do that all the same: sudo hsctl apps move %s --to %s --source-gone --latest",
+					app, toWords(to), name, err, name, app, toWords(to), app, to)
 			}
 			if err != nil {
-				s.say("%s couldn't be brought home with its data as it is on %s (%s): bringing it home from its newest snapshot instead.",
-					app, name, firstLine(err.Error()))
-				err = s.Move(MoveOptions{App: app, To: Home, SourceGone: true, Latest: true, Confirm: app})
+				s.say("%s couldn't be brought %s with its data as it is on %s (%s): bringing it from its newest snapshot instead.",
+					app, toWords(to), name, firstLine(err.Error()))
+				err = s.Move(MoveOptions{App: app, To: to, SourceGone: true, Latest: true, Confirm: app})
 			}
 			if err != nil {
-				return fmt.Errorf("bringing %s home from %s: %w", app, name, err)
+				return fmt.Errorf("bringing %s %s from %s: %w", app, toWords(to), name, err)
 			}
 		case a.Pending != nil && a.Pending.To == name:
-			s.say("\n== giving up the unfinished move of %s to %s ==", app, name)
-			if err := s.Move(MoveOptions{App: app, To: a.place(), Confirm: app}); err != nil {
+			// Given up as such, whether or not the app had been started there under its name: a move
+			// to where the app runs would only say it runs there already when it hadn't.
+			if err := s.giveUp(s.LoadState(), app, a); err != nil {
 				return fmt.Errorf("giving up the move of %s to %s: %w", app, name, err)
 			}
 		}
@@ -321,6 +335,26 @@ func (s *Service) Evacuate(name string) error {
 		return fmt.Errorf("%s still holds: %s", name, strings.Join(uses, "; "))
 	}
 	return nil
+}
+
+// EvacuatesTo is where Evacuate takes app when the server it runs on is deleted: this box, or
+// the place its old copy is kept. A move goes back only there: one anywhere else would leave
+// that copy behind, with data two moves old.
+func (s *Service) EvacuatesTo(app string) string { return evacuatesTo(s.LoadState().Apps[app]) }
+
+func evacuatesTo(a App) string {
+	if a.Previous != "" && a.Previous != a.place() {
+		return a.Previous
+	}
+	return Home
+}
+
+// toWords is "home", or "back to" a place.
+func toWords(place string) string {
+	if place == Home {
+		return "home"
+	}
+	return "back to " + placeWords(place)
 }
 
 // answers reports whether the server called name can be logged in to now.

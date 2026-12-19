@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Rishikesh01/homeserver/hsctl/internal/interrupt"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/relocate"
 )
 
@@ -142,6 +143,110 @@ func TestEvacuateKeepsWhatAServerThatAnswersHolds(t *testing.T) {
 	}
 	if !running(w.machines[otherHost].state, "vaultwarden") {
 		t.Error("vaultwarden isn't running on media again")
+	}
+}
+
+// TestEvacuateTakesAnAppBackToItsOldCopy: an app whose old copy is on another server goes back
+// there, not home: a move goes back only to where that copy is. From a server that answers or
+// not.
+func TestEvacuateTakesAnAppBackToItsOldCopy(t *testing.T) {
+	for _, gone := range []bool{false, true} {
+		w := newWorld(t)
+		w.made()
+		w.mustMove(move("vaultwarden", "nas"))
+		if err := w.svc.RemoveOld("vaultwarden", "vaultwarden", false); err != nil {
+			t.Fatal(err)
+		}
+		w.mustMove(move("vaultwarden", "media")) // its old copy is on nas
+		if to := w.svc.EvacuatesTo("vaultwarden"); to != "nas" {
+			t.Errorf("EvacuatesTo = %q, want nas", to)
+		}
+		w.machines[otherHost].off = gone
+		if err := w.svc.Evacuate("media"); err != nil {
+			t.Fatalf("gone=%v: %v\n%s", gone, err, w.out.String())
+		}
+		if a := w.state().Apps["vaultwarden"]; a.On != "nas" || a.Previous != "" || a.Pending != nil {
+			t.Errorf("gone=%v: vaultwarden is recorded as %+v, want on nas with nothing kept", gone, a)
+		}
+		if !running(w.machines[serverHost].state, "vaultwarden") || running(w.home, "vaultwarden") {
+			t.Errorf("gone=%v: vaultwarden doesn't run on nas alone", gone)
+		}
+		if uses := w.svc.Uses("media"); len(uses) != 0 {
+			t.Errorf("gone=%v: media still holds %v", gone, uses)
+		}
+		if out := w.out.String(); !strings.Contains(out, "bringing vaultwarden back to nas from media") {
+			t.Errorf("gone=%v: the output doesn't say where vaultwarden goes:\n%s", gone, out)
+		}
+	}
+}
+
+// TestEvacuateGivesUpAMoveCutOffEarly: a move there that was cut off before the app was started
+// there under its name is given up too, and the app, which that move had stopped, runs again
+// where it is.
+func TestEvacuateGivesUpAMoveCutOffEarly(t *testing.T) {
+	w := newWorld(t)
+	w.made()
+	func() {
+		defer func() {
+			w.onDocker = nil
+			if recover() == nil {
+				t.Fatal("the move wasn't cut off")
+			}
+		}()
+		w.onDocker = func(host, dir string, args []string) {
+			if host == otherHost && strings.HasPrefix(strings.Join(args, " "), "compose up") {
+				panic("the process is gone")
+			}
+		}
+		_ = w.svc.Move(move("stirling", "media"))
+	}()
+	if p := w.state().Apps["stirling"].Pending; p == nil || p.To != "media" || p.Named {
+		t.Fatalf("the cut-off move is recorded as %+v", p)
+	}
+	if running(w.home, "stirling-pdf") {
+		t.Fatal("the cut-off move left stirling running at home: nothing to start again")
+	}
+	if err := w.svc.Evacuate("media"); err != nil {
+		t.Fatalf("%v\n%s", err, w.out.String())
+	}
+	if len(w.state().Apps) != 0 {
+		t.Errorf("still recorded: %+v", w.state().Apps)
+	}
+	if !running(w.home, "stirling-pdf") {
+		t.Error("stirling doesn't run at home")
+	}
+	if running(w.machines[otherHost].state, "stirling-pdf") {
+		t.Error("the copy the cut-off move made still runs on media")
+	}
+}
+
+// TestEvacuateStopsWhenTold: Ctrl-C while an app is being brought home stops the evacuation
+// there, even when the server stops answering: the app is not brought home from an older
+// snapshot instead, and the server is kept.
+func TestEvacuateStopsWhenTold(t *testing.T) {
+	w := newWorld(t)
+	w.made()
+	w.mustMove(move("vaultwarden", "media"))
+	w.mustMove(move("stirling", "media"))
+	media := w.machines[otherHost]
+	fire, _ := interruptOn(t, w, "")
+	w.onBackup = func() {
+		w.onBackup = nil
+		fire()
+		media.off = true
+	}
+	err := w.svc.Evacuate("media")
+	if !errors.Is(err, interrupt.ErrStopped) || !strings.Contains(err.Error(), "The server is not deleted") {
+		t.Fatalf("Evacuate = %v\n%s", err, w.out.String())
+	}
+	if strings.Contains(w.out.String(), "newest snapshot instead") {
+		t.Errorf("brought from a snapshot after Ctrl-C:\n%s", w.out.String())
+	}
+	if uses := w.svc.Uses("media"); !slices.Equal(uses, []string{"vaultwarden runs there", "stirling runs there"}) {
+		t.Errorf("after Ctrl-C, media holds %v", uses)
+	}
+	if running(w.home, "vaultwarden") {
+		t.Error("vaultwarden runs at home")
 	}
 }
 

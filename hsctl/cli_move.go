@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"text/tabwriter"
 
@@ -131,14 +132,13 @@ func (a *app) addMoveCmds(apps *cobra.Command) {
 				}
 				fmt.Printf("Moving to %s, one after the other: %s\n", o.To, strings.Join(apps, ", "))
 			}
-			// A confirmation names one app, and goes to that app's move alone: the moves before it
-			// are passed over when it is run again with the name.
-			return a.confirmed(c, func(confirm string) error {
+			return a.confirmedEach(c, func(confirm string) error {
 				o.Confirm = confirm
 				return a.move.MoveMany(apps, o)
 			})
 		}))}
-	move.Flags().String("confirm", "", "the app's name, when the move replaces a copy that may hold data no backup has (the move says so and asks)")
+	move.Flags().String("confirm", "", "the app's name, when the move replaces a copy that may hold data no backup has (the move says so and asks); "+
+		"moving several apps, the names of those that ask, with commas between")
 	move.Flags().Bool("all", false, "every app that can go there: not Pi-hole, not one switched off, and none already there")
 	move.Flags().String("to", "", "where to: a server's name (hsctl server list), vps, or homeserver")
 	move.Flags().String("snapshot", "", "restore this older snapshot's data instead of the app as it is now (ids: hsctl backup list)")
@@ -285,16 +285,17 @@ func (a *app) serverCmd() *cobra.Command {
 		Long: "Deletes a server made with `hsctl server create` at its provider, with its address and firewall, and\n" +
 			"forgets it. Asks for its name first.\n\n" +
 			"It is refused while an app runs there, an app's old copy is kept there, or a move there is unfinished.\n" +
-			"--force deletes it all the same, after clearing it: each app that runs there is brought home, with its\n" +
-			"data as it is there when the server answers, else from its newest backup (what was written there\n" +
-			"since that backup is then lost); old copies there are deleted with it; unfinished moves there are\n" +
-			"given up. Bringing an app home takes a backup and restores files, so --force then needs sudo.",
+			"--force deletes it all the same, after clearing it: each app that runs there is brought home (or back\n" +
+			"to the server its old copy is kept on), with its data as it is there when the server answers, else\n" +
+			"from its newest backup (what was written there since that backup is then lost); old copies there are\n" +
+			"deleted with it; unfinished moves there are given up. Bringing an app back takes a backup and\n" +
+			"restores files, so --force then needs sudo. Ctrl-C stops it between two steps: the server is then kept.",
 		Args: cobra.ExactArgs(1), RunE: a.inRepo(a.locked("server destroy", 0, func(c *cobra.Command, args []string) error {
 			name := args[0]
 			force, _ := c.Flags().GetBool("force")
 			return a.destroyServer(c, name, force)
 		}))}
-	destroy.Flags().Bool("force", false, "delete it even with apps on it: bring them home first (from their newest backup if need be)")
+	destroy.Flags().Bool("force", false, "delete it even with apps on it: bring them home (or back to their old copy) first, from their newest backup if need be")
 	destroy.Flags().String("confirm", "", "the server's name, to confirm deleting it")
 
 	cmd.AddCommand(add, list, remove, check, create, destroy)
@@ -341,8 +342,12 @@ func (a *app) destroyServer(c *cobra.Command, name string, force bool) error {
 		switch {
 		case strings.HasSuffix(u, " runs there"):
 			app := strings.TrimSuffix(u, " runs there")
-			lines = append(lines, fmt.Sprintf("%s runs there: it is brought home first, with its data as it is there if the server answers, "+
-				"else from its newest backup — then what was written to it there since that backup is lost", app))
+			back := "home"
+			if to := a.move.EvacuatesTo(app); to != relocate.Home {
+				back = "back to " + to + " (where its old copy is kept)"
+			}
+			lines = append(lines, fmt.Sprintf("%s runs there: it is brought %s first, with its data as it is there if the server answers, "+
+				"else from its newest backup — then what was written to it there since that backup is lost", app, back))
 		case strings.HasPrefix(u, "the old copy of "):
 			lines = append(lines, "T"+u[1:]+": it is deleted with the server, and that app's last move can't be undone")
 		default:
@@ -404,4 +409,28 @@ func orDash(s string) string {
 		return "-"
 	}
 	return s
+}
+
+// confirmedEach is confirmed for a move of several apps, where more than one may ask for its name:
+// each is asked for in turn (at a terminal; else --confirm names them, with commas between), and
+// the run is started again with every name typed so far. A name goes to its app's move alone; the
+// apps moved before it are passed over when the run starts again.
+func (a *app) confirmedEach(cmd *cobra.Command, run func(confirm string) error) error {
+	flag, _ := cmd.Flags().GetString("confirm")
+	names := relocate.ConfirmNames(flag)
+	for {
+		err := run(strings.Join(names, ","))
+		var ce *infra.ConfirmError
+		if !errors.As(err, &ce) || slices.Contains(names, ce.Want) {
+			return err
+		}
+		if !a.term.CanAsk() {
+			return fmt.Errorf("%w (pass it as --confirm %s)", err, strings.Join(append(slices.Clone(names), ce.Want), ","))
+		}
+		fmt.Fprintf(os.Stderr, "This can't be undone:\n  - %s\n", strings.Join(ce.Losses, "\n  - "))
+		if got := a.term.Ask(fmt.Sprintf("Type %s to go ahead", ce.Want), ""); strings.TrimSpace(got) != ce.Want {
+			return fmt.Errorf("not confirmed — nothing of %s was deleted, and the apps after it weren't moved", ce.Want)
+		}
+		names = append(names, ce.Want)
+	}
 }
