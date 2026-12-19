@@ -163,6 +163,19 @@ type Server struct {
 	Host string `json:"host"`
 	User string `json:"user"`
 	Port int    `json:"port,omitempty"` // 22 when unset
+	// Made is set for a server hsctl made at a VPS provider (hsctl server create): it is deleted
+	// there (hsctl server destroy), never only forgotten, which would leave it running and costing
+	// money.
+	Made *Made `json:"made,omitempty"`
+}
+
+// Made is how hsctl made a server at a VPS provider.
+type Made struct {
+	Provider string `json:"provider"`           // the folder under infra/providers/
+	Region   string `json:"region,omitempty"`   // as it was made in
+	Plan     string `json:"plan,omitempty"`     // as it was asked for; "" for the provider's default
+	Name     string `json:"name,omitempty"`     // its name at the provider
+	SSHFrom  string `json:"ssh_from,omitempty"` // this line's address as its firewall was told it
 }
 
 func (srv Server) addr() string {

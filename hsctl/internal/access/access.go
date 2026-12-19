@@ -108,6 +108,9 @@ type Service struct {
 	// ServerBusy says why the VPS at ip can't be deleted yet (an app was moved onto it), nil when
 	// nothing but the control plane lives there.
 	ServerBusy func(ip string) error
+	// AppServersAt lists the servers for apps made at a provider (hsctl server create): while there
+	// is one, the provider's code is neither changed nor removed.
+	AppServersAt func(provider string) []string
 	// Servers opens the connection to a place an app can run on besides this box: "vps", or a
 	// machine the operator registered (relocate.Service.Open).
 	Servers func(place string) (AppServer, func(), error)
@@ -149,6 +152,7 @@ func New(repo paths.Repo, store Store, tf Terraform, dk Docker, mode VPNMode) *S
 	s.Local = remote.Local{Root: repo.Root, CLI: dk}
 	s.onInterrupt = interrupt.On
 	s.ServerBusy = func(string) error { return nil }
+	s.AppServersAt = func(string) []string { return nil }
 	s.Servers = func(place string) (AppServer, func(), error) {
 		return nil, nil, fmt.Errorf("hsctl has no way to reach %s", place)
 	}
@@ -462,6 +466,10 @@ func (s *Service) AddProvider(id string, files map[string][]byte, replace bool) 
 	if s.TF.Applied(infra.Root(id)) {
 		return provider.Provider{}, fmt.Errorf("a server made by %s is still standing — delete it before changing the code that manages it: hsctl infra destroy %s", id, id)
 	}
+	if made := s.AppServersAt(id); len(made) > 0 {
+		return provider.Provider{}, fmt.Errorf("the server %s made by %s is still standing — delete it before changing the code that manages it: hsctl server destroy %s",
+			made[0], id, made[0])
+	}
 	return provider.Install(s.providersDir(), id, files, replace)
 }
 
@@ -555,6 +563,9 @@ func (s *Service) RemoveProvider(id string) error {
 	}
 	if s.TF.Applied(infra.Root(id)) {
 		return fmt.Errorf("a server made by %s is still standing — delete it first: hsctl infra destroy %s", id, id)
+	}
+	if made := s.AppServersAt(id); len(made) > 0 {
+		return fmt.Errorf("the server %s made by %s is still standing — delete it first: hsctl server destroy %s", made[0], id, made[0])
 	}
 	if err := provider.Remove(s.providersDir(), id); err != nil {
 		return err

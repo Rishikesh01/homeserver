@@ -142,6 +142,8 @@ type Access interface {
 	AddProvider(id string, files map[string][]byte, replace bool) (provider.Provider, error)
 	RemoveProvider(id string) error
 	RefreshProviders(maxAge time.Duration) error
+	// Providers are the VPS providers, with their regions and plans and whether their keys are in.
+	Providers() []access.ProviderStatus
 }
 
 // Mover is where the apps run and the machines they can be moved to, as the Apps page shows
@@ -238,6 +240,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/apps/server/add", s.requireAuth(s.handleServerAdd))
 	mux.HandleFunc("/admin/apps/server/check", s.requireAuth(s.handleServerCheck))
 	mux.HandleFunc("/admin/apps/server/remove", s.requireAuth(s.handleServerRemove))
+	mux.HandleFunc("/admin/apps/server/create", s.requireAuth(s.handleServerCreate))
+	mux.HandleFunc("/admin/apps/server/destroy", s.requireAuth(s.handleServerDestroy))
 	mux.HandleFunc("/admin/updates", s.requireAuth(s.handleUpdatesPage))
 	mux.HandleFunc("/admin/updates/check", s.requireAuth(s.handleUpdatesCheck))
 	mux.HandleFunc("/admin/updates/apply", s.requireAuth(s.handleUpdatesApply))

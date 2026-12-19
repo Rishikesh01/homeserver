@@ -1,13 +1,17 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"text/tabwriter"
 
+	"github.com/Rishikesh01/homeserver/hsctl/internal/access"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/backup"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/infra"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/relocate"
 	"github.com/spf13/cobra"
 )
@@ -115,7 +119,9 @@ func (a *app) serverCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "server", Aliases: []string{"servers"}, Short: "The machines of yours an app can be moved to (hsctl apps move)",
 		Long: "Registers machines of your own that an app can be moved to. hsctl reaches them over SSH with its own\n" +
 			"key and installs nothing of itself there: a machine needs Linux, Docker with its compose plugin usable\n" +
-			"by the login user, and tar. The control plane's VPS needs no registering: it's called vps."}
+			"by the login user, and tar. The control plane's VPS needs no registering: it's called vps.\n\n" +
+			"hsctl can also make such a server at a VPS provider (server create), whatever runs the control plane,\n" +
+			"and delete it again (server destroy)."}
 
 	add := &cobra.Command{Use: "add NAME USER@HOST", Short: "Register a machine, show the key it has to accept, and pin its SSH host key",
 		Args: cobra.ExactArgs(2), RunE: a.inRepo(a.locked("server add", 0, func(c *cobra.Command, args []string) error {
@@ -128,18 +134,22 @@ func (a *app) serverCmd() *cobra.Command {
 		RunE: a.inRepo(func(*cobra.Command, []string) error {
 			servers := a.move.Servers()
 			if len(servers) == 0 {
-				fmt.Println("no servers yet — register one with: hsctl server add <name> <user@host>")
+				fmt.Println("no servers yet — register one with: hsctl server add <name> <user@host>, or make one at a VPS provider: hsctl server create <name> --provider <provider> --region <region>")
 			}
 			tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 			for i, s := range servers {
 				if i == 0 {
-					fmt.Fprintln(tw, "NAME\tLOGIN\tPORT\tHOLDS")
+					fmt.Fprintln(tw, "NAME\tLOGIN\tPORT\tMADE AT\tHOLDS")
 				}
 				port := s.Port
 				if port == 0 {
 					port = 22
 				}
-				fmt.Fprintf(tw, "%s\t%s@%s\t%d\t%s\n", s.Name, s.User, s.Host, port, orDash(strings.Join(s.Uses, "; ")))
+				at := ""
+				if m := s.Made; m != nil {
+					at = m.Provider + " " + m.Region
+				}
+				fmt.Fprintf(tw, "%s\t%s@%s\t%d\t%s\t%s\n", s.Name, s.User, s.Host, port, orDash(at), orDash(strings.Join(s.Uses, "; ")))
 			}
 			if err := tw.Flush(); err != nil {
 				return err
@@ -174,8 +184,157 @@ func (a *app) serverCmd() *cobra.Command {
 			return nil
 		})}
 
-	cmd.AddCommand(add, list, remove, check)
+	create := &cobra.Command{Use: "create NAME", Short: "Make a server for apps at a VPS provider, or bring the one made before up to date",
+		Long: "Makes a server at a VPS provider (hsctl infra providers) that apps can be moved to, whatever runs the\n" +
+			"control plane: NetBird Cloud, this server or a VPS. Nothing on it is open to the internet but SSH from\n" +
+			"this line's address: its apps are reached over the VPN only. It needs the provider's keys, stored once\n" +
+			"(hsctl infra token <provider> --file <file>), and costs what the provider charges for the plan.\n\n" +
+			"hsctl waits until it answers with Docker installed, then lists it as a machine apps can be moved to:\n" +
+			"sudo hsctl apps move <app> --to NAME. Run it again for the same server to bring its firewall up to\n" +
+			"date with this line's address, or to change its plan. Delete it with: hsctl server destroy NAME",
+		Args: cobra.ExactArgs(1), RunE: a.inRepo(a.locked("server create", 0, func(c *cobra.Command, args []string) error {
+			name := args[0]
+			o := access.AppServerOptions{Name: name}
+			o.Provider, _ = c.Flags().GetString("provider")
+			o.Region, _ = c.Flags().GetString("region")
+			o.Plan, _ = c.Flags().GetString("plan")
+			prev, err := a.move.CanMake(name, o.Provider)
+			if err != nil {
+				return err
+			}
+			// Made before: what isn't said again stays as it was.
+			if prev != nil {
+				o.Provider = cmp.Or(o.Provider, prev.Provider)
+				o.Region = cmp.Or(o.Region, prev.Region)
+				o.Plan = cmp.Or(o.Plan, prev.Plan)
+			} else if at := a.access.AppServerProvider(name); at != "" && o.Provider == "" {
+				o.Provider = at // made, and not yet on record: its making broke off
+			}
+			if o.Provider == "" {
+				return errors.New("say which provider to make it at: --provider <name> (hsctl infra providers lists them, with their regions)")
+			}
+			if at := a.access.AppServerProvider(name); at != "" && at != o.Provider {
+				return fmt.Errorf("a server called %s already stands at %s — delete it first (hsctl server destroy %s), or pick another name", name, at, name)
+			}
+			record := func(m access.MadeServer) error {
+				return a.move.RecordMade(name, relocate.Server{Host: m.IP, User: m.User,
+					Made: &relocate.Made{Provider: o.Provider, Region: o.Region, Plan: o.Plan, Name: m.Name, SSHFrom: m.SSHFrom}})
+			}
+			return a.confirmed(c, func(confirm string) error {
+				o.Confirm = confirm
+				m, err := a.access.CreateAppServer(o, a.move.Busy, record)
+				if err != nil {
+					return err
+				}
+				fmt.Printf("\n%s is ready at %s (%s at %s).\n", name, m.IP, m.Name, o.Provider)
+				if fp, _ := access.Keys(a.repo).Pinned(net.JoinHostPort(m.IP, "22")); fp != "" {
+					fmt.Printf("Its SSH host key is pinned: %s\n", fp)
+				}
+				fmt.Printf("Move an app there: sudo hsctl apps move <app> --to %s\n", name)
+				return nil
+			})
+		}))}
+	create.Flags().String("provider", "", "the VPS provider to make it at (hsctl infra providers)")
+	create.Flags().String("region", "", "the provider's region: pick one near the people who use the apps")
+	create.Flags().String("plan", "", "the provider's plan (its size); empty for the provider's default")
+	create.Flags().String("confirm", "", "the name to type when Terraform would replace or delete something")
+
+	destroy := &cobra.Command{Use: "destroy NAME", Short: "Delete a server hsctl made, at its provider (refused while anything of an app is on it, unless --force)",
+		Long: "Deletes a server made with `hsctl server create` at its provider, with its address and firewall, and\n" +
+			"forgets it. Asks for its name first.\n\n" +
+			"It is refused while an app runs there, an app's old copy is kept there, or a move there is unfinished.\n" +
+			"--force deletes it all the same, after clearing it: each app that runs there is brought home, with its\n" +
+			"data as it is there when the server answers, else from its newest backup (what was written there\n" +
+			"since that backup is then lost); old copies there are deleted with it; unfinished moves there are\n" +
+			"given up. Bringing an app home takes a backup and restores files, so --force then needs sudo.",
+		Args: cobra.ExactArgs(1), RunE: a.inRepo(a.locked("server destroy", 0, func(c *cobra.Command, args []string) error {
+			name := args[0]
+			force, _ := c.Flags().GetBool("force")
+			return a.destroyServer(c, name, force)
+		}))}
+	destroy.Flags().Bool("force", false, "delete it even with apps on it: bring them home first (from their newest backup if need be)")
+	destroy.Flags().String("confirm", "", "the server's name, to confirm deleting it")
+
+	cmd.AddCommand(add, list, remove, check, create, destroy)
 	return cmd
+}
+
+// destroyServer is `hsctl server destroy NAME [--force]`.
+func (a *app) destroyServer(c *cobra.Command, name string, force bool) error {
+	if err := relocate.ValidName(name); err != nil {
+		return err
+	}
+	srv, made := a.move.MadeServer(name)
+	prov := a.access.AppServerProvider(name)
+	switch {
+	case made:
+		prov = srv.Made.Provider
+	case prov != "":
+		// Made, but its making broke off before it was recorded.
+	default:
+		if _, registered := a.move.LoadState().Servers[name]; registered {
+			return fmt.Errorf("hsctl didn't make %s, so it can't delete it: to forget the machine, hsctl server remove %s", name, name)
+		}
+		return fmt.Errorf("there's no server called %s that hsctl made — see: hsctl server list", name)
+	}
+	uses := a.move.Uses(name)
+	if len(uses) > 0 && !force {
+		return fmt.Errorf("%s still holds: %s.\nMove the apps away (sudo hsctl apps move <app> --to homeserver) and delete their old copies "+
+			"(hsctl apps remove-old <app>) first, or delete it with everything on it: sudo hsctl server destroy %s --force",
+			name, strings.Join(uses, "; "), name)
+	}
+	if len(uses) > 0 {
+		if err := backup.RequireRoot("server destroy --force", "it brings the apps on the server home, which takes a backup and restores their files with their owners"); err != nil {
+			return err
+		}
+	}
+	lines, _, standing, err := a.access.PlanDestroyAppServer(prov, name)
+	if err != nil {
+		return err
+	}
+	if !standing && !made {
+		return fmt.Errorf("nothing of %s stands at %s any more", name, prov)
+	}
+	for _, u := range uses {
+		switch {
+		case strings.HasSuffix(u, " runs there"):
+			app := strings.TrimSuffix(u, " runs there")
+			lines = append(lines, fmt.Sprintf("%s runs there: it is brought home first, with its data as it is there if the server answers, "+
+				"else from its newest backup — then what was written to it there since that backup is lost", app))
+		case strings.HasPrefix(u, "the old copy of "):
+			lines = append(lines, "T"+u[1:]+": it is deleted with the server, and that app's last move can't be undone")
+		default:
+			lines = append(lines, strings.ToUpper(u[:1])+u[1:]+": it is given up first, and the app stays where it runs")
+		}
+	}
+	if !standing {
+		lines = append(lines, fmt.Sprintf("Nothing of it stands at %s any more: hsctl forgets it", prov))
+	}
+	return a.confirmed(c, func(confirm string) error {
+		if strings.TrimSpace(confirm) != name {
+			return &infra.ConfirmError{Losses: lines, Want: name}
+		}
+		if len(uses) > 0 {
+			if err := a.move.Evacuate(name); err != nil {
+				return fmt.Errorf("%w\nThe server was not deleted. Run this again once that is sorted out", err)
+			}
+		}
+		if standing {
+			// Planned again: the plan saved above was made before the apps came home.
+			if _, want, ok, err := a.access.PlanDestroyAppServer(prov, name); err != nil {
+				return err
+			} else if ok {
+				if err := a.access.DestroyAppServer(prov, name, want); err != nil {
+					return err
+				}
+			}
+		}
+		if err := a.move.ForgetMade(name); err != nil {
+			return err
+		}
+		fmt.Printf("Deleted %s at %s.\n", name, prov)
+		return nil
+	})
 }
 
 func orDash(s string) string {

@@ -86,6 +86,7 @@ func newApp(repo paths.Repo) *app {
 	}
 	// A VPS isn't deleted from under an app that was moved onto it.
 	a.access.ServerBusy = a.move.Busy
+	a.access.AppServersAt = a.move.MadeAt
 	// An app's VPN name follows it: remote access gives the server its front door and its place on
 	// the VPN, over the connection a move has to that server anyway.
 	a.move.Publish = a.access

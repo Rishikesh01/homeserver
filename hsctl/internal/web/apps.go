@@ -10,6 +10,7 @@ import (
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/access"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/layout"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/provider"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/relocate"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/stack"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/vpn"
@@ -59,6 +60,17 @@ type serverRow struct {
 	Name, Login string
 	Uses        []string
 	Removable   bool // one the operator registered (not the control plane's VPS)
+	// MadeAt is where hsctl made it (provider and region) when it did: it is deleted there, not
+	// removed.
+	MadeAt string
+}
+
+// appProvider is a VPS provider a server for apps can be made at.
+type appProvider struct {
+	ID, Name, Cost string
+	HasKeys        bool
+	Regions, Plans []provider.Option
+	DefaultPlan    string
 }
 
 // snapshotOption is a snapshot a move can restore.
@@ -75,7 +87,9 @@ type movePlan struct {
 	Apps                          []moveApp
 	Places                        []movePlace // every place offered to at least one app
 	Servers                       []serverRow
-	Old                           []oldCopy
+	// Providers are the VPS providers that can make a server for apps.
+	Providers []appProvider
+	Old       []oldCopy
 	// Unsaved are the apps whose only move — back to their old copy — replaces data no backup has.
 	Unsaved []unsavedCopy
 }
@@ -114,9 +128,12 @@ func (s *Server) movePlan(tiles []stack.App) movePlan {
 
 	var away []movePlace // the places that aren't this server
 	for _, srv := range s.Move.Servers() {
-		row := serverRow{Name: srv.Name, Login: srv.User + "@" + srv.Host, Uses: srv.Uses, Removable: srv.Name != relocate.VPS}
+		row := serverRow{Name: srv.Name, Login: srv.User + "@" + srv.Host, Uses: srv.Uses, Removable: srv.Name != relocate.VPS && srv.Made == nil}
 		if srv.Port != 0 {
 			row.Login += ":" + strconv.Itoa(srv.Port)
+		}
+		if m := srv.Made; m != nil {
+			row.MadeAt = strings.TrimSpace(m.Provider + " " + m.Region)
 		}
 		label := srv.Name + " (" + srv.Host + ")"
 		if srv.Name == relocate.VPS {
@@ -131,6 +148,13 @@ func (s *Server) movePlan(tiles []stack.App) movePlan {
 		away = append(away, movePlace{relocate.VPS, "The control plane's VPS (" + host + ")"})
 	}
 	p.NoServers = len(away) == 0
+	for _, pr := range s.Access.Providers() {
+		if pr.Problem != "" || !pr.AppServers {
+			continue
+		}
+		p.Providers = append(p.Providers, appProvider{ID: pr.ID, Name: pr.Name, Cost: pr.Cost, HasKeys: pr.HasKeys,
+			Regions: pr.Regions, Plans: pr.Plans, DefaultPlan: pr.Plan()})
+	}
 
 	offered := map[string]bool{}
 	for _, at := range s.Move.Where() {
@@ -390,6 +414,82 @@ func (s *Server) handleServerAdd(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// handleServerCreate starts `hsctl server create NAME --provider P --region R [--plan X]`, for a
+// provider the page offers, with its keys stored, and one of its regions and plans.
+func (s *Server) handleServerCreate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Redirect(w, r, "/admin/apps", http.StatusSeeOther)
+		return
+	}
+	name, prov, region, plan := r.FormValue("name"), r.FormValue("provider"), r.FormValue("region"), r.FormValue("plan")
+	if err := relocate.ValidName(name); err != nil {
+		http.Error(w, "Not started — "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	providers := s.movePlan(nil).Providers
+	i := slices.IndexFunc(providers, func(p appProvider) bool { return p.ID == prov })
+	if i < 0 {
+		http.Error(w, "Choose a provider that can make a server for apps — nothing was started.", http.StatusBadRequest)
+		return
+	}
+	p := providers[i]
+	has := func(opts []provider.Option, id string) bool {
+		return slices.ContainsFunc(opts, func(o provider.Option) bool { return o.ID == id })
+	}
+	switch {
+	case !p.HasKeys:
+		http.Error(w, p.Name+"'s keys aren't stored yet: enter them on the Remote access page, under VPS providers — nothing was started.", http.StatusBadRequest)
+		return
+	case !has(p.Regions, region):
+		http.Error(w, "Choose one of "+p.Name+"'s regions — nothing was started.", http.StatusBadRequest)
+		return
+	case plan != "" && !has(p.Plans, plan) && plan != p.DefaultPlan:
+		http.Error(w, "Choose one of "+p.Name+"'s plans — nothing was started.", http.StatusBadRequest)
+		return
+	}
+	args := []string{"server", "create", name, "--provider", prov, "--region", region}
+	if plan != "" {
+		args = append(args, "--plan", plan)
+	}
+	if j, ok := s.startJob(w, r, "server-create", "Make the server "+name+" at "+p.Name, args); ok {
+		writeJobID(w, j)
+	}
+}
+
+// handleServerDestroy starts `hsctl server destroy NAME --confirm NAME [--force]`, once the
+// operator typed the server's name: checked here as well as by hsctl, so a stray or replayed POST
+// can't delete a server and what is on it.
+func (s *Server) handleServerDestroy(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Redirect(w, r, "/admin/apps", http.StatusSeeOther)
+		return
+	}
+	name := r.FormValue("name")
+	if relocate.ValidName(name) != nil {
+		http.Error(w, "That isn't a server's name — nothing was started.", http.StatusBadRequest)
+		return
+	}
+	i := slices.IndexFunc(s.movePlan(nil).Servers, func(row serverRow) bool { return row.Name == name && row.MadeAt != "" })
+	if i < 0 {
+		http.Error(w, "hsctl didn't make a server called "+name+", so there's none to delete — nothing was started.", http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(r.FormValue("confirm")) != name {
+		http.Error(w, "Type "+name+" to confirm — nothing was deleted.", http.StatusForbidden)
+		return
+	}
+	args := []string{"server", "destroy", name, "--confirm", name}
+	title := "Delete the server " + name
+	if r.FormValue("force") == "1" {
+		args = append(args, "--force")
+		title += ", bringing its apps home first"
+	}
+	s.Log.Warn("server deletion requested", "server", name, "force", r.FormValue("force") == "1", "from", remoteIP(r))
+	if j, ok := s.startJob(w, r, "server-destroy", title, args); ok {
+		writeJobID(w, j)
+	}
+}
+
 // handleServerCheck starts `hsctl server check NAME`; handleServerRemove `hsctl server remove
 // NAME`, which hsctl refuses while something of an app is on the machine.
 func (s *Server) handleServerCheck(w http.ResponseWriter, r *http.Request) {
@@ -448,10 +548,10 @@ const appsTmpl = `{{head "Apps"}}{{shell "apps"}}
 </section>{{end}}
 
 <details class="panel" id="move"><summary>Move an app to another server</summary>
-<p class="muted">Any app but Pi-hole can run on another machine of yours, or on the control plane's VPS. The app is stopped while it moves, a backup is taken, and its data is restored from that backup at the new place. Afterwards it is reached at its VPN name (such as <code>{{.Example}}</code>) from any device on the VPN, also while this server is off. The old copy is kept, stopped, until you delete it.</p>
+<p class="muted">Any app but Pi-hole can run on another machine of yours, on a VPS this server makes for it, or on the control plane's VPS. The app is stopped while it moves, a backup is taken, and its data is restored from that backup at the new place. Afterwards it is reached at its VPN name (such as <code>{{.Example}}</code>) from any device on the VPN, also while this server is off. The old copy is kept, stopped, until you delete it.</p>
 {{if .RemoteOff}}<div class="note">Remote access isn't set up, so an app on another server couldn't be reached. <a href="/admin/remote">Set up remote access</a> first.</div>{{end}}
 {{if .NoToken}}<div class="note">The other servers need a Cloudflare token of their own, for the certificate of the app names. Store it below.</div>{{end}}
-{{if .NoServers}}<div class="note">There's no machine to move an app to yet. Add one under Servers below.</div>{{end}}
+{{if .NoServers}}<div class="note">There's no machine to move an app to yet. Make one at a VPS provider, or add one of your own, under Servers below.</div>{{end}}
 
 {{if .Apps}}<form method="post" action="/admin/apps/move" data-job="1" data-reload="1" data-confirm="Move the app now? It is stopped until it runs at the new place, which can take several minutes. If anything fails, it is started again where it was.">
   <div class="cols">
@@ -472,12 +572,40 @@ const appsTmpl = `{{head "Apps"}}{{shell "apps"}}
 
 <h3>Servers</h3>
 {{if .Servers}}<div class="scroll"><table><tr><th>Name</th><th>Login</th><th>On it</th><th></th></tr>
-{{range .Servers}}<tr><td><b>{{.Name}}</b></td><td><code>{{.Login}}</code></td>
+{{range .Servers}}<tr><td><b>{{.Name}}</b>{{if .MadeAt}}<div class="muted">made at {{.MadeAt}}</div>{{end}}</td><td><code>{{.Login}}</code></td>
   <td>{{range .Uses}}<div>{{.}}</div>{{else}}<span class="muted">nothing</span>{{end}}</td>
   <td><div class="row end"><button class="btn gray sm" data-post="/admin/apps/server/check" data-body="name={{.Name}}" data-ok="Check {{.Name}}" data-confirm="">Check</button>
   {{if .Removable}}<button class="btn gray sm red" data-post="/admin/apps/server/remove" data-body="name={{.Name}}" data-reload="1" data-ok="Remove {{.Name}}" data-confirm="Remove {{.Name}}? This server forgets the machine. Nothing is changed on the machine itself.">Remove</button>{{end}}</div></td></tr>
+{{if .MadeAt}}<tr><td colspan="4"><details class="more"><summary>Delete {{.Name}} at {{.MadeAt}}</summary>
+<form method="post" action="/admin/apps/server/destroy" data-job="1" data-reload="1">
+  <input type="hidden" name="name" value="{{.Name}}">
+  <p class="hint" style="margin:0 0 8px">Deletes the server at its provider, with its address and firewall, and everything on it. {{if .Uses}}It still holds: {{range .Uses}}{{.}}; {{end}}so it is only deleted with the box below ticked.{{else}}Nothing of the apps is on it.{{end}} Type <code>{{.Name}}</code> to confirm.</p>
+  <p><label><input type="checkbox" name="force" value="1"> Force: first bring every app on it home (with its data as it is there if the server answers, otherwise from its newest backup — then what was written there since that backup is lost), and give up its old copies and unfinished moves</label></p>
+  <div class="row"><input class="in" name="confirm" autocomplete="off" required aria-label="Type {{.Name}} to confirm" style="max-width:20em">
+  <button class="btn red">Delete the server</button></div>
+</form></details></td></tr>{{end}}
 {{end}}</table></div>
-<p class="hint">Check logs in and says whether the machine can run an app. A machine can't be removed while an app, or an app's old copy, is on it.</p>{{end}}
+<p class="hint">Check logs in and says whether the machine can run an app. A machine can't be removed or deleted while an app, or an app's old copy, is on it — unless you force the deletion of a server this server made.</p>{{end}}
+
+<details class="more"{{if and .NoServers .Providers}} open{{end}}><summary>Make a server for apps at a VPS provider</summary><div>
+<p>This server makes a VPS for apps and sets it up: Docker, security updates, and its key. Nothing on it is open to the internet but SSH from this line, and its apps are reached over the VPN only — whether NetBird Cloud or a control plane of your own runs it. The provider charges for it from the moment it is made until you delete it here.</p>
+{{if .Providers}}<form method="post" action="/admin/apps/server/create" data-job="1" data-reload="open" data-confirm="Make the server now? The provider charges for it until you delete it. It takes a few minutes.">
+  <div class="cols">
+  <div class="field"><label for="mkname">Name</label>
+    <input class="in" id="mkname" name="name" placeholder="media" pattern="[a-z][a-z0-9-]{1,30}" required autocomplete="off">
+    <p class="hint">Lower-case letters, digits and dashes. It is called homeserver-apps-<i>name</i> at the provider.</p></div>
+  <div class="field"><label for="mkprov">Provider</label>
+    <select class="in" id="mkprov" name="provider">{{range .Providers}}<option value="{{.ID}}"{{if not .HasKeys}} disabled{{end}}>{{.Name}}{{if .Cost}} — {{.Cost}}{{end}}{{if not .HasKeys}} (keys missing){{end}}</option>{{end}}</select>
+    <p class="hint">A provider's keys are entered on the <a href="/admin/remote">Remote access</a> page, under VPS providers.</p></div>
+  <div class="field"><label for="mkregion">Region</label>
+    <select class="in" id="mkregion" name="region">{{range .Providers}}{{$p := .ID}}{{range .Regions}}<option value="{{.ID}}" data-p="{{$p}}">{{.ID}}{{if .Name}} — {{.Name}}{{end}}</option>{{end}}{{end}}</select>
+    <p class="hint">Near the people who use the apps.</p></div>
+  <div class="field"><label for="mkplan">Plan</label>
+    <select class="in" id="mkplan" name="plan">{{range .Providers}}{{$p := .ID}}{{$d := .DefaultPlan}}{{range .Plans}}<option value="{{.ID}}" data-p="{{$p}}"{{if eq .ID $d}} data-d="1"{{end}}>{{.ID}}{{if .Name}} — {{.Name}}{{end}}{{if eq .ID $d}} (default){{end}}</option>{{end}}{{end}}</select></div>
+  </div>
+  <button class="btn gray">Make the server</button>
+</form>{{else}}<p class="hint">No VPS provider here can make a server for apps.</p>{{end}}
+</div></details>
 
 <details class="more"{{if not .Servers}} open{{end}}><summary>Add a machine</summary><div>
 <p>A Linux machine of yours with Docker, its compose plugin and tar. This server logs in over SSH with its own key and installs nothing of itself there. Adding shows the line to put in that user's <code>~/.ssh/authorized_keys</code> on the machine, and the fingerprint of the machine's SSH host key, which is pinned from then on.</p>
@@ -520,5 +648,21 @@ const appsTmpl = `{{head "Apps"}}{{shell "apps"}}
     if(first && (to.selectedIndex<0 || to.options[to.selectedIndex].disabled)) first.selected=true;
   }
   app.addEventListener('change', fit); fit();
+})();
+(function(){
+  // The regions and plans offered are the chosen provider's.
+  var prov=document.getElementById('mkprov');
+  if(!prov) return;
+  // A provider chosen anew gets its first region and its default plan.
+  function fit(sel){
+    var first=null;
+    for(var i=0;i<sel.options.length;i++){ var o=sel.options[i], on=o.dataset.p===prov.value; o.hidden=!on; o.disabled=!on; if(on && (!first || (o.dataset.d && !first.dataset.d))) first=o; }
+    if(first) first.selected=true;
+  }
+  function both(){ fit(document.getElementById('mkregion')); fit(document.getElementById('mkplan')); }
+  if(prov.options[prov.selectedIndex] && prov.options[prov.selectedIndex].disabled){
+    for(var i=0;i<prov.options.length;i++){ if(!prov.options[i].disabled){ prov.selectedIndex=i; break; } }
+  }
+  prov.addEventListener('change', both); both();
 })();
 </script>` + shellEnd

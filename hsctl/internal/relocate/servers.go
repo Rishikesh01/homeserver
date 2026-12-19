@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Rishikesh01/homeserver/hsctl/internal/layout"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/remote"
 )
 
@@ -143,7 +144,8 @@ func (s *Service) Servers() []ServerStatus {
 }
 
 // RemoveServer forgets a server, and its pinned host key. It refuses while an app runs there or
-// left its old copy there: hsctl would no longer know how to reach them.
+// left its old copy there: hsctl would no longer know how to reach them. A server hsctl made at a
+// VPS provider is deleted there instead (hsctl server destroy).
 func (s *Service) RemoveServer(name string) error {
 	if name == VPS || name == Home {
 		return fmt.Errorf("%s isn't a server you registered, so there's nothing to remove", name)
@@ -153,10 +155,21 @@ func (s *Service) RemoveServer(name string) error {
 	if !ok {
 		return fmt.Errorf("there's no server called %s — see: hsctl server list", name)
 	}
+	if srv.Made != nil {
+		return fmt.Errorf("hsctl made %s at %s: forgotten, it would keep running there and costing money. Delete it: hsctl server destroy %s",
+			name, srv.Made.Provider, name)
+	}
 	if uses := st.uses(name); len(uses) > 0 {
 		return fmt.Errorf("%s is still in use: %s. Move the app away (sudo hsctl apps move <app> --to homeserver) "+
 			"or delete its old copy (hsctl apps remove-old <app>) first", name, strings.Join(uses, "; "))
 	}
+	return s.forget(st, name)
+}
+
+// forget takes a server off the record, with its pinned host key unless another name reaches the
+// same machine.
+func (s *Service) forget(st State, name string) error {
+	srv := st.Servers[name]
 	delete(st.Servers, name)
 	if err := s.saveState(st); err != nil {
 		return err
@@ -171,6 +184,134 @@ func (s *Service) RemoveServer(name string) error {
 	}
 	if !shared {
 		s.Keys.Forget(srv.addr())
+	}
+	return nil
+}
+
+// ---- servers hsctl makes ---------------------------------------------------------
+
+// CanMake says whether a server can be made under name at provider: the name is free, or it is
+// the server made there before (made again, its firewall and plan are brought up to date). made
+// is that earlier server's record, nil when there is none.
+func (s *Service) CanMake(name, provider string) (made *Made, err error) {
+	if err := ValidName(name); err != nil {
+		return nil, err
+	}
+	srv, ok := s.LoadState().Servers[name]
+	switch {
+	case !ok:
+		return nil, nil
+	case srv.Made == nil:
+		return nil, fmt.Errorf("%s is a machine you registered (%s@%s), not one hsctl made — pick another name", name, srv.User, srv.Host)
+	case provider != "" && srv.Made.Provider != provider:
+		return nil, fmt.Errorf("hsctl made %s at %s, not at %s — pick another name, or delete it first: hsctl server destroy %s",
+			name, srv.Made.Provider, provider, name)
+	}
+	return srv.Made, nil
+}
+
+// RecordMade records a server hsctl made at a VPS provider (CanMake first). The host key it
+// answers with at the first contact is the one pinned for it.
+func (s *Service) RecordMade(name string, srv Server) error {
+	if srv.Made == nil {
+		return errors.New("RecordMade is for a server hsctl made")
+	}
+	if _, err := s.CanMake(name, srv.Made.Provider); err != nil {
+		return err
+	}
+	st := s.LoadState()
+	st.Servers[name] = srv
+	return s.saveState(st)
+}
+
+// MadeServer is the record of a server hsctl made, ok false when name isn't one.
+func (s *Service) MadeServer(name string) (Server, bool) {
+	srv, ok := s.LoadState().Servers[name]
+	return srv, ok && srv.Made != nil
+}
+
+// ForgetMade takes a server hsctl made off the record once it has been deleted at its provider.
+// Anything of an app still recorded there has to have been cleared first (Evacuate).
+func (s *Service) ForgetMade(name string) error {
+	st := s.LoadState()
+	srv, ok := st.Servers[name]
+	if !ok || srv.Made == nil {
+		return nil
+	}
+	if uses := st.uses(name); len(uses) > 0 {
+		return fmt.Errorf("%s still holds: %s", name, strings.Join(uses, "; "))
+	}
+	return s.forget(st, name)
+}
+
+// MadeAt lists the servers hsctl made at a provider, by name.
+func (s *Service) MadeAt(provider string) []string {
+	var out []string
+	for name, srv := range s.LoadState().Servers {
+		if srv.Made != nil && srv.Made.Provider == provider {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Uses says what of the apps is on a server, one phrase each: none when it can go.
+func (s *Service) Uses(name string) []string { return s.LoadState().uses(name) }
+
+// Evacuate clears everything of the apps off a server that is about to be deleted with all on it
+// (hsctl server destroy --force):
+//
+//   - an app that runs there comes home. With its data as it is there when the server answers and
+//     the move works; otherwise from its newest snapshot, and what was written there since that
+//     backup is lost;
+//   - an app's old copy there is deleted, or forgotten when the server can't be reached;
+//   - a move there that never finished is given up: the app stays where it runs.
+//
+// It stops at the first thing it can't do, and says what it has done by then.
+func (s *Service) Evacuate(name string) error {
+	if name == Home || name == VPS {
+		return fmt.Errorf("%s isn't a server hsctl made", name)
+	}
+	for _, app := range layout.Apps() {
+		a, ok := s.LoadState().Apps[app]
+		if !ok {
+			continue
+		}
+		switch {
+		case a.place() == name:
+			s.say("\n== bringing %s home from %s ==", app, name)
+			err := s.Move(MoveOptions{App: app, To: Home, Confirm: app})
+			if err != nil {
+				s.say("%s couldn't be brought home with its data as it is on %s (%s): bringing it home from its newest snapshot instead.",
+					app, name, firstLine(err.Error()))
+				err = s.Move(MoveOptions{App: app, To: Home, SourceGone: true, Latest: true, Confirm: app})
+			}
+			if err != nil {
+				return fmt.Errorf("bringing %s home from %s: %w", app, name, err)
+			}
+		case a.Pending != nil && a.Pending.To == name:
+			s.say("\n== giving up the unfinished move of %s to %s ==", app, name)
+			if err := s.Move(MoveOptions{App: app, To: a.place(), Confirm: app}); err != nil {
+				return fmt.Errorf("giving up the move of %s to %s: %w", app, name, err)
+			}
+		}
+		if a := s.LoadState().Apps[app]; a.Previous == name {
+			s.say("\n== the old copy of %s on %s ==", app, name)
+			if err := s.RemoveOld(app, app, true); err != nil {
+				s.say("It couldn't be deleted there (%s): it is forgotten, and goes with the server.", firstLine(err.Error()))
+				st := s.LoadState()
+				a := st.Apps[app]
+				a.Previous, a.Unsaved = "", false
+				st.put(app, a)
+				if err := s.saveState(st); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if uses := s.Uses(name); len(uses) > 0 {
+		return fmt.Errorf("%s still holds: %s", name, strings.Join(uses, "; "))
 	}
 	return nil
 }
@@ -322,6 +463,11 @@ func (s *Service) unreachable(name string, srv Server, err error) error {
 	if name == VPS {
 		return fmt.Errorf("can't reach the control plane's VPS at %s: %w\nIts firewall lets SSH in from this line's address only; "+
 			"if that changed, `hsctl controlplane setup` brings it up to date", srv.Host, err)
+	}
+	if m := srv.Made; m != nil {
+		return fmt.Errorf("can't reach %s, the server hsctl made at %s (%s): %w\nIts firewall lets SSH in from this line's address only "+
+			"(%s when it was last told); if that changed, bring it up to date: hsctl server create %s",
+			name, m.Provider, srv.Host, err, orUnknown(m.SSHFrom), name)
 	}
 	pub, _ := s.Keys.Public()
 	return fmt.Errorf("can't log in to %s (%s@%s): %w\nIs it on, and is hsctl's key in ~/.ssh/authorized_keys of %s there?\n  %s",

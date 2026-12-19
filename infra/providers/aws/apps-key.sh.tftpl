@@ -1,0 +1,14 @@
+#!/bin/sh
+# First boot of an app server, before launch.sh: hsctl's SSH key, for root and for the image's
+# ordinary login user (uid 1000) if it has one. main.tf puts this in front of launch.sh for an app
+# server only; the control plane's server gets the key from a key record at the provider.
+set -eu
+key='${ssh_public_key}'
+for home in /root $(getent passwd 1000 | cut -d: -f6); do
+  [ -d "$home" ] || continue
+  mkdir -p "$home/.ssh"
+  grep -qxF "$key" "$home/.ssh/authorized_keys" 2>/dev/null || printf '%s\n' "$key" >>"$home/.ssh/authorized_keys"
+  chmod 700 "$home/.ssh"
+  chmod 600 "$home/.ssh/authorized_keys"
+  chown -R "$(stat -c %u:%g "$home")" "$home/.ssh"
+done
