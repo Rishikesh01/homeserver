@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/backup"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/config"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/fsutil"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/infra"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/interrupt"
@@ -62,6 +63,60 @@ func movable() string {
 	return strings.Join(out, ", ")
 }
 
+// refusal is what Move refuses before it changes anything or reaches a server, by this box's
+// records alone: nil when the move goes ahead from there (giving up a broken-off move counts). A
+// move of several apps (MoveMany) asks it of each one before the first is touched.
+func (s *Service) refusal(cfg config.Settings, st State, o MoveOptions) error {
+	app, to := strings.TrimSpace(o.App), strings.TrimSpace(o.To)
+	switch {
+	case !layout.IsApp(app):
+		return fmt.Errorf("unknown app %q — the ones that can be moved: %s", app, movable())
+	case layout.HomeOnly[app] != "":
+		return fmt.Errorf("%s can't be moved: %s", app, layout.HomeOnly[app])
+	case to == "":
+		return errors.New("say where to: --to <server>, --to vps or --to homeserver (the servers: hsctl server list)")
+	case cfg.IsDisabled(app):
+		return fmt.Errorf("%s is switched off — switch it on first (hsctl apps enable %s): a move ends with the app running", app, app)
+	}
+	cur := st.Apps[app]
+	from := cur.place()
+	if p := cur.Pending; p != nil && p.Named && p.To != to && p.To != from && strings.TrimSpace(o.Confirm) != app {
+		return &infra.ConfirmError{Want: app, Losses: []string{fmt.Sprintf(
+			"Give up the move of %s to %s that was broken off. %s was started there and its name pointed at it before the move "+
+				"was cut off: if it was used there since, what was written to it is in that copy alone, and this move does not bring "+
+				"it along. To keep it, finish that move instead: sudo hsctl apps move %s --to %s",
+			app, placeWords(p.To), app, app, p.To)}}
+	}
+	if p := cur.Pending; p != nil && p.Named && to == from && p.To != from {
+		return nil // Move gives the broken-off move up
+	}
+	resume := cur.Pending != nil && cur.Pending.Named && cur.Pending.To == to && to != from
+	switch {
+	case to == from:
+		return fmt.Errorf("%s already runs on %s", app, placeWords(to))
+	case cur.Previous != "" && cur.Previous != to:
+		// The one old copy that's kept is the place to go back to. Moving anywhere else would leave
+		// it behind with data that is two moves old.
+		return fmt.Errorf("the old copy of %s from its last move is still kept on %s. Delete it first, then move: "+
+			"hsctl apps remove-old %s --confirm %s", app, placeWords(cur.Previous), app, app)
+	case to != Home && !cfg.VPN:
+		return fmt.Errorf("remote access isn't set up, so %s couldn't be reached anywhere but here — set it up first: hsctl controlplane setup", app)
+	case resume:
+	case o.Snapshot != "" && o.Latest:
+		return errors.New("--snapshot names the snapshot to restore and --latest means the newest: give one of them")
+	case o.Latest && from == Home:
+		return fmt.Errorf("--latest brings an app back from another server as the newest snapshot has it; %s runs here, and a move "+
+			"from here takes a backup of it as it is now. For older data name the snapshot: --snapshot <id> (hsctl backup list)", app)
+	case o.SourceGone && from == Home:
+		return errors.New("--source-gone is for an app on a server that can't be reached any more; this one runs here")
+	case o.SourceGone && o.Snapshot == "" && !o.Latest:
+		return fmt.Errorf("with --source-gone nothing can be fetched from %s: %s comes back as it is in a snapshot of this server's "+
+			"backups, and whatever changed on %s after that snapshot is NOT in it. Say which one: --snapshot <id> (hsctl backup list), "+
+			"or --latest for the newest", from, app, from)
+	}
+	return nil
+}
+
 // Move takes one app from where it runs to another place: this box → a server, a server → this
 // box, or one server → another. The app's data at the new place is what a snapshot holds.
 //
@@ -85,15 +140,8 @@ func (s *Service) Move(o MoveOptions) error {
 	asked := o // as the operator gave them: a move that starts over goes by these
 	cfg := s.Store.Loaded()
 	st := s.LoadState()
-	switch {
-	case !layout.IsApp(app):
-		return fmt.Errorf("unknown app %q — the ones that can be moved: %s", app, movable())
-	case layout.HomeOnly[app] != "":
-		return fmt.Errorf("%s can't be moved: %s", app, layout.HomeOnly[app])
-	case to == "":
-		return errors.New("say where to: --to <server>, --to vps or --to homeserver (the servers: hsctl server list)")
-	case cfg.IsDisabled(app):
-		return fmt.Errorf("%s is switched off — switch it on first (hsctl apps enable %s): a move ends with the app running", app, app)
+	if err := s.refusal(cfg, st, o); err != nil {
+		return err
 	}
 	s.moving = app
 	defer func() { s.moving = "" }()
@@ -103,46 +151,16 @@ func (s *Service) Move(o MoveOptions) error {
 	// started there and its name pointed at it. That copy may have been in use since, so it is
 	// neither cleared nor filled again: the move is finished from where it stopped.
 	resume := cur.Pending != nil && cur.Pending.Named && cur.Pending.To == to && to != from
-	if p := cur.Pending; p != nil && p.Named && p.To != to && p.To != from && strings.TrimSpace(o.Confirm) != app {
-		return &infra.ConfirmError{Want: app, Losses: []string{fmt.Sprintf(
-			"Give up the move of %s to %s that was broken off. %s was started there and its name pointed at it before the move "+
-				"was cut off: if it was used there since, what was written to it is in that copy alone, and this move does not bring "+
-				"it along. To keep it, finish that move instead: sudo hsctl apps move %s --to %s",
-			app, placeWords(p.To), app, app, p.To)}}
-	}
 	if p := cur.Pending; p != nil && p.Named && to == from && p.To != from {
 		// Until a move is recorded as finished the app is where it was: "moving" it there gives up
-		// the move that was broken off (asked for by name, above).
+		// the move that was broken off (asked for by name, in refusal).
 		return s.giveUp(st, app, cur)
 	}
 	// abandon: the broken-off move went somewhere else than this one, and the operator typed the
-	// app's name to give it up (above). That is done first, once the refusals below have had their say.
+	// app's name to give it up (refusal). That is done first.
 	abandon := cur.Pending != nil && cur.Pending.Named && cur.Pending.To != to && cur.Pending.To != from
 	if resume {
 		o.Snapshot, o.Latest, o.SourceGone = cur.Pending.Snapshot, false, o.SourceGone || cur.Pending.SourceGone
-	}
-	switch {
-	case to == from:
-		return fmt.Errorf("%s already runs on %s", app, placeWords(to))
-	case cur.Previous != "" && cur.Previous != to:
-		// The one old copy that's kept is the place to go back to. Moving anywhere else would leave
-		// it behind with data that is two moves old.
-		return fmt.Errorf("the old copy of %s from its last move is still kept on %s. Delete it first, then move: "+
-			"hsctl apps remove-old %s --confirm %s", app, placeWords(cur.Previous), app, app)
-	case to != Home && !cfg.VPN:
-		return fmt.Errorf("remote access isn't set up, so %s couldn't be reached anywhere but here — set it up first: hsctl controlplane setup", app)
-	case resume:
-	case o.Snapshot != "" && o.Latest:
-		return errors.New("--snapshot names the snapshot to restore and --latest means the newest: give one of them")
-	case o.Latest && from == Home:
-		return fmt.Errorf("--latest brings an app back from another server as the newest snapshot has it; %s runs here, and a move "+
-			"from here takes a backup of it as it is now. For older data name the snapshot: --snapshot <id> (hsctl backup list)", app)
-	case o.SourceGone && from == Home:
-		return errors.New("--source-gone is for an app on a server that can't be reached any more; this one runs here")
-	case o.SourceGone && o.Snapshot == "" && !o.Latest:
-		return fmt.Errorf("with --source-gone nothing can be fetched from %s: %s comes back as it is in a snapshot of this server's "+
-			"backups, and whatever changed on %s after that snapshot is NOT in it. Say which one: --snapshot <id> (hsctl backup list), "+
-			"or --latest for the newest", from, app, from)
 	}
 	if abandon {
 		// With the broken-off move on record the app's backup fetches nothing (Pull), and the copy at

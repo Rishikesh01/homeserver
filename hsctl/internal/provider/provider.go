@@ -1,5 +1,5 @@
 // Package provider reads the VPS providers: the places hsctl can create the control plane's server
-// at. A provider is a folder under infra/providers/ holding a Terraform root that makes the server
+// at, and (for a provider that says so) servers for apps. A provider is a folder under infra/providers/ holding a Terraform root that makes the server
 // and a manifest, provider.json, that says what the dashboard and hsctl need to know about it: its
 // name, the keys it runs with, the regions and plans to offer, and which of its resources is the
 // server itself. Nothing about any one provider is in hsctl's code, so adding one is adding a
@@ -69,6 +69,10 @@ type Provider struct {
 	// Resources names the provider's resource types in plain words ("firewall"), for the preview
 	// of what a plan changes.
 	Resources map[string]string `json:"resources,omitempty"`
+	// AppServers says the provider can also make a server for apps (hsctl server create): its
+	// Terraform takes the variable "role", and with role "apps" opens nothing to the internet but
+	// SSH from the homeserver.
+	AppServers bool `json:"app_servers,omitempty"`
 
 	// Shipped is true for the providers that come with the repo.
 	Shipped bool `json:"-"`
@@ -82,7 +86,7 @@ type Provider struct {
 var shipped = map[string]bool{"aws": true, "digitalocean": true}
 
 // reserved are names a provider can't have: infra/state/<name> is taken.
-var reserved = map[string]bool{"dns": true, "netbird": true, "plugins": true, "ssh": true, "none": true}
+var reserved = map[string]bool{"dns": true, "netbird": true, "plugins": true, "ssh": true, "none": true, "servers": true}
 
 var (
 	idShape   = regexp.MustCompile(`^[a-z][a-z0-9-]{1,30}$`)
@@ -109,6 +113,12 @@ func ValidID(id string) error {
 var (
 	Variables = []string{"region", "plan", "name", "ssh_public_key", "ssh_from"}
 	Outputs   = []string{"ipv4", "ssh_user", "name"}
+)
+
+// RoleVariable is the variable a provider with AppServers takes: RoleApps makes a server for apps.
+const (
+	RoleVariable = "role"
+	RoleApps     = "apps"
 )
 
 // Dir is the providers folder of a repo.
@@ -228,6 +238,9 @@ func Parse(id string, manifest, mainTF []byte) (Provider, error) {
 				bad = append(bad, fmt.Sprintf("%s declares no %s %q", MainTF, kind, n))
 			}
 		}
+	}
+	if p.AppServers && !regexp.MustCompile(`(?m)^\s*variable\s+"`+RoleVariable+`"\s*\{`).Match(mainTF) {
+		bad = append(bad, fmt.Sprintf(`%s declares no variable %q, which "app_servers" needs`, MainTF, RoleVariable))
 	}
 	if !regexp.MustCompile(`(?m)^\s*backend\s+"local"`).Match(mainTF) {
 		bad = append(bad, MainTF+` needs an empty backend "local" {} block: hsctl keeps the state on this server`)
