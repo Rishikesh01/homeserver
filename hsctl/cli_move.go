@@ -307,7 +307,18 @@ func (a *app) destroyServer(c *cobra.Command, name string, force bool) error {
 			lines = append(lines, strings.ToUpper(u[:1])+u[1:]+": it is given up first, and the app stays where it runs")
 		}
 	}
-	if !standing {
+	// Without its Terraform state (infra/state/ lost, say on a rebuilt homeserver) hsctl can't tell
+	// whether the server still stands, nor delete it: it is only forgotten, and said so.
+	lost := !standing && !a.access.AppServerState(prov, name)
+	atProvider := name
+	if made && srv.Made.Name != "" {
+		atProvider = srv.Made.Name
+	}
+	switch {
+	case lost:
+		lines = append(lines, fmt.Sprintf("This box has no Terraform state for it, so nothing is deleted at %s: hsctl only forgets it. "+
+			"If %s still runs there, delete it in %s's console, with its address and firewall", prov, atProvider, prov))
+	case !standing:
 		lines = append(lines, fmt.Sprintf("Nothing of it stands at %s any more: hsctl forgets it", prov))
 	}
 	return a.confirmed(c, func(confirm string) error {
@@ -332,7 +343,16 @@ func (a *app) destroyServer(c *cobra.Command, name string, force bool) error {
 		if err := a.move.ForgetMade(name); err != nil {
 			return err
 		}
-		fmt.Printf("Deleted %s at %s.\n", name, prov)
+		switch {
+		case lost:
+			fmt.Printf("Forgot %s. Nothing was deleted at %s: this box has no Terraform state for it.\n"+
+				"If %s still runs there, delete it in %s's console, with its address and firewall: it costs money until then.\n",
+				name, prov, atProvider, prov)
+		case !standing:
+			fmt.Printf("Forgot %s: nothing of it stood at %s any more.\n", name, prov)
+		default:
+			fmt.Printf("Deleted %s at %s.\n", name, prov)
+		}
 		return nil
 	})
 }

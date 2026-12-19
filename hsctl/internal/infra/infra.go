@@ -101,6 +101,7 @@ const (
 	stateMount = "/state"
 	varsName   = "hsctl.tfvars.json"
 	planName   = "plan.out"
+	stateFile  = "terraform.tfstate"
 )
 
 // serverShape is what an app server can be called (relocate.ValidName says the same, in words).
@@ -125,8 +126,32 @@ func New(repo paths.Repo, dk Docker) *Runner {
 
 // StateDir is where root's state, installed providers, variables and saved plan live: secrets
 // (setup keys, tokens in plans), so it's closed to everyone but the repo's owner.
-func (r *Runner) StateDir(root Root) string {
-	return r.Repo.Path(Folder, "state", filepath.FromSlash(root.stateName()))
+func (r *Runner) StateDir(root Root) string { return stateDir(r.Repo, root) }
+
+func stateDir(repo paths.Repo, root Root) string {
+	return repo.Path(Folder, "state", filepath.FromSlash(root.stateName()))
+}
+
+// ServerRoots are the app servers this box keeps a Terraform state for: standing, made in part by
+// a run that broke off, or torn down (Terraform keeps the emptied state). StandingAt says which
+// still hold something.
+func ServerRoots(repo paths.Repo) []Root {
+	states, _ := filepath.Glob(repo.Path(Folder, "state", "servers", "*", "*", stateFile))
+	var out []Root
+	for _, st := range states {
+		dir := filepath.Dir(st)
+		root := ServerRoot(filepath.Base(filepath.Dir(dir)), filepath.Base(dir))
+		if provider.ValidID(root.Provider()) == nil && serverShape.MatchString(root.Server()) {
+			out = append(out, root)
+		}
+	}
+	return out
+}
+
+// StandingAt is Runner.Applied for a checkout, without running anything: root's state there holds
+// something.
+func StandingAt(repo paths.Repo, root Root) bool {
+	return Standing(filepath.Join(stateDir(repo, root), stateFile))
 }
 
 // Init installs root's providers, exactly the versions and hashes in its .terraform.lock.hcl,
@@ -301,7 +326,7 @@ func (r *Runner) PlanReplacing(root Root, vars any, addrs ...string) (*Plan, err
 // Applied reports whether something root made still stands: its state on this box holds
 // resources. (Terraform keeps the state file, empty, after everything in it is torn down.)
 func (r *Runner) Applied(root Root) bool {
-	return Standing(filepath.Join(r.StateDir(root), "terraform.tfstate"))
+	return StandingAt(r.Repo, root)
 }
 
 // Standing reports whether the Terraform state file at path holds any resource.

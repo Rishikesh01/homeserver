@@ -10,6 +10,7 @@ import (
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/access"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/infra"
+	"github.com/Rishikesh01/homeserver/hsctl/internal/itest"
 )
 
 // TestAppServers: a server for apps is made at a provider with its own state and the role "apps",
@@ -97,6 +98,21 @@ func TestAppServers(t *testing.T) {
 	}
 	if err := s.RemoveProvider("mine"); err == nil || !strings.Contains(err.Error(), "hsctl server destroy media") {
 		t.Errorf("removing a provider with a server for apps: %v", err)
+	}
+	// So does it while a server whose making broke off before it was recorded stands by its state.
+	s.AppServersAt = func(string) []string { return nil }
+	half := infra.ServerRoot("mine", "half")
+	itest.WriteFile(t, w.repo.Path("infra", "state", "servers", "mine", "half"), "terraform.tfstate", "{}")
+	w.applied[half] = map[string]any{"name": "homeserver-apps-half"}
+	if err := s.RemoveProvider("mine"); err == nil || !strings.Contains(err.Error(), "hsctl server destroy half") {
+		t.Errorf("removing a provider with an unrecorded server for apps: %v", err)
+	}
+	if !s.AppServerState("mine", "half") || s.AppServerState("mine", "gone") {
+		t.Error("AppServerState doesn't go by the state on this box")
+	}
+	delete(w.applied, half)
+	if err := s.RemoveProvider("mine"); err != nil {
+		t.Errorf("removing a provider whose server for apps was deleted: %v", err)
 	}
 
 	// Torn down by its own root, with its name at the provider typed.

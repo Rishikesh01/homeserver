@@ -466,7 +466,7 @@ func (s *Service) AddProvider(id string, files map[string][]byte, replace bool) 
 	if s.TF.Applied(infra.Root(id)) {
 		return provider.Provider{}, fmt.Errorf("a server made by %s is still standing — delete it before changing the code that manages it: hsctl infra destroy %s", id, id)
 	}
-	if made := s.AppServersAt(id); len(made) > 0 {
+	if made := s.appServersAt(id); len(made) > 0 {
 		return provider.Provider{}, fmt.Errorf("the server %s made by %s is still standing — delete it before changing the code that manages it: hsctl server destroy %s",
 			made[0], id, made[0])
 	}
@@ -564,7 +564,7 @@ func (s *Service) RemoveProvider(id string) error {
 	if s.TF.Applied(infra.Root(id)) {
 		return fmt.Errorf("a server made by %s is still standing — delete it first: hsctl infra destroy %s", id, id)
 	}
-	if made := s.AppServersAt(id); len(made) > 0 {
+	if made := s.appServersAt(id); len(made) > 0 {
 		return fmt.Errorf("the server %s made by %s is still standing — delete it first: hsctl server destroy %s", made[0], id, made[0])
 	}
 	if err := provider.Remove(s.providersDir(), id); err != nil {
@@ -871,6 +871,11 @@ func (s *Service) connectVPS(ip, user string) (remote.Host, func(), error) {
 		s.say("reaching the server at %s over SSH (this waits up to 5 minutes for it to answer)…", ip)
 	}
 	if err := h.Connect(wait); err != nil {
+		// A server for apps (hsctl server create) says itself how to bring its firewall up to date:
+		// what follows is about the control plane's.
+		if !slices.ContainsFunc(slices.Collect(maps.Values(s.LoadState().Servers)), func(srv Server) bool { return srv.IP == ip }) {
+			return nil, nil, err
+		}
 		// The server's firewall lets SSH in from this line's public address only, as it was when
 		// hsctl last told it.
 		if moved := s.AddressChanged(); moved != "" {

@@ -144,7 +144,8 @@ func (s *Service) CreateAppServer(o AppServerOptions, busy func(ip string) error
 	// server, which also takes passwords off its SSH.
 	_, done, err := s.ConnectVPS(made.IP, made.User)
 	if err != nil {
-		return made, fmt.Errorf("the server %s was made at %s, but isn't ready yet: %w\nRun the same command again to wait for it", o.Name, made.IP, err)
+		return made, fmt.Errorf("the server %s was made at %s, but isn't ready yet: %w\nRun the same command again to wait for it: "+
+			"that also tells its firewall this line's public address, the only one it lets SSH in from", o.Name, made.IP, err)
 	}
 	done()
 	return made, nil
@@ -171,6 +172,26 @@ func (s *Service) PlanDestroyAppServer(id, name string) (lines []string, want st
 // typed, and has to be what it asked for.
 func (s *Service) DestroyAppServer(id, name, confirm string) error {
 	return s.TF.Apply(infra.ServerRoot(id, name), confirm)
+}
+
+// appServersAt lists the servers for apps that stand at provider id: those on record, and any
+// whose making broke off before it was recorded but whose Terraform state holds something. While
+// there is one, the provider's code is needed to delete it.
+func (s *Service) appServersAt(id string) []string {
+	out := slices.Clone(s.AppServersAt(id))
+	for _, root := range infra.ServerRoots(s.Repo) {
+		if root.Provider() == id && !slices.Contains(out, root.Server()) && s.TF.Applied(root) {
+			out = append(out, root.Server())
+		}
+	}
+	return out
+}
+
+// AppServerState says whether this box still has the Terraform state of the server for apps
+// called name at provider id, emptied or not. Without it (infra/state/ lost, say on a rebuilt
+// homeserver) hsctl can't tell whether the server still stands there.
+func (s *Service) AppServerState(id, name string) bool {
+	return slices.Contains(infra.ServerRoots(s.Repo), infra.ServerRoot(id, name))
 }
 
 // AppServerProvider is the provider where a server for apps called name stands, by the Terraform

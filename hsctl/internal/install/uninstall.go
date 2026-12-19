@@ -231,6 +231,13 @@ func (s *Service) Uninstall(data, all, yes, leaveElsewhere bool) error {
 		fmt.Fprintln(s.Out, "its tokens are still here:  hsctl infra destroy "+strings.Join(made, " ; hsctl infra destroy "))
 		fmt.Fprintln(s.Out, "(infra/state/, the only record of them, is kept either way.)")
 	}
+	// Servers for apps hsctl made at a provider: also standing with nothing of an app on them, and
+	// costing money until they are deleted there.
+	if servers := madeServers(repo); len(servers) > 0 {
+		fmt.Fprintln(s.Out, "\nNOT removed: the servers for apps hsctl made at a VPS provider — "+strings.Join(servers, ", ")+". They keep")
+		fmt.Fprintln(s.Out, "running and costing money. Delete them FIRST, while hsctl and the provider's keys are still here:")
+		fmt.Fprintln(s.Out, "  hsctl server destroy "+strings.Join(servers, " ; hsctl server destroy "))
+	}
 	// Apps that were moved to another server: nothing there is touched by any tier, and the copy
 	// of their data on this box — which the backups are taken from — is app data like the rest.
 	there, here := s.Elsewhere()
@@ -476,6 +483,19 @@ func madeOutside(repo string) []string {
 		// NetBird's configuration lives on the control plane itself: it goes with the server.
 		if root := filepath.Base(filepath.Dir(st)); root != "netbird" && infra.Standing(st) {
 			out = append(out, root)
+		}
+	}
+	return out
+}
+
+// madeServers lists, by name, the servers for apps hsctl made at a VPS provider that still stand
+// (hsctl server create): their states are a level deeper than madeOutside looks.
+func madeServers(repo string) []string {
+	r := paths.Repo{Root: repo}
+	var out []string
+	for _, root := range infra.ServerRoots(r) {
+		if infra.StandingAt(r, root) {
+			out = append(out, root.Server())
 		}
 	}
 	return out

@@ -1,14 +1,16 @@
 # Moving an app to another server
 
 How to run one app on another machine and bring it back. Any app but Pi-hole can move, one
-at a time, to a machine of your own or to the control plane's VPS. It needs
-[remote access](remote-access.md) set up first: a moved app is reached at its VPN name only.
+at a time, to a machine of your own, to a server hsctl makes for it at a VPS provider, or to
+the control plane's VPS. It needs [remote access](remote-access.md) set up first, with NetBird
+Cloud or a control plane of your own: a moved app is reached at its VPN name only.
 
 Every command and flag is in the [command reference](commands.md#moving-an-app-to-another-server).
 
 All of it can be done in the dashboard too, on **Admin → Apps**, in the panel **Move an app
-to another server**: store the token, add and check a machine, move an app there and back,
-and delete an old copy. Each button runs the command shown on this page. Only
+to another server**: store the token, add and check a machine, make a server at a VPS
+provider and delete it again, move an app there and back, and delete an old copy. Each button
+runs the command shown on this page. Only
 [a server that is gone](#when-the-other-server-is-gone) needs the terminal (`--source-gone`,
 `--latest`, `--unreachable`).
 
@@ -67,9 +69,13 @@ hsctl infra token cloudflare-servers --file token.txt
 A move to another server is refused until this token is stored. Revoking it in Cloudflare
 takes nothing away from the homeserver.
 
-### 2. Register the machine
+### 2. A place to move to
 
-Skip this for the control plane's VPS: it is called `vps`.
+- **The control plane's VPS** needs nothing more, while the control plane runs on one hsctl
+  made. It is called `vps`.
+- **A server hsctl makes at a VPS provider** takes one command:
+  see [below](#a-server-hsctl-makes-at-a-vps-provider).
+- **A machine of your own** is registered once:
 
 ```
 hsctl server add nas ops@nas.example.net
@@ -87,6 +93,84 @@ hsctl server check nas
 The machine needs Linux, Docker with the compose plugin usable by the login user, and tar.
 hsctl installs nothing of itself there. It must not already be on a NetBird network through
 a client of its own.
+
+## A server hsctl makes at a VPS provider
+
+hsctl can rent the server as well: a VPS made only to run apps, at a provider whose keys are
+stored. It doesn't depend on where the control plane runs (NetBird Cloud, this server or a VPS),
+and it can stand beside the control plane's VPS at the same provider.
+
+```
+hsctl server create media --provider digitalocean --region fra1
+```
+
+`--plan` picks another size than the provider's default; `hsctl infra providers` lists the
+regions and plans. Store the provider's keys first, on the **Remote access** page under **VPS
+providers**, or with `hsctl infra token <provider> --file <file>`. AWS Lightsail and
+DigitalOcean can make one, and a provider of your own if its `provider.json` says so (see
+[VPS providers](../infra/providers/README.md#servers-for-apps)). Remote access needn't be set up
+to make the server, only to move an app there.
+
+In the dashboard: **Move an app to another server → Make a server for apps at a VPS provider**,
+with its name, provider, region and plan. A provider whose keys aren't stored is shown, but
+can't be picked.
+
+What you get:
+
+- **A Debian server with Docker**, called `homeserver-apps-media` at the provider. The provider
+  charges for it from the moment it is made until it is deleted.
+- **Nothing open to the internet but SSH from this line's public address**: not 443 or 3478,
+  as on the control plane's VPS, because the apps on it are reached over the VPN only. (On AWS,
+  Lightsail's browser console can reach SSH too, the way in when the homeserver is down.) It
+  takes SSH keys only, no passwords.
+- **hsctl's key on it, and its SSH host key pinned** at the first login, as for the control
+  plane's VPS.
+- **A place to move apps to.** hsctl waits until it answers with Docker installed, then lists
+  it: `hsctl server list` says where it was made. Move an app there as to any machine:
+  `sudo hsctl apps move vaultwarden --to media`.
+- **A Terraform state of its own**, in `infra/state/servers/<provider>/media/`, so several such
+  servers can stand at once.
+
+If the command stops before the server is ready (still installing Docker, say), run it again:
+it waits for the same server. Run it again too when your home line's public address has changed
+and the server no longer answers: that tells its firewall the new address. The provider, region
+and plan are remembered; `--plan` changes the size. A change that makes the server anew (another
+region, and on AWS Lightsail another plan) is refused while anything of an app is on it, and
+otherwise asks you to type its name at the provider first.
+
+### Deleting it
+
+```
+hsctl server destroy media
+```
+
+deletes the server at its provider, with its address and firewall, and forgets it. It asks for
+the server's name first. In the dashboard, open **Delete media at …** under the server's row and
+type its name. A server hsctl made has no **Remove**: forgotten, it would keep running, and
+costing money.
+
+The deletion is refused while an app runs there, an app's old copy is kept there, or a move
+there is unfinished. Move the apps home and delete their old copies first, or force it:
+
+```
+sudo hsctl server destroy media --force
+```
+
+(the **Force** box in the dashboard). First, each app on the server is brought home with its
+data as it is there. Only if the server doesn't answer is an app brought home from its newest
+snapshot instead, and what was written to it there since that backup is lost. If the server
+answers but an app can't be brought home, it stops there and the server is kept. Old copies on
+the server are deleted (or forgotten, if the server doesn't answer), so that app's last move
+can't be undone any more, and an unfinished move there is given up: the app stays where it runs.
+Only then is the server deleted.
+
+While a server for apps stands, the provider of your own that made it can't be replaced or
+removed, and `hsctl uninstall` names it with the command that deletes it.
+
+If `infra/state/` was lost (a homeserver rebuilt from the backups, say), hsctl still knows the
+server from `infra/state/apps.json`, but has no Terraform state to delete it with.
+`hsctl server destroy` then only forgets it, and says so: delete `homeserver-apps-<name>` in the
+provider's console, with its address and firewall.
 
 ## Move an app
 
@@ -210,6 +294,10 @@ sudo hsctl apps move vaultwarden --to homeserver --source-gone --latest
 The app comes back as the last backup that reached it has it. Anything written on the
 server after that backup is lost. Use `--snapshot ID` to choose another snapshot.
 
+If the server is one hsctl made, `sudo hsctl server destroy NAME --force` does all of this for
+every app on it, and then deletes what is left of the server at its provider (see
+[Deleting it](#deleting-it)).
+
 If only an app's old copy is on a server that is gone:
 
 ```
@@ -279,6 +367,7 @@ there and move again. It takes no name but that of the app being moved.
 - Pi-hole stays on the home network.
 - One old copy is kept per app. Delete it before moving the app to a third place.
 - The control plane can't leave its VPS, and the VPS can't be deleted, while an app is on it.
+- A server hsctl made is deleted (`server destroy`), never only removed.
   Switching between NetBird Cloud and your own control plane is refused while any app is
   away.
 - `hsctl down --volumes` doesn't delete the copy of an away app's data at home.

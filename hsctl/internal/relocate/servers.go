@@ -282,6 +282,13 @@ func (s *Service) Evacuate(name string) error {
 		case a.place() == name:
 			s.say("\n== bringing %s home from %s ==", app, name)
 			err := s.Move(MoveOptions{App: app, To: Home, Confirm: app})
+			// Only a server that can't be reached has its data given up for the newest snapshot: one
+			// that answers would be deleted with what was written to the app there since.
+			if err != nil && s.answers(name) {
+				return fmt.Errorf("bringing %s home from %s: %w\n%s answers, so %s isn't brought home from an older snapshot instead, "+
+					"and the server is not deleted. To do that all the same: sudo hsctl apps move %s --to homeserver --source-gone --latest",
+					app, name, err, name, app, app)
+			}
 			if err != nil {
 				s.say("%s couldn't be brought home with its data as it is on %s (%s): bringing it home from its newest snapshot instead.",
 					app, name, firstLine(err.Error()))
@@ -314,6 +321,20 @@ func (s *Service) Evacuate(name string) error {
 		return fmt.Errorf("%s still holds: %s", name, strings.Join(uses, "; "))
 	}
 	return nil
+}
+
+// answers reports whether the server called name can be logged in to now.
+func (s *Service) answers(name string) bool {
+	srv, err := s.lookup(s.LoadState(), name)
+	if err != nil {
+		return false
+	}
+	_, done, err := s.Connect(srv)
+	if err != nil {
+		return false
+	}
+	done()
+	return true
 }
 
 // errNoVPS is the refusal to use "vps" while the control plane isn't on a VPS of hsctl's.

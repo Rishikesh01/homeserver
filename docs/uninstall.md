@@ -10,8 +10,10 @@ dashboard itself.
 > Uninstall removes nothing outside this machine. If you set up remote access with a VPS, it
 > keeps costing money, and the control plane's public DNS record stays. Tear those down
 > **first**, while hsctl and its tokens are still here:
-> [Tearing it down](remote-access-move.md#tearing-it-down). `sudo hsctl uninstall` lists the
-> exact commands when there is something to remove.
+> [Tearing it down](remote-access-move.md#tearing-it-down). A server for apps that hsctl made
+> at a VPS provider costs money too: delete it with `hsctl server destroy <name>`
+> ([Deleting it](moving-apps.md#deleting-it)). `sudo hsctl uninstall` lists the exact commands
+> when there is something to remove.
 
 > [!WARNING]
 > Apps you moved to another server stay there, and with hsctl gone nothing brings them back.
