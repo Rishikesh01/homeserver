@@ -17,7 +17,7 @@ DASH_PORT="${E2E_DASH_PORT:-18089}"
 NET_WAN=e2e-wan NET_LAN=e2e-lan
 VOLUMES="e2e-home-data e2e-vps-data e2e-vps2-data"   # each machine's own Docker: mostly downloaded images
 WAN_SUBNET=203.0.113.0/24 WAN_GATEWAY=203.0.113.1
-STUB_IP=203.0.113.53 PEBBLE_IP=203.0.113.14 FLOCI_IP=203.0.113.66
+STUB_IP=203.0.113.53 PEBBLE_IP=203.0.113.14 FLOCI_IP=203.0.113.66 S3_IP=203.0.113.67
 HOME_LAN_IP="$LAN_PREFIX.5" HOME_WAN_IP=203.0.113.10
 VPS_IP=203.0.113.101 VPS2_IP=203.0.113.102 PHONE_IP=203.0.113.50
 ZONE=homelab.test NB_DOMAIN=netbird.homelab.test APP_DOMAIN=home.homelab.test
@@ -28,6 +28,9 @@ PEBBLE_IMAGE=ghcr.io/letsencrypt/pebble:2.10.3
 FLOCI_IMAGE=floci/floci:2.6.0
 ALPINE_IMAGE=alpine:3.22
 SERVER_IMAGE=docker:27-dind
+# The backups: S3 storage that the homeserver and the servers both reach (the pretend AWS's image
+# again, as a machine of its own that keeps what it is given on its disk).
+BACKUP_REPO="s3:http://$S3_IP:4566/e2e-backups/homeserver"
 
 say() { printf '\n== %s ==\n' "$*"; }
 running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
@@ -55,9 +58,9 @@ wait_for() {
 # The run's credentials: made once per rig, random, kept in _run/ and nowhere else. They are
 # pretend ones for the rig's pretend services; the prefixes only give them the shape hsctl expects.
 secrets() {
+  rnd() { LC_ALL=C tr -dc "$1" </dev/urandom | head -c "$2"; }
   if [ ! -f "$RUN/secrets.env" ]; then
     mkdir -p "$RUN"; chmod 700 "$RUN"
-    rnd() { LC_ALL=C tr -dc "$1" </dev/urandom | head -c "$2"; }
     ( umask 077
       { echo "# Made by e2e/lib.sh for this run of the rig. Random; they open nothing outside it."
         echo "UI_PASS=$(rnd a-z0-9 12)"
@@ -71,6 +74,11 @@ secrets() {
       } > "$RUN/secrets.env" )
   fi
   . "$RUN/secrets.env"
+  # (The storage's keys came later than the rest: a rig made before them gets them now.)
+  if [ -z "${S3_KEY_ID:-}" ]; then
+    ( umask 077; { echo "S3_KEY_ID=$(printf 'AK%s' IA)$(rnd A-Z0-9 16)"; echo "S3_SECRET=$(rnd A-Za-z0-9 40)"; } >> "$RUN/secrets.env" )
+    . "$RUN/secrets.env"
+  fi
 }
 
 # ---- the fake data (probe data …) ---------------------------------------------------
@@ -117,6 +125,16 @@ fail() {
   [ $# -gt 0 ] && [ -n "$1" ] && printf '%s\n' "$1" | tail -n 30 | cut -c1-400 | sed 's/^/         | /'
   exit 1
 }
+# not_so WHAT DETAIL: something is not as it should be, of a kind the scenario can go on after to
+# show the rest. It prints "NOT" for it now, and the scenario fails for it at its end (verdict).
+NOT_SO="" NOT_SO_DETAIL=""
+not_so() {
+  printf '   NOT   %s — the scenario goes on, and fails for this at its end\n' "$1"
+  [ -n "$NOT_SO" ] || NOT_SO_DETAIL="${2:-}"
+  NOT_SO="${NOT_SO}${NOT_SO:+; }$1"
+}
+# verdict: the last line of a scenario that uses not_so.
+verdict() { [ -z "$NOT_SO" ] || fail "$NOT_SO" "$NOT_SO_DETAIL"; }
 # check WHAT CMD…: the command succeeds.
 check() { local what="$1" out; shift; if out=$("$@" 2>&1); then ok "$what"; else fail "$what" "$out"; fi; }
 # check_not WHAT CMD…: the command fails.

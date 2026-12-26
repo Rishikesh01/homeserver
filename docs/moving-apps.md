@@ -1,50 +1,78 @@
-# Moving an app to another server
+# Moving the apps to another server
 
-How to run one app on another machine and bring it back. Any app but Pi-hole can move, one
-at a time, to a machine of your own or to the control plane's VPS. It needs
-[remote access](remote-access.md) set up first: a moved app is reached at its VPN name only.
+How to run the apps on another machine and bring them back. They move together: every app
+that is switched on, except Pi-hole, which answers the home network and stays on it. They can
+go to a machine of your own, to a server hsctl makes for them at a VPS provider, or to the
+control plane's VPS. It needs [remote access](remote-access.md) set up first, with NetBird
+Cloud or a control plane of your own: a moved app is reached at its VPN name only.
 
-Every command and flag is in the [command reference](commands.md#moving-an-app-to-another-server).
+Every command and flag is in the [command reference](commands.md#moving-the-apps-to-another-server).
 
-All of it can be done in the dashboard too, on **Admin → Apps**, in the panel **Move an app
-to another server**: store the token, add and check a machine, move an app there and back,
-and delete an old copy. Each button runs the command shown on this page. Only
-[a server that is gone](#when-the-other-server-is-gone) needs the terminal (`--source-gone`,
-`--latest`, `--unreachable`).
+All of it can be done in the dashboard too, on **Admin → Apps**, in the panel **Move the apps
+to another server**: store the token, add and check a machine, make a server at a VPS
+provider and delete it again, and move the apps there and back. Each button runs the command
+shown on this page.
 
-![The Apps page: Passwords runs on another machine, and its row says where](screenshots/apps-moved.png)
+![The Apps page: an app that runs on another machine says where in its row](screenshots/apps-moved.png)
 
 ## What a move does
 
-1. Stops the app where it runs, so nothing is written to it on the way.
-2. Takes a backup and restores that app's part of the snapshot on the destination.
-   Every volume is then read back there and compared with the snapshot file by file
-   (SHA-256). A copy that differs is not used: the move is undone.
-3. Starts the app there and waits until it answers.
-4. Points the app's VPN name at the new server.
+1. Checks everything that could refuse the move, before anything is touched.
+2. Stops the apps where they run, so nothing is written to them on the way, and takes one
+   backup of them as they are at that moment.
+3. Restores each app's part of that snapshot on the destination and starts it there. Every
+   volume is read back and compared with the snapshot file by file (SHA-256). A copy that
+   differs is not used.
+4. Writes down that the apps now run at the new place. This one write is the move.
+5. Points the apps' VPN names at the new place and removes what is left of them at the old
+   one.
 
-If any step fails, the app is started again where it was and what was half-made on the
-destination is removed.
+**Before step 4** the apps are where they were. If anything fails, or you press Ctrl-C, what
+was made at the new place is removed and the apps are started again where they ran. Ctrl-C
+finishes the step it is in first (copying a large app can take a while): don't close the
+terminal before it says how it ended.
+
+**After step 4** the apps are at the new place. If something stops step 5 (the power, the
+connection), run the same command again: it sees the apps on record there, finishes what is
+left and moves nothing a second time. See [When a move is cut off](#when-a-move-is-cut-off).
 
 Afterwards:
 
-- **The app is reached at its VPN name**, for example `https://vault.home.example.com`, from
-  any device with NetBird on. This keeps working while the homeserver is switched off:
+- **The apps are reached at their VPN names**, for example `https://vault.home.example.com`,
+  from any device with NetBird on. This keeps working while the homeserver is switched off:
   nothing passes through it.
-- **Its address on the home network shows a page** that says where the app went. The
-  dashboard's tile leads to the VPN name.
-- **The old copy is kept**, stopped, where the app ran before. Moving the app back undoes
-  the move. Delete the copy with `hsctl apps remove-old` once you are sure.
-- **Ctrl-C during a move undoes it.** The move finishes the step it is in (copying a large
-  app can take a while), removes what it made at the new place and starts the app again
-  where it was. Don't close the terminal before it says so.
-- **Updates don't reach it.** `hsctl updates` and the Updates page check and update only
-  the apps on the homeserver, and say which apps they skip. An app on another server keeps
-  the image versions it was moved with. To update it: move it back, update it, move it
+- **Their addresses on the home network show a page** that says where they went. The
+  dashboard's tiles lead to the VPN names.
+- **Nothing of them is kept on a server they leave.** Their folders, containers and volumes
+  there are removed. On the homeserver the data they left stays, stopped. Nothing uses it
+  and no backup takes it: it is replaced when they come back.
+- **Updates don't reach them.** `hsctl updates` and the Updates page check and update only
+  the apps on the homeserver, and say which apps they skip. Apps on another server keep the
+  image versions they were moved with. To update them: move them back, update, move them
   there again.
-- **Backups keep covering it.** See [Backups](#backups).
+- **Backups keep covering them.** See [Backups](#backups).
 
 ## Before the first move
+
+### 0. Keep the backups in S3 storage
+
+On another server the apps are backed up by that server, every night, also while the
+homeserver is switched off. It writes to the same backup repository as the homeserver, so
+the repository has to be somewhere both can reach: S3 storage, from any S3-compatible
+provider. A repository on a disk of the homeserver, or behind SFTP on the home network,
+can't be reached from a server elsewhere, and a move to one is refused until this is done:
+
+```
+# the storage's keys, one per line, in .backup-env in the repo (mode 0600):
+#   AWS_ACCESS_KEY_ID=…
+#   AWS_SECRET_ACCESS_KEY=…
+hsctl backup config --repo s3:https://<endpoint>/<bucket>/homeserver
+sudo hsctl backup init
+sudo hsctl backup run
+```
+
+The snapshots in the old place stay there. Keep it until you no longer need them. See
+[Backups](backups.md) for the settings.
 
 ### 1. Store a Cloudflare token for the other servers
 
@@ -67,9 +95,13 @@ hsctl infra token cloudflare-servers --file token.txt
 A move to another server is refused until this token is stored. Revoking it in Cloudflare
 takes nothing away from the homeserver.
 
-### 2. Register the machine
+### 2. A place to move to
 
-Skip this for the control plane's VPS: it is called `vps`.
+- **The control plane's VPS** needs nothing more, while the control plane runs on one hsctl
+  made. It is called `vps`.
+- **A server hsctl makes at a VPS provider** takes one command:
+  see [below](#a-server-hsctl-makes-at-a-vps-provider).
+- **A machine of your own** is registered once:
 
 ```
 hsctl server add nas ops@nas.example.net
@@ -88,199 +120,241 @@ The machine needs Linux, Docker with the compose plugin usable by the login user
 hsctl installs nothing of itself there. It must not already be on a NetBird network through
 a client of its own.
 
-## Move an app
+## A server hsctl makes at a VPS provider
+
+hsctl can rent the server as well: a VPS made only to run apps, at a provider whose keys are
+stored. It doesn't depend on where the control plane runs (NetBird Cloud, this server or a VPS),
+and it can stand beside the control plane's VPS at the same provider.
 
 ```
-sudo hsctl apps move vaultwarden --to nas
+hsctl server create media --provider digitalocean --region fra1
 ```
 
-Use `--to vps` for the control plane's VPS. `hsctl apps where` shows where each app runs
-and where its name leads.
+`--plan` picks another size than the provider's default; `hsctl infra providers` lists the
+regions and plans. Store the provider's keys first, on the **Remote access** page under **VPS
+providers**, or with `hsctl infra token <provider> --file <file>`. AWS Lightsail and
+DigitalOcean can make one, and a provider of your own if its `provider.json` says so (see
+[VPS providers](../infra/providers/README.md#servers-for-apps)). Remote access needn't be set up
+to make the server, only to move the apps there.
 
-What hsctl puts on the other machine, all under `~/homeserver-apps`:
+In the dashboard: **Move the apps to another server → Make a server for apps at a VPS provider**,
+with its name, provider, region and plan. A provider whose keys aren't stored is shown, but
+can't be picked.
 
-| Folder | What it is |
-|---|---|
-| `<app>` | The app's compose folder. Its port is published on `127.0.0.1` only |
-| `front-door` | A Caddy that serves the VPN names of the apps on that machine, on the machine's NetBird address, port 443, to NetBird addresses only. It runs on the machine's own network and listens on nothing else |
-| `netbird-client` | The NetBird client that puts the machine on the VPN. Not on the VPS, which is on it already |
+What you get:
 
-After the machine restarts, the app, the NetBird client and the front door start again by
-themselves. The front door waits for the NetBird client, so the name answers a few seconds
-after the rest.
+- **A Debian server with Docker**, called `homeserver-apps-media` at the provider. The provider
+  charges for it from the moment it is made until it is deleted.
+- **Nothing open to the internet but SSH from this line's public address**: not 443 or 3478,
+  as on the control plane's VPS, because the apps on it are reached over the VPN only. (On AWS,
+  Lightsail's browser console can reach SSH too, the way in when the homeserver is down.) It
+  takes SSH keys only, no passwords.
+- **hsctl's key on it, and its SSH host key pinned** at the first login, as for the control
+  plane's VPS.
+- **A place to move apps to.** hsctl waits until it answers with Docker installed, then lists
+  it: `hsctl server list` says where it was made. Move the apps there as to any machine:
+  `sudo hsctl apps move --to media`.
+- **A Terraform state of its own**, in `infra/state/servers/<provider>/media/`, so several such
+  servers can stand at once.
 
-Nothing is opened to the internet. To reach the app without the VPN, forward its port:
+If the command stops before the server is ready (still installing Docker, say), run it again:
+it waits for the same server. Run it again too when your home line's public address has changed
+and the server no longer answers: that tells its firewall the new address. The provider, region
+and plan are remembered; `--plan` changes the size. A change that makes the server anew (another
+region, and on AWS Lightsail another plan) is refused while anything of an app is on it, and
+otherwise asks you to type its name at the provider first.
+
+### Deleting it
 
 ```
-ssh -L 8443:127.0.0.1:8443 ops@nas.example.net
+hsctl server destroy media
 ```
 
-then open `http://localhost:8443`. The move prints the exact line.
+deletes the server at its provider, with its address and firewall, and forgets it. It asks for
+the server's name first. In the dashboard, open **Delete media at …** under the server's row and
+type its name. A server hsctl made has no **Remove**: forgotten, it would keep running, and
+costing money.
 
-On the VPS, the control plane's own port 443 is narrowed to the VPS's public addresses
-while an app is there, so the front door can have 443 on the NetBird address. Devices keep
-their connection while the control plane's proxy restarts.
-
-## Bring it back
+The deletion is refused while the apps run there, and nothing forces it. Bring them home
+first:
 
 ```
-sudo hsctl apps move vaultwarden --to homeserver
+sudo hsctl apps move --to homeserver
 ```
 
-The app is stopped on the server, its data as it is today is fetched and backed up, and the
-app is restored from that snapshot at home. The server keeps a stopped copy until
-`hsctl apps remove-old vaultwarden`.
+If the server no longer answers, see
+[When the other server is gone](#when-the-other-server-is-gone). In the dashboard, a server
+that still holds the apps says so, in place of the form that deletes it.
 
-When the last app leaves a server, hsctl removes the front door from it and, on a machine of
-your own, the NetBird client and the machine's place on the VPN.
+While a server for apps stands, the provider of your own that made it can't be replaced or
+removed, and `hsctl uninstall` names it with the command that deletes it.
+
+A server that is registered a second time under another name counts as the same machine: it
+isn't deleted while an app is on it under either name.
+
+If `infra/state/` was lost (a homeserver rebuilt from the backups, say), hsctl still knows the
+server from `infra/state/apps.json`, but has no Terraform state to change or delete it with.
+`hsctl server create` for that name is refused, since it would make a second server: if the
+server's firewall has to learn this line's new address, change it in the provider's console.
+`hsctl server destroy` then only forgets it, and says so: delete `homeserver-apps-<name>` in the
+provider's console, with its address and firewall.
+
+## Move the apps
+
+```
+sudo hsctl apps move --to nas          # a machine you registered, or a server hsctl made
+sudo hsctl apps move --to vps          # the control plane's VPS
+hsctl apps where                       # where they run, and where each name leads
+```
+
+In the dashboard: **Admin → Apps → Move the apps to another server**, choose the place, press
+**Move the apps**.
+
+The apps are stopped until they run at the new place. How long that takes depends on how
+much data they hold: it is backed up, copied over and checked.
+
+An app that is switched off doesn't move, and can't be switched on at home while the others
+are away: bring them home, switch it on, and move them again.
+
+Between two servers the apps go by way of the homeserver: bring them home, then move them
+to the other one.
+
+## Bring them back
+
+```
+sudo hsctl apps move --to homeserver
+```
+
+The apps are stopped on the server, backed up as they are there, restored at home and
+started. What is on the server is then removed.
 
 ## Backups
 
-The backup repository and its password stay on the homeserver. `hsctl backup run` and the
-nightly run fetch the data of an app on another server over SSH into the volumes the app has
-on the homeserver, then back those up. A snapshot so looks the same wherever the app ran,
-and every [restore](restore.md) works on it.
+While the apps run on another server, **that server backs them up itself**, every night at
+01:00 UTC, into the same repository the homeserver uses. The
+homeserver can be off: nothing about it waits for the homeserver.
 
-- Vaultwarden is stopped on its server for about a second while its database is copied.
-  Nextcloud's database is dumped there. This is the same care as at home, in the same order:
-  the database first, then the files.
-- Each volume is sent whole every night. That suits apps of a few gigabytes. A Nextcloud
-  with hundreds of gigabytes of files takes as long as copying them all, every night.
-- The homeserver needs disk for one copy of the app's data, and for a second one while a
-  backup runs.
-- **If the server can't be reached**, the backup still saves everything else, but ends with
-  an error that says the app is NOT freshly backed up. The snapshot then holds that app as
-  of the last backup that reached it, and no old snapshot is pruned.
-- **If the data arrives but can't be put into the copy at home** (a full disk, say), that
-  copy is part old, part new, and the app is left out of the snapshot until a backup fills
-  the copy again. The backup ends with an error that says so. Everything else is saved, the
-  earlier snapshots hold the app, and no old snapshot is pruned.
-- **If Vaultwarden can't be started again on its server** after its one-second stop, its
-  data is still saved and the backup ends with an error that says it is down there.
-- **If an app isn't running on its server**, its data is copied as it lies and every backup
-  ends with an error that says so, until it is started there.
-- **If the server can't say whether the app runs**, or one of the app's volumes is missing
-  there, nothing is fetched and the backup ends with an error: the app is not taken for
-  stopped, and the copy at home is not passed off as today's data.
-- **If the app also runs on the homeserver** (started by hand, say), the fetch is refused:
-  it would replace the data under the running app. The snapshot takes the copy that runs at
-  home the way it takes any app at home, its database dumped or copied during a brief stop,
-  and keeps every old snapshot. The backup ends with an error that says so.
-- Deleting the copy at home with `apps remove-old` frees the space only until the next
-  backup, which fetches the data again.
+- A move puts a small backup job on the server (`docker logs homeserver-backup` there shows
+  its runs) and has it open the repository before anything is stopped. A server that can't
+  reach the storage is refused as a place to move to.
+- The databases get the same care as at home: Vaultwarden is stopped for about a second
+  while its database is copied, and Nextcloud's database is dumped.
+- Its snapshots look like the homeserver's own and are listed by `hsctl backup list`. Every
+  restore of an app and every move works on them. They are a series of their own, kept by
+  the same retention policy, which the server applies itself. Once the apps are home again,
+  the homeserver's own pruning takes care of what is left of that series.
+- **A backup that could not copy a database safely is marked.** If Vaultwarden could not be
+  stopped for the copy, or Nextcloud's dump failed, the snapshot is saved with the tag
+  `problems`, the server sends the failure notification, and the homeserver's next backup
+  ends with an error that says so. A move from that server stops and undoes itself when its
+  backup comes out that way: the apps keep running where they were.
+- While a move is under way, the server's nightly run waits for it.
+- The first backup starts right after the move, so a problem shows the same day.
+- **If a backup fails there**, the failure notification (`hsctl backup config --notify-url`)
+  is sent from the server, with the server's name in its title.
+- The homeserver's own backup leaves these apps out. When it runs and the newest backup
+  from the server is more than a day and a half old, it ends with an error that says so,
+  and nothing is pruned, by the nightly run or by hand, until that is put right.
+- The server opens the repository with a key of its own. The key is taken away when the
+  apps leave the server, and when you declare the server gone, so a server that turns up
+  again later can't add to the backups. The server also holds the storage's own keys: if a
+  server is lost to someone else, change those at your storage provider.
+- To set the job up again with the backup settings as they are now (a changed retention or
+  notification address), run the move to where the apps are: `sudo hsctl apps move --to <server>`.
+- If you change where the backups go while the apps are away, run the move to where they
+  are afterwards, so that the server learns of it.
 
-## Move with older data
+## The data left on the homeserver
 
-`--snapshot ID` restores an older snapshot instead of the app as it is now. The app then
-keeps running until it answers at the new place, and whatever changed since that snapshot
-is not moved. Where that newer data stays depends on where the app runs:
+After a move away, the apps' data as it was at the move stays in their Docker volumes on the
+homeserver. Nothing uses it and no backup takes it. A move home replaces it.
 
-- **From the homeserver**, it is in the backup the move takes first, and what is written
-  between that backup and the moment the app is stopped at home is in a second backup the
-  move takes of the copy it leaves, for as long as your retention keeps those snapshots. If
-  that second backup fails, the move is undone. The move prints that snapshot's id. With
-  the default retention (one snapshot kept per day) a later backup on the same day drops
-  both, so bring the data back from that snapshot soon if you need it. The old copy at home
-  has the data too, but only until the next backup, which replaces that copy with the app's
-  data from the other server.
-- **From another server**, no backup is taken. It stays only in the old copy on that
-  server. hsctl remembers that: `apps remove-old` deletes it for good, and **moving the app
-  back to that server replaces the copy with a snapshot's data**. Both say so and ask you to
-  type the app's name first (`--confirm APP`; the dashboard has a field for it). If you need
-  that data, copy it off the server's Docker volumes by hand before either.
+hsctl never deletes it for you. To free the room, once you have seen the apps work at the new
+place and the server's first backup has gone through (`hsctl backup list` shows a snapshot
+from the server's name):
 
-`--latest` is for bringing an app back from another server as the newest snapshot has it.
-For an app that runs on the homeserver it is refused: name the snapshot.
+```
+docker volume ls -q | grep -E '^(vaultwarden|nextcloud|stirling|it-tools|imagetools)_'    # look first
+docker volume rm <the volumes you want gone>
+```
 
-Nextcloud moved with older data (`--snapshot`, `--latest`, `--source-gone`) gets a new data
-fingerprint, as a [restore](restore.md#nextclouds-phones-and-computers) does: its phones and
-computers then upload again what they have that the snapshot doesn't, instead of deleting it.
-
-The backup a move takes never prunes old snapshots, so the one you chose can't be dropped
-by the retention policy on the way. The nightly backup prunes as usual.
+Leave Pi-hole's and Caddy's volumes alone: those run on the homeserver.
 
 ## When the other server is gone
 
-If the server an app runs on can't be reached any more, bring the app home from a snapshot:
+If the server the apps run on can't be reached any more and won't come back:
 
 ```
-sudo hsctl apps move vaultwarden --to homeserver --source-gone --latest
+sudo hsctl apps move --to homeserver --source-gone
 ```
 
-The app comes back as the last backup that reached it has it. Anything written on the
-server after that backup is lost. Use `--snapshot ID` to choose another snapshot.
+Nothing is stopped or backed up there. The apps come home as the last backup that server
+took whole has them (or, if it never took one, as the snapshot they were moved there with).
+A backup it saved with problems is passed over, and the move says so. **Whatever was written to
+them after that snapshot is lost**, so the move says so and asks you to type the server's
+name first. In the dashboard: tick **… is gone for good**, move, then type the name it asks
+for into **Confirmation word** and move again.
 
-If only an app's old copy is on a server that is gone:
+To bring them back as an older snapshot instead, name it from `hsctl backup list`:
 
 ```
-hsctl apps remove-old vaultwarden --unreachable --confirm vaultwarden
+sudo hsctl apps move --to homeserver --source-gone --snapshot <id>
 ```
 
-This forgets the copy. Nothing is deleted on that machine.
+Afterwards the server can be removed or deleted (`hsctl server remove`, `hsctl server
+destroy`). Keep it registered if it might come back: when it answers again, the apps may
+still be running on it, without their names, and `sudo hsctl apps move --to homeserver`
+removes what is left there. Once it is removed, hsctl no longer knows the machine: wipe it
+yourself (the folders under `~/homeserver-apps`, one of which holds the storage's keys, and
+the apps' Docker volumes).
 
-If such a server comes back later, the copy on it is still there, and hsctl has no record of
-it. A move of the app to that server does not clear it unasked: it says that the copy may
-hold data no backup has, and goes ahead only with `--confirm APP`. Copy the data off the
-server's Docker volumes by hand first if you need it. The same holds for any copy hsctl put
-on a server and has no record of, for instance after the homeserver was rebuilt without its
-`infra/state/apps.json`.
-
-## When a server stops answering during a move
-
-hsctl asks the other server for a sign of life every 15 seconds. A server that freezes,
-loses power or drops off the network during a move is given up on after about a minute:
-the move fails, the app is started again where it was, and its name keeps leading there.
-Run the move again once the server is back; it clears what the broken move left.
+If the server is only out of reach for now, don't use `--source-gone`: wait, and move the
+apps home normally, with their data as it is.
 
 ## When a move is cut off
 
-A move that fails or is stopped with Ctrl-C undoes itself. A move that is cut off (the
-power goes, the process is killed) can't. hsctl writes down that a move started before it
-touches the new place, and again before the app's name is pointed there, so the next run
-knows what it finds:
+A move that fails or is interrupted with Ctrl-C undoes itself. This section is for a move
+that never got to say how it ended: the power went, the terminal was closed, the homeserver
+restarted.
 
-- **Cut off before the app's name led to the new place**: the app is still where it was
-  (`sudo hsctl up` starts it if the move had stopped it at home). Run the move again; it
-  clears the half-made copy and starts over.
-- **Cut off after that**: the app may already be in use at the new place. `hsctl apps
-  where` says so. Run the same move again: it finishes from where it stopped and restores
-  nothing over the copy at the new place. Until then the copy at home is not started beside
-  it, no backup fetches over either copy, and every backup ends with an error that says the
-  move is unfinished and keeps every old snapshot. When the homeserver is one end of that
-  move, the snapshot takes the copy at home the way it takes any app at home. Moving the app anywhere else instead asks for `--confirm APP`, because
-  that gives up whatever was written at the new place: the copy there is stopped and its
-  name cleared first, then the move you asked for starts from the app as it is where it was.
-  Anything that move deletes or replaces is asked for again.
+`hsctl apps where` says where the apps are on record. That is where they are.
 
-An app counts as moved only once the move is recorded as finished. Until then:
+```
+sudo hsctl apps move --to <that place>
+```
 
-- `hsctl apps remove-old` deletes no copy the unfinished move went to: that copy may be the
-  one in use.
-- If the copy at the new place is gone (the server was reinstalled), running the move again
-  says so and starts over from the app as it is where it was.
-- If the new place is gone for good, give the move up: move the app to the place `hsctl apps
-  where` lists it on, with `--confirm APP` (for an app that was leaving home: `sudo hsctl
-  apps move APP --to homeserver --confirm APP`). The app is started there and its name
-  pointed back. A copy at the new place that can still be reached is stopped, never deleted.
-- If the move that is given up was bringing the app to this server, the copy here is
-  backed up first, stopped, and the output names the snapshot. The next backup replaces
-  that copy with the app's data from its server, so anything written to it here is only in
-  that snapshot, for as long as your retention keeps it.
-- A server an unfinished move went to counts as holding the app: `hsctl infra destroy`
-  refuses to delete the VPS until the move is finished or given up.
-- `sudo hsctl down` also stops an app that a cut-off move left running on this server.
+makes everything match the record: it starts the apps there if they are stopped, points
+their names there, and removes what the cut-off move left anywhere else. It takes no backup
+and restores nothing, and can be run as often as it takes.
 
-In the dashboard, the move form has a **Confirmation name** field for every `--confirm APP`
-a move asks for. Leave it empty unless a move stopped and asked: then type the app's name
-there and move again. It takes no name but that of the app being moved.
+- **Cut off before the move was written down**: the apps are on record where they were,
+  possibly stopped, and part of them may stand at the new place. Run the command for the
+  place they were at to put that back, or simply run the move again: it clears what the
+  first attempt left and starts over.
+- **Cut off after the move was written down**: the apps are on record at the new place and
+  run there. Run the command for the new place to finish the names and the cleaning up.
+
+hsctl only ever removes, on another machine, what it put there itself. A folder, container
+or volume with an app's name that hsctl didn't make stops a move before anything is touched.
 
 ## Limits
 
 - Pi-hole stays on the home network.
-- One old copy is kept per app. Delete it before moving the app to a third place.
+- The apps are all on the homeserver or all on one other machine, never spread out.
+- No snapshot can be chosen for a move, except with `--source-gone`: it always takes the
+  apps as they are now. Older data
+  comes from a [restore](restore.md) on the homeserver.
 - The control plane can't leave its VPS, and the VPS can't be deleted, while an app is on it.
+- A server hsctl made is deleted (`server destroy`), never only removed.
   Switching between NetBird Cloud and your own control plane is refused while any app is
   away.
+- Setting a server's backup job up again (any `apps move`, also one to where the apps
+  already are) holds that server's nightly backup while it does. Two things follow:
+  - If the setup fails, the job that was there keeps waiting, for up to six hours. Run the
+    same command again once the cause is fixed; it lets the backup go on.
+  - If the setup runs across 01:00 UTC, that night's backup on the server is skipped, and
+    the next one is the night after. To take one right away, on that server:
+    `docker exec homeserver-backup sh /job/backup.sh once`.
 - `hsctl down --volumes` doesn't delete the copy of an away app's data at home.
   `hsctl uninstall --data` does, and neither removes anything on the other servers: bring
   the apps home first.

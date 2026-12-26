@@ -394,7 +394,7 @@ func TestPublishOnTheVPS(t *testing.T) {
 			continue // nothing to roll back to: refused earlier, for its own reason
 		}
 		if err == nil || !strings.Contains(err.Error(), "vaultwarden runs on the control plane's VPS") ||
-			!strings.Contains(err.Error(), "hsctl apps move vaultwarden --to homeserver") {
+			!strings.Contains(err.Error(), "hsctl apps move --to homeserver") {
 			t.Errorf("%s of the control plane away from a VPS with an app on it = %v", name, err)
 		}
 	}

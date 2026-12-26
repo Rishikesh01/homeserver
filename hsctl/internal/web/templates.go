@@ -153,6 +153,18 @@ Install it: <code>sudo apt-get install -y restic</code>, then reload this page.<
 <pre class="box">{{if .Snapshots}}{{.Snapshots}}{{else}}(no snapshots yet — set a destination, Initialize, then Back up now){{end}}</pre>
 </section>
 
+<section class="panel">
+<div class="ph"><h2>Keep a copy yourself</h2>
+<div class="row">
+<button class="btn gray sm" {{if not .ResticOK}}data-off="1" disabled {{end}}data-slug="backup-download" data-confirm="" data-reload="1">Prepare download</button>
+{{if .Download}}<a class="btn green sm" href="/admin/backup/download">Save {{.Download}}.tar ({{.DownloadSize}})</a>{{end}}
+</div></div>
+<p class="sub">The latest backup as one file, to keep on your own disk or computer. <b>Prepare download</b> copies the newest snapshot
+into a small repository on this server (it needs room for one copy of your data); then save it from here. The file is encrypted:
+it opens with the backup password, so keep that with it. To restore from it, unpack it and point the backups at the folder
+(<code>hsctl backup config --repo &lt;folder&gt;</code>).</p>
+</section>
+
 <details class="panel"{{if not .Last.Known}} open{{end}}><summary>Settings</summary>
 <form method="post" action="/admin/backup/config">
   <div class="field"><label for="repo">Destination</label>

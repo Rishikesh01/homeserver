@@ -22,9 +22,15 @@ concurrency:
 
 jobs:
   e2e:
-    name: end-to-end rig
+    name: ${{ matrix.scenario }}
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
+    # One job a scenario, side by side: each builds the rig for itself, and together they take
+    # longer than one job may run.
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [everyday, remote-access, move-app, controlplane-backup, move-safety]
     steps:
       - uses: actions/checkout@v4
 
@@ -36,16 +42,16 @@ jobs:
             e2e/tools/go.sum
 
       # A homeserver, two other servers and a phone as privileged Docker-in-Docker containers, with
-      # stand-ins for Cloudflare, Let's Encrypt and AWS; every scenario in e2e/scenarios.
+      # stand-ins for Cloudflare, Let's Encrypt and AWS; one scenario of e2e/scenarios.
       - name: make e2e
-        run: make e2e E2E_DASH_PORT=none
+        run: make e2e SCENARIO=${{ matrix.scenario }} E2E_DASH_PORT=none
 
       # The credentials in these logs were made for this run's rig and open nothing else.
       - name: Upload the rig's logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: e2e-logs
+          name: e2e-logs-${{ matrix.scenario }}
           path: e2e/_run/logs/
           if-no-files-found: ignore
           retention-days: 7

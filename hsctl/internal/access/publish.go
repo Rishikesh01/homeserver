@@ -123,8 +123,8 @@ func (s *Service) hostsApps(from string) error {
 		return nil
 	}
 	return fmt.Errorf("%s runs on the control plane's VPS and is reached at the VPS's address on the VPN, which the VPS loses "+
-		"when the control plane leaves it. Move it away first: sudo hsctl apps move %s --to homeserver (or to a server of yours)",
-		strings.Join(apps, ", "), apps[0])
+		"when the control plane leaves it. Bring the apps home first: sudo hsctl apps move --to homeserver",
+		strings.Join(apps, ", "))
 }
 
 // Name is where an app's VPN name leads, as NetBird's zone was last told: the address people

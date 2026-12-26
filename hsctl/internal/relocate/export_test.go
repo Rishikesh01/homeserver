@@ -28,9 +28,21 @@ func ResolveTo(t interface{ Cleanup(func()) }, name string, addrs ...string) {
 	t.Cleanup(func() { lookupHost = was })
 }
 
-// Untar is the unpacking of a volume that came from a server.
-var Untar = untar
-
 // OnInterrupt has a test take the place of the process's signal handling: f is given the handler
 // a move registers.
 func (s *Service) OnInterrupt(f func(handler func(os.Signal)) func()) { s.onInterrupt = f }
+
+// The backup job of a server, for the test that runs it for real: m is the server, name what
+// hsctl calls it.
+func (s *Service) jobSite(name string, m Machine) *site {
+	return &site{s: s, name: name, host: m, m: m}
+}
+func (s *Service) DeployJob(name string, m Machine) error { return s.jobSite(name, m).deployJob() }
+func (s *Service) BackUpNow(name string, m Machine) error {
+	x := s.jobSite(name, m)
+	if err := x.readyJob(); err != nil {
+		return err
+	}
+	return x.backUpNow()
+}
+func (s *Service) RemoveJob(name string, m Machine) error { return s.jobSite(name, m).removeJob() }

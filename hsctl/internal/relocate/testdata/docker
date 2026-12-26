@@ -33,7 +33,7 @@ compose() {
 	up)
 		only=
 		for a in "$@"; do case "$a" in -*) ;; *) only=$a ;; esac; done
-		[ -e "$S/networks/homeserver-edge" ] || { echo "network homeserver-edge declared as external, but could not be found" >&2; exit 1; }
+		! grep -q homeserver-edge docker-compose.yml || [ -e "$S/networks/homeserver-edge" ] || { echo "network homeserver-edge declared as external, but could not be found" >&2; exit 1; }
 		if [ -f docker-compose.override.yml ]; then
 			for svc in $(awk '/^  [A-Za-z0-9_-]+:/ {s=$1; sub(":", "", s); print s}' docker-compose.override.yml); do
 				services | grep -q "^$svc " || { echo "service \"$svc\" has neither an image nor a build context specified" >&2; exit 1; }
@@ -104,9 +104,9 @@ inspect)
 	cat "$S/containers/$1" ;;
 stop) [ -f "$S/containers/$1" ] && echo exited > "$S/containers/$1" ;;
 start) [ -f "$S/containers/$1" ] && echo running > "$S/containers/$1" ;;
-image) ;;
+image|pull) ;;
 exec)
-	while :; do case "$1" in -i) shift ;; -u) shift 2 ;; *) break ;; esac; done
+	while :; do case "$1" in -i|-d) shift ;; -u|-e) shift 2 ;; *) break ;; esac; done
 	name=$1; shift
 	[ "$(cat "$S/containers/$name" 2>/dev/null)" = running ] || { echo "container $name is not running" >&2; exit 1; }
 	case "$1 $*" in

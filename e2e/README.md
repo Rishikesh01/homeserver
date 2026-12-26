@@ -1,8 +1,8 @@
 # The end-to-end rig
 
 A pretend world on one machine in which `hsctl` does remote access and app moves for real:
-a homeserver, two other servers, a phone, and stand-ins for Cloudflare, Let's Encrypt and
-AWS. For whoever changes `hsctl`, the compose files or the Terraform roots and wants to see
+a homeserver, two other servers, a phone, and stand-ins for Cloudflare, Let's Encrypt,
+AWS and S3 storage. For whoever changes `hsctl`, the compose files or the Terraform roots and wants to see
 the whole thing work, without a cloud account, a domain or a second machine.
 
 Everything is Docker containers, networks and volumes named `e2e-*` on this machine. Nothing
@@ -21,7 +21,8 @@ make e2e-purge                # remove everything it made
 ```
 
 `make e2e` prints one line per check, stops at the first that fails, and ends with a summary.
-It exits non-zero when a check failed. While a check waits for something it says what for
+It exits non-zero when a check failed. (A check whose failing doesn't keep a scenario from
+showing the rest prints `NOT`, and the scenario fails for it at its end.) While a check waits for something it says what for
 and for how long, every 15 seconds. The rig is left running either way, so a failure can be
 looked at.
 
@@ -60,13 +61,14 @@ changed: the pretend AWS hands out the VPS's address from it.
 
 | Container | Address | What it is |
 |---|---|---|
-| `e2e-home` | `10.77.0.5`, `203.0.113.10` | The homeserver: the repo's sandbox image with the working tree's `hsctl`, its own Docker, a disk for backups at `/mnt/backup` |
+| `e2e-home` | `10.77.0.5`, `203.0.113.10` | The homeserver: the repo's sandbox image with the working tree's `hsctl`, its own Docker, a disk to copy a backup to at `/mnt/backup` |
 | `e2e-vps` | `203.0.113.101` | The VPS the pretend AWS "creates": a machine with SSH (user `ubuntu`) and Docker |
 | `e2e-vps2` | `203.0.113.102` | "mybox", a machine of the operator's own, the same kind |
 | `e2e-phone` | `203.0.113.50` | NetBird's own client, joined as a person's device |
 | `e2e-stub` | `203.0.113.53` | Public DNS for the zone `homelab.test`, a pretend Cloudflare API, Let's Encrypt's names in front of Pebble, AWS's names in front of floci ([tools/stub](tools/stub/main.go)). Also "anyone on the internet": a machine that is not on the VPN |
 | `e2e-pebble` | `203.0.113.14` | [Pebble](https://github.com/letsencrypt/pebble), Let's Encrypt's test ACME server |
 | `e2e-floci` | `203.0.113.66` | floci, a pretend AWS (Lightsail) |
+| `e2e-s3` | `203.0.113.67` | S3 storage for the backups, which the homeserver and both servers reach: floci again (the same image), keeping what it is given on its disk. The repository is `s3:http://203.0.113.67:4566/e2e-backups/homeserver` |
 
 The control plane is `netbird.homelab.test`; the apps are `vault.home.homelab.test`,
 `cloud.home.homelab.test` and so on.
@@ -85,16 +87,14 @@ How the pretending is done, all inside the containers:
 
 Scripts in [scenarios/](scenarios), made of checks ([lib.sh](lib.sh)): a command that has to
 succeed, to fail, or to say something. Before them, [base.sh](base.sh) brings the stack up,
-puts fake data in Vaultwarden, Nextcloud and Pi-hole, and sets up backups.
+puts fake data in Vaultwarden, Nextcloud and Pi-hole, and sets up backups in the S3 storage.
 
 | Scenario | What it shows |
 |---|---|
-| `everyday` | The ordinary life of an install, with nothing going wrong: remote access set up, a phone joins, the vault moves to a machine of your own and on to the VPS, Nextcloud to the VPS, both are used from the phone and backed up nightly while away, both come home, a snapshot is put back, the control plane moves home and back. After every step each app's name leads to where it runs, the phone opens it with everything written so far, and a backup passes |
+| `everyday` | The ordinary life of an install, with nothing going wrong: remote access set up, a phone joins, the apps move together to a machine of your own, are used from the phone and backed up by that machine itself, the latest backup is copied to a disk, the apps come home with what was written while away, the same to the VPS and back, a snapshot is put back, the control plane moves home and back. After every step the apps' names lead to where they run, the phone opens them with everything written so far, and the homeserver's own backup passes |
 | `remote-access` | The control plane set up on the VPS. The phone joins and opens the apps at their VPN names with a trusted certificate. The control plane moves to the homeserver and back, and the phone keeps its place |
-| `move-app` | Vaultwarden moves to "mybox", Nextcloud to the VPS, and back: what is refused, who can reach what, the homeserver off, backups of an app that is away, a server that reboots, older data by snapshot, an interrupted move |
-| `move-safety` | What a move must not cost when it can't undo itself: a copy on a server that came back after `--source-gone` is not cleared unasked, a move killed after the app's name went to its new place is finished and not started over, an app that also runs at home is not overwritten by the backup's fetch, and what is written during a move by snapshot is backed up |
-| `move-paths` | The app's name leads to where the app runs, whichever way a move goes or stops: from one server straight to another, a move killed before the name moved, a server that freezes in the middle of a move. What arrives is compared with the snapshot by checksum |
-| `corrupt-copy` | A copy that arrives changed is never used: mybox's disk spoils a file of the volume, drops one, then spoils the database laid over it. Each time the move notices by checksum, undoes itself, and the app runs at home with its data and its name leading home |
+| `move-app` | The apps move to "mybox" and to the VPS, and back; Pi-hole stays. What a move needs (a registered server, the backups in S3 storage, a token for other servers) and what is refused, who can reach what, what is refused while the apps are away, the same command again when they are there already, the homeserver off while the server goes on backing them up, a server that reboots |
+| `move-safety` | What a move must not cost when it is cut off or its server is lost: a move killed before it was written down (the apps are put back, or the same move again goes through) and after (the same command finishes it, to the server and home); a server's backup that couldn't copy a database safely is marked and no move rests on it; with the server gone the apps come home as its last whole backup has them (`--source-gone`), its key for the backups is taken away, and what is left on it when it turns up again is removed |
 | `controlplane-backup` | A backup fetches the control plane's database from the VPS; the VPS loses it and `controlplane restore` puts it back without the phone joining again; a backup that can't reach the VPS keeps the last copy; hsctl's SSH key is shown, rotated (with one server off) and put back |
 
 The data check logs in to the vault as a Bitwarden client does and decrypts every login, so
@@ -112,6 +112,9 @@ carries on.
   firewall. Every machine here reaches every other directly.
 - NetBird's apps on a real phone, or signing in as a person: the phone joins with a setup key.
 - Real reboots. A server "reboots" by its container being restarted.
+- A night passing. A server's nightly backup is run by hand, and nothing shows the
+  homeserver's backup complaining after 36 hours without one.
+- A real S3 provider: the storage accepts any key.
 - Timing. Certificates arrive in seconds here; the real ones take a minute or two.
 
 ## Look inside
@@ -119,6 +122,7 @@ carries on.
 ```sh
 docker exec -it -w /repo e2e-home bash        # the homeserver; hsctl is on the PATH
 docker exec -it e2e-vps2 sh                   # mybox; `docker ps` shows what hsctl put there
+docker exec e2e-vps2 docker logs homeserver-backup   # its own backup of the apps, while they run there
 docker exec -it e2e-vps sh                    # the VPS
 docker exec e2e-phone netbird status          # the phone
 docker exec e2e-phone /e2e-bin/probe http https://vault.home.homelab.test/
@@ -150,7 +154,7 @@ touched.
 |---|---|
 | `run.sh`, `up.sh`, `down.sh`, `base.sh`, `deploy.sh` | What the make targets run |
 | `lib.sh` | Names, addresses, and the checks |
-| `scenarios/` | One script per scenario; `_remote.sh` is shared steps |
+| `scenarios/` | One script per scenario; `_remote.sh` and `_moves.sh` are shared steps |
 | `conf/` | What is mounted into the machines: their start scripts, Pebble's settings, the compose overrides |
 | `tools/` | A Go module of its own: the stub and the probe. Not part of `hsctl` |
 | `_run/` | Made by a run, git-ignored: built tools, credentials, logs |

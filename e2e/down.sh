@@ -16,6 +16,6 @@ if [ "${1:-}" = "--purge" ]; then
   rm -rf "$RUN"
   echo "the e2e rig is gone: its containers, networks, volumes, image and e2e/_run"
 else
-  rm -rf "$RUN/out" "$RUN/ctx" "$RUN/secrets.env" "$RUN/app-passwords.env" "$RUN/first-snapshot" "$RUN/phonekey" "$RUN/setup-output.txt"
+  rm -rf "$RUN/out" "$RUN/ctx" "$RUN/secrets.env" "$RUN/app-passwords.env" "$RUN/phonekey" "$RUN/setup-output.txt"
   echo "the e2e rig is down (its downloaded images are kept in the volumes $VOLUMES: make e2e-purge removes them)"
 fi

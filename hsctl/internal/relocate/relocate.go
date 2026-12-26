@@ -1,14 +1,14 @@
-// Package relocate moves one app at a time to another server and back: the control plane's VPS,
-// or a machine of the operator's own that hsctl reaches over SSH.
+// Package relocate moves the apps, all together, to another server and back: the control plane's
+// VPS, or a machine of the operator's own that hsctl reaches over SSH (move.go).
 //
-// The mechanism is the backup's: a snapshot is taken at home, the app's share of a snapshot is
+// The mechanism is the backup's: a snapshot is taken where the apps run, each app's share of it is
 // extracted here and put back into Docker volumes on the destination with the same code a restore
 // uses. The app's compose folder goes along, with an override that publishes its port on the
-// destination's loopback only. The copy the app leaves behind is stopped and kept, with its data,
-// so a move can be undone; it's deleted only by RemoveOld, once the operator typed the app's name.
+// destination's loopback only.
 //
-// The server gets nothing of hsctl's: everything is done from this box over SSH, with the key and
-// the pinned host keys the control plane's VPS is reached with.
+// Everything is done from this box over SSH, with the key and the pinned host keys the control
+// plane's VPS is reached with. The one thing of hsctl's a server keeps is the job that backs the
+// apps up there every night (job.go).
 //
 // Where each app runs is kept in infra/state/apps.json. The stack and the backup read it (Away)
 // so that neither starts, stops or waits for an app that isn't here.
@@ -16,6 +16,8 @@ package relocate
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -73,13 +75,19 @@ type Backup interface {
 	ExtractApp(app, snapshot, target string) error
 	Put(plan backup.Plan, to backup.Place) ([]string, error)
 	Here() backup.Place
+	// Shared says why the repository can't be the one a server backs the apps up to; nil when it can.
+	Shared() error
+	// ServerJob makes a server its own key for the repository and says what its backup job runs with.
+	ServerJob(host string) (backup.ServerJob, error)
+	// KeepKeys takes the repository's key away from every server but the ones named.
+	KeepKeys(hosts ...string) error
 }
 
 // Publisher makes an app's VPN name lead to the place it runs (access.Service): a server's place
 // on the VPN, the front door with its certificate there, the name's record in NetBird's zone, and
-// this box's Caddy. Move asks Ready before anything is changed, calls Publish once the app answers
-// at its new place and before the old one is given up, and Unpublish for the place it left. A
-// Publish that fails is undone by publishing the app where it was and unpublishing where it went.
+// this box's Caddy. Move asks Ready before anything is changed. Once the move is on record it
+// calls Publish for the place each app runs and Unpublish for the others; one that fails is
+// reported, and the same command again does it.
 type Publisher interface {
 	Ready(place string) error
 	Publish(app, place string) error
@@ -107,12 +115,9 @@ type Service struct {
 	StartWait, Poll time.Duration
 	// Now is the clock, for the time a move is recorded with.
 	Now func() time.Time
-	// atRest is the app whose stopped copy on this box a move is backing up as it lies: Pull
-	// fetches nothing over it.
-	atRest string
-	// moving is the app a move is under way for: stopped on its server by that move, it isn't
-	// reported as down there.
-	moving string
+	// moving are the apps a move is under way for: stopped on their server by that move, they
+	// aren't reported as down there.
+	moving map[string]bool
 	// onInterrupt has a function run when the process is told to stop, until the function it
 	// returns is called (interrupt.On).
 	onInterrupt func(func(os.Signal)) func()
@@ -156,6 +161,9 @@ type State struct {
 	Servers map[string]Server `json:"servers,omitempty"`
 	// Apps are the apps that were ever moved, by compose folder. One that isn't listed runs here.
 	Apps map[string]App `json:"apps,omitempty"`
+	// ID names this homeserver in what it puts on a server (Marker), so that it only ever
+	// deletes there what it put there itself. Made with the first record written.
+	ID string `json:"id,omitempty"`
 }
 
 // Server is one machine reached over SSH.
@@ -163,6 +171,19 @@ type Server struct {
 	Host string `json:"host"`
 	User string `json:"user"`
 	Port int    `json:"port,omitempty"` // 22 when unset
+	// Made is set for a server hsctl made at a VPS provider (hsctl server create): it is deleted
+	// there (hsctl server destroy), never only forgotten, which would leave it running and costing
+	// money.
+	Made *Made `json:"made,omitempty"`
+}
+
+// Made is how hsctl made a server at a VPS provider.
+type Made struct {
+	Provider string `json:"provider"`           // the folder under infra/providers/
+	Region   string `json:"region,omitempty"`   // as it was made in
+	Plan     string `json:"plan,omitempty"`     // as it was asked for; "" for the provider's default
+	Name     string `json:"name,omitempty"`     // its name at the provider
+	SSHFrom  string `json:"ssh_from,omitempty"` // this line's address as its firewall was told it
 }
 
 func (srv Server) addr() string {
@@ -177,41 +198,14 @@ func (srv Server) addr() string {
 type App struct {
 	// On is the place it runs: "homeserver", "vps" or a server's name.
 	On string `json:"on"`
-	// Previous is the place it ran before the last move, where its stopped copy and data are still
-	// kept. "" once that was deleted.
-	Previous string `json:"previous,omitempty"`
 	// MovedAt is when the last move finished (RFC 3339); Snapshot the snapshot it restored.
 	MovedAt  string `json:"moved_at,omitempty"`
 	Snapshot string `json:"snapshot,omitempty"`
-	// Unsaved is set when the copy kept at Previous holds what no snapshot does: the app came away
-	// from that server as an older snapshot has it, with no backup taken of it as it was there.
-	// What was written to it there after that snapshot is in that copy alone.
-	Unsaved bool `json:"unsaved,omitempty"`
-	// Pending is a move of the app that was started and isn't recorded as finished yet.
-	Pending *Pending `json:"pending,omitempty"`
-}
-
-// Pending is a move under way, written down before the new place is touched. A move that ends —
-// done, failed or undone — takes it away again; one that is cut off (the power, a kill) leaves it,
-// and with it what the copy at the new place is.
-type Pending struct {
-	// To is the place the app is being made at.
-	To string `json:"to"`
-	// Snapshot is the snapshot whose data it gets there.
-	Snapshot string `json:"snapshot,omitempty"`
-	// Named is set before the app's name is pointed at the new place. From then on that copy may be
-	// the one in use, and hold what nothing else does: it is never cleared as a leftover, and the
-	// move is finished instead of started over.
-	Named bool `json:"named,omitempty"`
-	// Unsaved is what the finished move records for the copy the app leaves (App.Unsaved).
-	Unsaved bool `json:"unsaved,omitempty"`
-	// SourceGone: the move was told the app's server can't be reached any more.
-	SourceGone bool `json:"source_gone,omitempty"`
 }
 
 // put records an app, or takes it out of the record when it is as on a box no app ever left.
 func (st State) put(app string, a App) {
-	if a.place() == Home && a.Previous == "" && a.Pending == nil {
+	if a.place() == Home {
 		delete(st.Apps, app)
 		return
 	}
@@ -246,6 +240,41 @@ func Load(repo paths.Repo) State {
 	return st
 }
 
+// marker is what hsctl's marker file in a folder on a server says: what the folder is, and
+// whose. A machine two homeservers know is cleared by neither of what the other put there.
+func (s *Service) marker(what string) string {
+	return what + "\n" + ownerLine + s.LoadState().ID + "\n"
+}
+
+const ownerLine = "owner: "
+
+// preview reports whether the record was written by the preview's per-app moves and still
+// holds what only that version understands: an old copy kept somewhere, or a move not finished.
+func errPreview(repo paths.Repo) error {
+	return fmt.Errorf("the record of where the apps run (%s) was written by the preview that moved apps one at a time, and "+
+		"holds what this version doesn't do: apps on more than one server, or an old copy kept somewhere. With that version "+
+		"(preview-v2.0.0), bring each app home and delete its old copy (hsctl apps move <app> --to homeserver; hsctl apps remove-old <app>), then come back to this one",
+		StatePath(repo))
+}
+
+func preview(repo paths.Repo) bool {
+	var raw struct {
+		Apps map[string]map[string]json.RawMessage `json:"apps"`
+	}
+	b, err := os.ReadFile(StatePath(repo))
+	if err != nil || json.Unmarshal(b, &raw) != nil {
+		return false
+	}
+	for _, a := range raw.Apps {
+		for _, k := range []string{"previous", "unsaved", "pending"} {
+			if v, ok := a[k]; ok && string(v) != "null" && string(v) != `""` && string(v) != "false" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // LoadState reads the state.
 func (s *Service) LoadState() State { return Load(s.Repo) }
 
@@ -254,7 +283,18 @@ func (s *Service) saveState(st State) error {
 	if st.unreadable != nil {
 		return Check(s.Repo)
 	}
-	// "vps" only means something while an app is on that server or left a copy there: once none
+	// Written anew, a record from the preview would lose what says where its old copies are.
+	if preview(s.Repo) {
+		return errPreview(s.Repo)
+	}
+	if st.ID == "" {
+		b := make([]byte, 8)
+		if _, err := rand.Read(b); err != nil {
+			return err
+		}
+		st.ID = hex.EncodeToString(b)
+	}
+	// "vps" only means something while an app is on that server: once none
 	// is, the name is free to follow the control plane to its next VPS.
 	if len(st.uses(VPS)) == 0 {
 		delete(st.Servers, VPS)
@@ -293,17 +333,27 @@ func Away(repo paths.Repo) map[string]string {
 	for app, a := range Load(repo).Apps {
 		if a.place() != Home {
 			out[app] = a.place()
-		} else if p := a.Pending; p != nil && p.Named && p.To != Home {
-			// A move away that was cut off once the app ran at its new place under its name: the
-			// copy here must not be started beside it, nor pass for the app in a snapshot.
-			out[app] = p.To
 		}
 	}
 	return out
 }
 
-// uses says what a place is used for, one phrase per app: running there, or its old copy kept
-// there. Empty when nothing is on it.
+// AwaySince is when the apps of a repo that run on another server were last moved there; the zero
+// time when none does or the record doesn't say.
+func AwaySince(repo paths.Repo) time.Time {
+	var since time.Time
+	for _, a := range Load(repo).Apps {
+		if a.place() == Home {
+			continue
+		}
+		if t, err := time.Parse(time.RFC3339, a.MovedAt); err == nil && t.After(since) {
+			since = t
+		}
+	}
+	return since
+}
+
+// uses says what a place is used for, one phrase per app. Empty when nothing is on it.
 func (st State) uses(place string) []string {
 	var out []string
 	for _, app := range layout.Apps() {
@@ -314,12 +364,6 @@ func (st State) uses(place string) []string {
 		if a.place() == place {
 			out = append(out, app+" runs there")
 		}
-		if a.Previous == place {
-			out = append(out, "the old copy of "+app+" is kept there")
-		}
-		if a.Pending != nil && a.Pending.To == place && place != a.place() {
-			out = append(out, "a move of "+app+" there was started and isn't finished")
-		}
 	}
 	return out
 }
@@ -328,17 +372,8 @@ func (st State) uses(place string) []string {
 type Placement struct {
 	App      string
 	On       string // "homeserver", "vps" or a server's name
-	Previous string // where its old copy is kept, "" when there is none
 	MovedAt  string
 	Snapshot string
-	// Unsaved: the old copy holds data no snapshot has (App.Unsaved); replacing or deleting it
-	// asks for the app's name.
-	Unsaved bool
-	// Unfinished is the place a move of the app was started to and never recorded as done or
-	// undone ("" when there is none); Named whether the app was started there under its name
-	// before the move was cut off, so that the copy there may be the one in use.
-	Unfinished string
-	Named      bool
 }
 
 // Where lists every app and where it runs, in the stack's order.
@@ -347,17 +382,36 @@ func (s *Service) Where() []Placement {
 	var out []Placement
 	for _, app := range layout.Apps() {
 		a := st.Apps[app]
-		p := Placement{App: app, On: a.place(), Previous: a.Previous, MovedAt: a.MovedAt, Snapshot: a.Snapshot, Unsaved: a.Unsaved && a.Previous != ""}
-		if a.Pending != nil && a.Pending.To != a.place() {
-			p.Unfinished, p.Named = a.Pending.To, a.Pending.Named
-		}
-		out = append(out, p)
+		out = append(out, Placement{App: app, On: a.place(), MovedAt: a.MovedAt, Snapshot: a.Snapshot})
 	}
 	return out
 }
 
-// Busy says why the server at host can't be taken away (an app runs on it, or left its old copy
-// there), nil when nothing of the apps is on it. Whoever deletes a server asks first.
+// Place is where the apps run as a group, and whether they all do: false while an app is on
+// record somewhere else than the others (a record or a setting changed by hand).
+// The next move brings them together.
+func (s *Service) Place() (place string, together bool) {
+	st := s.LoadState()
+	together = true
+	for i, app := range s.Group() {
+		at := st.Apps[app].place()
+		if i == 0 {
+			place = at
+		} else if at != place {
+			together = false
+			if place == Home {
+				place = at // the place that isn't this box is the one worth naming
+			}
+		}
+	}
+	if place == "" {
+		place = Home
+	}
+	return place, together
+}
+
+// Busy says why the server at host can't be taken away (an app runs on it), nil when nothing of
+// the apps is on it. Whoever deletes a server asks first.
 //
 // A server an app is on counts as the one at host when it is recorded under that address, under a
 // name that resolves to it, or with the same pinned SSH host key (a machine registered a second
@@ -377,14 +431,13 @@ func (s *Service) Busy(host string) error {
 		}
 		if host == "" {
 			return fmt.Errorf("hsctl has no address on record for the server to delete, so it can't tell it from %s, which still holds "+
-				"an app: %s. Move it away (sudo hsctl apps move <app> --to homeserver) or delete its old copy (hsctl apps remove-old <app>) first",
+				"an app: %s. Bring the apps home first: sudo hsctl apps move --to homeserver",
 				name, uses[0])
 		}
 		if !s.isAt(st.Servers[name], host) {
 			continue
 		}
-		return fmt.Errorf("the server at %s still holds an app: %s. Move it away (sudo hsctl apps move <app> --to homeserver) "+
-			"or delete its old copy (hsctl apps remove-old <app>) first", host, uses[0])
+		return fmt.Errorf("the server at %s still holds an app: %s. Bring the apps home first: sudo hsctl apps move --to homeserver", host, uses[0])
 	}
 	return nil
 }
@@ -429,26 +482,11 @@ func (s *Service) Elsewhere() (there, here []string) {
 	st := s.LoadState()
 	for _, app := range layout.Apps() {
 		a, ok := st.Apps[app]
-		if !ok {
+		if !ok || a.place() == Home {
 			continue
 		}
-		if a.place() != Home {
-			there = append(there, fmt.Sprintf("%s runs on %s", app, a.place()))
-			copy := fmt.Sprintf("the copy of %s's data kept on this server (%s itself runs on %s, and stays there)", app, app, a.place())
-			// The copy here is the one place for what was written to the app before it left, when
-			// it left as an older snapshot has it (App.Unsaved).
-			if a.Previous == Home && a.Unsaved {
-				copy = fmt.Sprintf("the old copy of %s kept on this server, which holds data NO backup has: %s went to %s as an older "+
-					"snapshot has it, and what was written to it here after that snapshot is in this copy alone", app, app, a.place())
-			}
-			here = append(here, copy)
-		}
-		if p := a.Pending; p != nil && p.Named && p.To != a.place() && p.To != Home {
-			there = append(there, fmt.Sprintf("%s may run on %s: a move there was cut off after the app was started", app, p.To))
-		}
-		if a.Previous != "" && a.Previous != Home {
-			there = append(there, fmt.Sprintf("the old copy of %s is kept on %s", app, a.Previous))
-		}
+		there = append(there, fmt.Sprintf("%s runs on %s", app, a.place()))
+		here = append(here, fmt.Sprintf("the copy of %s's data kept on this server (%s itself runs on %s, and stays there)", app, app, a.place()))
 	}
 	return there, here
 }
@@ -462,17 +500,4 @@ func (s *Service) VPSHost() string {
 		return srv.Host
 	}
 	return ""
-}
-
-// Snapshots lists the snapshots a move can restore, oldest first.
-func (s *Service) Snapshots() ([]backup.Snapshot, error) { return s.Backup.SnapshotList() }
-
-// OldCopy says what RemoveOld would delete for app, and the word the operator has to type for
-// it. want is "" when there is no old copy to delete. Nothing is changed.
-func (s *Service) OldCopy(app string) (want string, losses []string) {
-	var confirm *infra.ConfirmError
-	if errors.As(s.RemoveOld(app, "", false), &confirm) {
-		return confirm.Want, confirm.Losses
-	}
-	return "", nil
 }

@@ -67,7 +67,7 @@ func setupArgs(_ *cobra.Command, args []string) error {
 
 // appsCmd is `hsctl apps [enable|disable NAME]`.
 func (a *app) appsCmd() *cobra.Command {
-	cmd := &cobra.Command{Use: "apps", Aliases: []string{"app"}, Short: "List apps, switch them on/off (data is kept), and move one to another server",
+	cmd := &cobra.Command{Use: "apps", Aliases: []string{"app"}, Short: "List apps, switch them on/off (data is kept), and move them to another server",
 		Args: cobra.NoArgs, RunE: a.inRepo(func(*cobra.Command, []string) error {
 			tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 			fmt.Fprintln(tw, "APP\tSTATE\tRUNNING\tNAME")
