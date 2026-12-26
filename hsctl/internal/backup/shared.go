@@ -54,6 +54,7 @@ func (s *Service) Shared() error {
 		"  1. put the storage's keys in %s (AWS_ACCESS_KEY_ID=… and AWS_SECRET_ACCESS_KEY=…, one per line)\n"+
 		"  2. hsctl backup config --repo s3:https://<endpoint>/<bucket>/homeserver\n"+
 		"  3. sudo hsctl backup init, then sudo hsctl backup run\n"+
+		"(or all of it on the dashboard's Backups page: Settings, S3 storage keys, Initialize repo, Back up now)\n"+
 		"Snapshots in the old place stay there: keep it until you no longer need them", cfg.Repo, paths.BackupEnv)
 }
 

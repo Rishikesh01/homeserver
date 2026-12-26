@@ -219,12 +219,13 @@ sudo hsctl backup replicate                             # copy every snapshot th
 |---|---|
 | Local path | Nothing |
 | `sftp:` | **Root's** SSH key and `known_hosts`, because backups run as root. Once: `sudo ssh-keygen` if root has no key, copy `/root/.ssh/id_*.pub` to the remote user's `authorized_keys`, then `sudo ssh user@nas` to accept the host key. Nobody is there to answer that prompt at 03:30 |
-| `s3:` | The keys in `.backup-env` in the repo, one `KEY=VALUE` per line, mode `0600` |
+| `s3:` | The storage's two keys, and a region if the provider asks for one. Store them in the dashboard under **Backups → S3 storage keys**, or put them in `.backup-env` in the repo yourself, one `KEY=VALUE` per line, mode `0600`. The dashboard shows the access key's ID and never the secret |
 
 ```bash
 # .backup-env
 AWS_ACCESS_KEY_ID=…
 AWS_SECRET_ACCESS_KEY=…
+AWS_DEFAULT_REGION=…     # only if the provider asks for one
 ```
 
 Every setting on this page is a key in `backup.conf`:

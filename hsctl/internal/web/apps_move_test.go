@@ -112,6 +112,25 @@ func serversTokenStored(t *testing.T, repo paths.Repo, stored bool) {
 	itest.WriteFile(t, repo.Root, "infra/.env", "CF_SERVERS_API_TOKEN='"+v+"'\n")
 }
 
+// The keys of S3 storage as a provider makes them; the tests' own, never real ones.
+const (
+	s3KeyID  = "AKIAITESTKEY00000001"
+	s3Secret = "itestS3SecretKey0123456789abcdefghijklmn"
+)
+
+// s3Backups keeps the backups in S3 storage with its keys stored, where a server the apps move to
+// reaches them too, or on this server's own disk.
+func s3Backups(t *testing.T, repo paths.Repo, on bool) {
+	t.Helper()
+	if !on {
+		itest.WriteFile(t, repo.Root, paths.BackupConf, "RESTIC_REPO="+repo.Path("backups", "restic")+"\n")
+		itest.WriteFile(t, repo.Root, paths.BackupEnv, "")
+		return
+	}
+	itest.WriteFile(t, repo.Root, paths.BackupConf, "RESTIC_REPO=s3:https://s3.example.org/bucket/homeserver\n")
+	itest.WriteFile(t, repo.Root, paths.BackupEnv, "AWS_ACCESS_KEY_ID="+s3KeyID+"\nAWS_SECRET_ACCESS_KEY="+s3Secret+"\n")
+}
+
 var (
 	movePanel   = regexp.MustCompile(`(?s)<details class="panel" id="move">.*?\n</details>\n`)
 	moveForm    = regexp.MustCompile(`(?s)<form method="post" action="/admin/apps/move".*?</form>`)
@@ -142,11 +161,13 @@ func TestAppsMovePage(t *testing.T) {
 		noRem   = "Remote access isn't set up"
 		noToken = "need a Cloudflare token of their own"
 		noSrv   = "There's no machine to move an app to yet"
+		noS3    = "the backups have to be in S3 storage"
 		finish  = ": finish a move that was cut off"
 	)
 	for _, c := range []struct {
 		name          string
 		remote, token bool
+		local         bool // the backups are on this server's own disk, not in S3 storage
 		mover         fakeMover
 
 		wantPlaces []string // the destinations offered, as "id=label"; none: no form
@@ -171,8 +192,17 @@ func TestAppsMovePage(t *testing.T) {
 			mover:      fakeMover{servers: []relocate.ServerStatus{nas}, vps: "203.0.113.7"},
 			wantPlaces: []string{"nas=nas (nas.example.net)", "vps=The control plane's VPS (203.0.113.7)", "homeserver=This server — where they are" + finish},
 			want:       []string{"They run on <b>this server</b>", `<span class="tag ok">stored</span>`},
-			not:        []string{noRem, noToken, noSrv, "Runs on", "is gone for good", "Not all of them"},
+			not:        []string{noRem, noToken, noSrv, noS3, "Runs on", "is gone for good", "Not all of them"},
 			servers:    map[string][]string{"vps": {"<code>203.0.113.7</code>", "Check", "!Remove"}}},
+		{name: "everything but the backups in S3 storage", remote: true, token: true, local: true,
+			mover: fakeMover{servers: []relocate.ServerStatus{nas}, vps: "203.0.113.7"},
+			// No server could back the apps up: none is offered.
+			wantPlaces: []string{"homeserver=This server — where they are" + finish},
+			want:       []string{noS3, `href="/admin/backup"`}, not: []string{noRem, noToken, noSrv, "brought back as a lost server"}},
+		{name: "the apps away, the backups moved out of S3 storage since", remote: true, token: true, local: true,
+			mover:      fakeMover{on: "nas", servers: []relocate.ServerStatus{busy}},
+			wantPlaces: []string{"homeserver=This server", "nas=nas (nas.example.net) — where they are" + finish + ", or set its backup up again"},
+			want:       []string{noS3, "brought back as a lost server"}},
 		{name: "the apps away on a machine", remote: true, token: true,
 			mover: fakeMover{on: "nas", servers: []relocate.ServerStatus{busy}, vps: "203.0.113.7"},
 			// From a machine the only way is home; another machine comes after that.
@@ -198,6 +228,7 @@ func TestAppsMovePage(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			remoteAccess(t, repo, c.remote)
 			serversTokenStored(t, repo, c.token)
+			s3Backups(t, repo, !c.local)
 			mover := c.mover
 			d.s.Move = &mover
 			resp, page := d.get("/admin/apps")
@@ -275,6 +306,7 @@ func TestAppsMoveForms(t *testing.T) {
 	d.login()
 	remoteAccess(t, repo, true)
 	serversTokenStored(t, repo, true)
+	s3Backups(t, repo, true)
 	jr := &fakeJobs{}
 	d.s.Jobs = jr
 	// The apps are at home; two machines and the control plane's VPS can take them.
