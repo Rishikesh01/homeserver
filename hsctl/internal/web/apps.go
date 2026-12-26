@@ -57,6 +57,9 @@ type movePlan struct {
 	// RemoteOff: remote access isn't on, so nothing can move away. NoToken: the Cloudflare token
 	// the other servers need isn't stored. NoServers: there's no machine to move to.
 	RemoteOff, NoToken, NoServers bool
+	// NotShared: the backups aren't in S3 storage (or its keys aren't stored), where a server the
+	// apps run on reaches them too. Nothing can move away, nor back in the ordinary way.
+	NotShared bool
 	// Apps are the names of the apps that move, together. Place is where they run now, in words,
 	// and Away whether that is another machine; Apart says some of them are on record somewhere
 	// else than the rest, which the next move puts right.
@@ -88,7 +91,8 @@ func placeWords(place string) string {
 // movePlan works out the move form's choices. tiles are the apps with their names.
 func (s *Server) movePlan(tiles []stack.App) movePlan {
 	c := s.Settings.Loaded()
-	p := movePlan{RemoteOff: !c.VPN || c.ControlPlane == "", NoToken: !s.Access.HasToken(access.CloudflareServers)}
+	p := movePlan{RemoteOff: !c.VPN || c.ControlPlane == "", NoToken: !s.Access.HasToken(access.CloudflareServers),
+		NotShared: s.Backup.Shared() != nil || !s.Backup.StorageKeys().Stored()}
 	names := map[string]string{}
 	for _, a := range tiles {
 		names[a.Dir] = a.Name
@@ -145,7 +149,7 @@ func (s *Server) movePlan(tiles []stack.App) movePlan {
 			p.Places = append(p.Places, movePlace{at, away[i].Label + " — where they are: finish a move that was cut off, or set its backup up again"})
 		}
 	} else {
-		if !p.RemoteOff && !p.NoToken {
+		if !p.RemoteOff && !p.NoToken && !p.NotShared {
 			p.Places = append(p.Places, away...)
 		}
 		p.Places = append(p.Places, movePlace{relocate.Home, "This server — where they are: finish a move that was cut off"})
@@ -425,6 +429,7 @@ const appsTmpl = `{{head "Apps"}}{{shell "apps"}}
 <p class="muted">The apps can run on another machine of yours, on a VPS this server makes for them, or on the control plane's VPS. They move together, all of them but Pi-hole, which answers the home network and stays here. They are stopped, backed up as they are at that moment, restored from that backup at the new place and started there. Afterwards they are reached at their VPN names (such as <code>{{.Example}}</code>) from any device on the VPN, also while this server is off. Nothing of them is kept on a server they leave. On this server their data stays, unused, until they come back or you delete it.</p>
 {{if .RemoteOff}}<div class="note">Remote access isn't set up, so an app on another server couldn't be reached. <a href="/admin/remote">Set up remote access</a> first.</div>{{end}}
 {{if .NoToken}}<div class="note">The other servers need a Cloudflare token of their own, for the certificate of the app names. Store it below.</div>{{end}}
+{{if .NotShared}}<div class="note">On another server the apps are backed up by that server itself, into the same place as this server's backups, so the backups have to be in S3 storage, which both can reach. On the <a href="/admin/backup">Backups</a> page: set the destination to S3 storage, store its keys, click Initialize repo, then Back up now.{{if .Away}} Until then the apps can only be brought back as a lost server's are, from the newest backup.{{end}}</div>{{end}}
 {{if .NoServers}}<div class="note">There's no machine to move an app to yet. Make one at a VPS provider, or add one of your own, under Servers below.</div>{{end}}
 
 {{if .Apps}}<p>They run on <b>{{.Place}}</b>: {{range $i, $a := .Apps}}{{if $i}}, {{end}}{{$a}}{{end}}.{{if .Apart}} Not all of them are in the same place: moving brings them together.{{end}}</p>

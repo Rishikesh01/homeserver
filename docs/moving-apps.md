@@ -71,6 +71,10 @@ sudo hsctl backup init
 sudo hsctl backup run
 ```
 
+In the dashboard, all on the **Backups** page: set the destination under **Settings**, store
+the keys under **S3 storage keys**, then **Initialize repo** and **Back up now**. Until that
+is done the Apps page says so, and offers no server to move to.
+
 The snapshots in the old place stay there. Keep it until you no longer need them. See
 [Backups](backups.md) for the settings.
 

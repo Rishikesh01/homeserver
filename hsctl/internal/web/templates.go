@@ -113,7 +113,8 @@ const backupTmpl = `{{head "Backups"}}{{shell "backup"}}
 {{if not .ResticOK}}<div class="banner">restic isn't installed on the server yet.
 Install it: <code>sudo apt-get install -y restic</code>, then reload this page.</div>{{end}}
 {{if and .Busy (not .JobID)}}<div class="note" role="status">Running now: {{.Busy}}</div>{{end}}
-{{if not .Last.Known}}<div class="note"><b>First time:</b> set a destination under Settings, click <b>Initialize repo</b>, then <b>Back up now</b>.</div>{{end}}
+{{if not .Last.Known}}<div class="note"><b>First time:</b> set a destination under Settings{{if .S3}}, store the storage's keys under S3 storage keys{{end}}, click <b>Initialize repo</b>, then <b>Back up now</b>.</div>{{end}}
+{{if and .S3 (not .Keys.Stored)}}<div class="note">The backups go to S3 storage, but its keys aren't stored yet, so nothing can be backed up there. Store them under <a href="#storage">S3 storage keys</a> below.</div>{{end}}
 
 <div class="stats">
   <div class="stat"><div class="k">Last backup</div>
@@ -134,6 +135,7 @@ Install it: <code>sudo apt-get install -y restic</code>, then reload this page.<
   <div class="k">Disk guard</div><div>{{if .GuardPath}}<code>{{.GuardPath}}</code> {{if .GuardOK}}<span class="tag ok">mounted</span>{{else}}<span class="tag bad">NOT mounted</span> — backups refuse to run until you mount it on the <a href="/admin/devices">Drives</a> page{{end}}{{else}}<span class="muted">none</span>{{end}}</div>
   <div class="k">Retention</div><div>{{.Retention}}{{if .RetentionErr}}<br><span class="poor">{{.RetentionErr}} — nothing is pruned until it's fixed under Settings.</span>{{end}}</div>
   <div class="k">Failure alerts</div><div>{{if .Notify}}<code>{{.Notify}}</code>{{else}}<span class="muted">none</span>{{end}}</div>
+  {{if or .S3 .Keys.ID}}<div class="k">S3 storage keys</div><div>{{if .Keys.Stored}}<span class="tag ok">stored</span> <code>{{.Keys.ID}}</code>{{if .Keys.Region}} · region <code>{{.Keys.Region}}</code>{{end}}{{else}}<span class="tag bad">not stored</span>{{end}}</div>{{end}}
   <div class="k">Backup password</div><div>{{if .HasPassword}}<span class="tag ok">set</span>{{else}}<span class="tag bad">not set</span>{{end}}</div>
   <div class="k">restic</div><div>{{if .ResticOK}}installed{{if .ResticVersion}} · v{{.ResticVersion}}{{end}}{{else}}<span class="poor">not installed</span>{{end}}</div>
   {{if .Stats}}<div class="k">Repo size</div><div class="muted">{{.Stats}}</div>{{end}}
@@ -169,7 +171,7 @@ it opens with the backup password, so keep that with it. To restore from it, unp
 <form method="post" action="/admin/backup/config">
   <div class="field"><label for="repo">Destination</label>
   <input class="in" id="repo" name="repo" value="{{.Repo}}">
-  <p class="hint">An external disk or another machine is strongly recommended. External disk: <code>/mnt/backup/restic</code> · another host: <code>sftp:user@host:/backups</code> · S3: <code>s3:s3.region.amazonaws.com/bucket</code></p></div>
+  <p class="hint">An external disk or another machine is strongly recommended. External disk: <code>/mnt/backup/restic</code> · another host: <code>sftp:user@host:/backups</code> · S3 storage, from any S3-compatible provider: <code>s3:https://&lt;endpoint&gt;/&lt;bucket&gt;/homeserver</code> (its keys go under S3 storage keys below). Only S3 storage can be reached by a server the apps are moved to.{{if .AwayOn}} The apps run on <b>{{.AwayOn}}</b>, which backs them up into this destination too: after changing it, move the apps to {{.AwayOn}} again on the <a href="/admin/apps#move">Apps</a> page.{{end}}</p></div>
   <div class="field"><label for="require_mount">Disk guard</label>
   <input class="in" id="require_mount" name="require_mount" value="{{.GuardPath}}" placeholder="/mnt/backup">
   <p class="hint">Backups refuse to run unless a disk is mounted here. Set automatically for <code>/mnt/…</code> and <code>/media/…</code> destinations; empty turns it off.</p></div>
@@ -184,12 +186,30 @@ it opens with the backup password, so keep that with it. To restore from it, unp
   </fieldset>
   <div class="field"><label for="replica">Off-site replica (optional)</label>
   <input class="in" id="replica" name="replica" value="{{.Replica}}" placeholder="sftp:user@nas:/backups">
-  <p class="hint">A second copy on another machine (SFTP) or S3 storage, made after every backup. Cloud replicas need credentials in <code>.backup-env</code> next to the repo (<code>AWS_ACCESS_KEY_ID=…</code> and <code>AWS_SECRET_ACCESS_KEY=…</code>, one per line).</p></div>
+  <p class="hint">A second copy on another machine (SFTP) or S3 storage, made after every backup. A replica in S3 storage (<code>s3:https://&lt;endpoint&gt;/&lt;bucket&gt;/homeserver</code>) uses the keys stored under S3 storage keys below.</p></div>
   <div class="field"><label for="notify">Tell me when a backup fails (optional)</label>
   <input class="in" id="notify" name="notify" value="{{.Notify}}" placeholder="https://ntfy.sh/your-secret-topic">
   <p class="hint">A URL that gets a message, e.g. an <a href="https://ntfy.sh">ntfy</a> topic. Clearing this or the replica box and saving turns it off.</p></div>
   <button class="btn">Save settings</button>
 </form>
+</details>
+
+<details class="panel" id="storage"{{if and .S3 (not .Keys.Stored)}} open{{end}}><summary>S3 storage keys {{if .Keys.Stored}}<span class="tag ok">stored</span>{{else if .S3}}<span class="tag bad">not stored</span>{{else}}<span class="tag">not needed</span>{{end}}</summary>
+<p class="muted">Only for backups kept in S3 storage, or copied there as the off-site replica: the two keys your storage provider gave you for the bucket. They are kept on this server in <code>.backup-env</code>, and the secret is never shown again. A server the apps are moved to gets a copy, so that it can back them up itself.{{if not .S3}} Neither the destination nor the replica is in S3 storage right now, so none are needed.{{end}}</p>
+<form method="post" action="/admin/backup/storage" autocomplete="off">
+  <div class="cols">
+  <div class="field"><label for="s3id">Access key ID</label>
+  <input class="in" id="s3id" name="key_id" value="{{.Keys.ID}}" autocomplete="off" spellcheck="false"{{if not .Keys.ID}} required{{end}}></div>
+  <div class="field"><label for="s3secret">Secret access key</label>
+  <input class="in" id="s3secret" type="password" name="secret" autocomplete="new-password"{{if .Keys.HasSecret}} placeholder="(stored — leave empty to keep it)"{{else}} required{{end}}></div>
+  </div>
+  <div class="field"><label for="s3region">Region (optional)</label>
+  <input class="in" id="s3region" name="region" value="{{.Keys.Region}}" autocomplete="off" spellcheck="false" placeholder="e.g. eu-central-1" style="max-width:20em">
+  <p class="hint">Only if your provider asks for one. Emptying the box takes it out.</p></div>
+  {{if .AwayOn}}<p class="hint" style="margin:0 0 12px">The apps run on <b>{{.AwayOn}}</b>, which backs them up with the keys it was given. After changing them here, move the apps to {{.AwayOn}} again on the <a href="/admin/apps#move">Apps</a> page: it moves nothing, and gives that server the new keys.</p>{{end}}
+  <button class="btn gray">Save keys</button>
+</form>
+<p class="hint">After saving: <b>Initialize repo</b> makes the repository in a new bucket, <b>Back up now</b> takes the first backup, and <b>Check backups</b> shows whether the storage answers with these keys.</p>
 </details>
 
 <details class="panel"{{if not .HasPassword}} open{{end}}><summary>Backup password {{if .HasPassword}}<span class="tag ok">set</span>{{else}}<span class="tag bad">not set</span>{{end}}</summary>

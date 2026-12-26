@@ -75,8 +75,8 @@ See [Moving the apps to another server](moving-apps.md).
 The last backup, the nightly timer and the off-site replica at a glance; then the
 destination, disk guard, retention, failure alert and repository size. Buttons: **Back up
 now**, **Initialize repo**, **List snapshots**, **Self-test backups**, **Check backups**,
-**Copy off-site**, **Prune old snapshots**. Below them are the settings form, the backup
-password form, and **Restore from a backup…**, which asks you to type `RESTORE`. See
+**Copy off-site**, **Prune old snapshots**. Below them are the settings form, the form for
+the keys of S3 storage (the secret is never shown again), the backup password form, and **Restore from a backup…**, which asks you to type `RESTORE`. See
 [Backups](backups.md) and [Restore](restore.md).
 
 ### Drives

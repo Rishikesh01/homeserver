@@ -85,6 +85,12 @@ type Backup interface {
 	// Downloadable is the copy of the latest backup made for download; WriteDownload sends it.
 	Downloadable() (name, size string, ok bool)
 	WriteDownload(w io.Writer) error
+	// StorageKeys is what is stored of the S3 storage's keys, and SetStorageKeys stores them.
+	StorageKeys() backup.StorageKeys
+	SetStorageKeys(id, secret, region string) error
+	// Shared says why a server the apps move to couldn't back them up into the repository; nil
+	// when it can (the backups are in S3 storage).
+	Shared() error
 }
 
 // Restic says whether restic is there, and which.
@@ -265,6 +271,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/backup/config", s.requireAuth(s.handleBackupConfig))
 	mux.HandleFunc("/admin/backup/download", s.requireAuth(s.handleBackupDownload))
 	mux.HandleFunc("/admin/backup/password", s.requireAuth(s.handleBackupPassword))
+	mux.HandleFunc("/admin/backup/storage", s.requireAuth(s.handleBackupStorage))
 	mux.HandleFunc("/admin/backup/restore", s.requireAuth(s.handleBackupRestore))
 	mux.HandleFunc("/admin/backup/restore/progress", s.requireAuth(s.handleBackupRestoreProgress))
 	return s.logRequests(mux)
@@ -921,6 +928,12 @@ type backupData struct {
 	ReplicaAge             string // when the off-site replica last got a copy, "" if never
 	HasPassword            bool   // .restic-password exists
 	GuardWarn              string // the repo isn't on the guarded disk
+	// S3: the backups or their replica are in S3 storage. Keys is what is stored of its keys.
+	S3   bool
+	Keys backup.StorageKeys
+	// AwayOn is the server the apps run on, "" when they are here: it backs them up itself, with
+	// a copy of the repository's address and the storage's keys.
+	AwayOn string
 }
 
 func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
@@ -928,7 +941,8 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 	d := backupData{Repo: cfg.Repo, Retention: cfg.Retention, Replica: cfg.ReplicaRepo,
 		ResticOK: s.Restic.Installed(), Flash: takeFlash(w, r), GuardPath: cfg.RequireMount,
 		Notify: cfg.NotifyURL, Last: s.Backup.Freshness(), Timer: s.Backup.Timer(),
-		ReplicaAge: s.Backup.ReplicaAge(), HasPassword: fsutil.Exists(s.Repo.Path(paths.ResticPassword))}
+		ReplicaAge: s.Backup.ReplicaAge(), HasPassword: fsutil.Exists(s.Repo.Path(paths.ResticPassword)),
+		S3: backup.IsS3(cfg.Repo) || backup.IsS3(cfg.ReplicaRepo), Keys: s.Backup.StorageKeys(), AwayOn: s.awayOn()}
 	if cfg.RequireMount != "" {
 		d.GuardOK = s.Backup.RequireMount(cfg) == nil // is the backup disk actually mounted now?
 	}
@@ -996,9 +1010,11 @@ func (s *Server) handleBackupConfig(w http.ResponseWriter, r *http.Request) {
 		guardEdited = v != cfg.RequireMount
 		cfg.RequireMount = v
 	}
+	moved := false
 	if v := strings.TrimSpace(r.FormValue("repo")); v != "" && v != cfg.Repo {
 		old := cfg.Repo
 		cfg.Repo = v
+		moved = true
 		if !guardEdited {
 			if g, changed := backup.FollowGuard(cfg.RequireMount, old, v); changed {
 				cfg.RequireMount = g
@@ -1031,10 +1047,58 @@ func (s *Server) handleBackupConfig(w http.ResponseWriter, r *http.Request) {
 	if w := backup.GuardMismatch(cfg); w != "" {
 		msg += " Warning: " + w + "."
 	}
+	if moved {
+		// What a new destination still needs before a backup goes there, said in the order it is done.
+		if backup.IsS3(cfg.Repo) && !s.Backup.StorageKeys().Stored() {
+			msg += " Next: store the storage's keys under S3 storage keys, then click Initialize repo and Back up now."
+		} else {
+			msg += " Next: click Initialize repo if nothing was backed up there before, then Back up now."
+		}
+		if at := s.awayOn(); at != "" {
+			msg += " The apps run on " + at + ", which still backs them up into the old destination: once the new one is initialized, " +
+				"move the apps to " + at + " again on the Apps page (it moves nothing, and gives that server the new destination)."
+		}
+	}
 	if err := s.Backup.SaveSettings(cfg); err != nil {
 		msg, isErr = "Save failed: "+err.Error(), true
 	}
 	redirectFlash(w, r, "/admin/backup", msg, isErr)
+}
+
+// awayOn is the server the apps run on, "" while they run here.
+func (s *Server) awayOn() string {
+	if at, _ := s.Move.Place(); at != relocate.Home {
+		return at
+	}
+	return ""
+}
+
+// handleBackupStorage stores the keys of the S3 storage the backups are kept in. Neither the page
+// nor the log shows the secret again. It takes the operation lock: a backup or a move running at
+// the same time reads the same file.
+func (s *Server) handleBackupStorage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Redirect(w, r, "/admin/backup", http.StatusSeeOther)
+		return
+	}
+	lock, err := s.Lock.Acquire("dashboard: S3 storage keys", 0)
+	if err != nil {
+		redirectFlash(w, r, "/admin/backup#storage", "Not saved — "+err.Error(), true)
+		return
+	}
+	defer lock.Release()
+	if err := s.Backup.SetStorageKeys(r.FormValue("key_id"), r.FormValue("secret"), r.FormValue("region")); err != nil {
+		s.Log.Warn("S3 storage keys not stored", "err", err, "from", remoteIP(r))
+		redirectFlash(w, r, "/admin/backup#storage", "Not saved — "+err.Error(), true)
+		return
+	}
+	s.Log.Info("S3 storage keys stored", "from", remoteIP(r))
+	msg := "Saved the S3 storage keys. The secret isn't shown again."
+	if at := s.awayOn(); at != "" {
+		msg += " The apps run on " + at + ", which backs them up with the keys it was given: move the apps to " + at +
+			" again on the Apps page (it moves nothing, and gives that server the new keys)."
+	}
+	redirectFlash(w, r, "/admin/backup#storage", msg, false)
 }
 
 // handleBackupDownload sends the copy of the latest backup that "Prepare download" made, as one
