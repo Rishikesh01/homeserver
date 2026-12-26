@@ -29,15 +29,13 @@ On the dashboard: **Backups → Restore from a backup…**, then type `RESTORE`.
 > first (`--yes` skips that).
 
 An app that was [moved to another server](moving-apps.md) is **not** part of this. It keeps
-running there with the data it has, and the copy of that data on this server is left as it
-is too: its volumes, its staged database and all. That copy is the backups' own, refreshed
-from the app's server every night, and rolling it back would put old data into the next
-snapshot under the app's name. The restore names each such app before anything is changed
-(also from the dashboard, in the job's output) and again at the end, with the command that
-rolls it back to the same snapshot, by its ID:
+running there with the data it has, and the data it left on this server is left as it is
+too. That data is as old as the move: nothing refreshes it and no backup takes it. The restore names each such app before anything is changed
+(also from the dashboard, in the job's output) and again at the end. To roll such an app back
+too, bring the apps home first, then restore here:
 
 ```bash
-sudo hsctl apps move vaultwarden --to homeserver --snapshot <id>
+sudo hsctl apps move --to homeserver
 ```
 
 What it does, in order:
@@ -198,12 +196,17 @@ export RESTIC_REPOSITORY=/mnt/restic                    # your RESTIC_REPO, or s
 export RESTIC_PASSWORD_FILE=/path/to/.restic-password   # a file keeps it out of shell history
 
 restic snapshots                               # lists every backup
-restic restore latest --target ~/restore       # or a snapshot ID from the list
+restic restore latest --tag homeserver --target ~/restore       # or a snapshot ID from the list
 ```
 
 No password file to hand? `read -rs RESTIC_PASSWORD; export RESTIC_PASSWORD` takes it
 without showing it. For an `s3:` repository, also export `AWS_ACCESS_KEY_ID` and
 `AWS_SECRET_ACCESS_KEY`. An `sftp:` repository uses your SSH key.
+
+`--tag homeserver` picks the homeserver's own backups. If the apps ran on
+[another server](moving-apps.md), that server's backups of them are tagged `apps`, and hold
+only the apps' data: `restic snapshots --tag apps` lists them, and `latest --tag apps` is the
+newest.
 
 Then continue from step 2 of [Restore by hand](#restore-by-hand).
 
@@ -217,7 +220,7 @@ beside the main file under the matching name.
 ```bash
 base=/opt/homeserver/backups/staging/vaultwarden/db.sqlite3     # <repo> as it was on the server
 for suf in "" -wal -shm; do                 # -wal and -shm may be absent; that is fine
-  restic dump latest "$base$suf" > "vault.sqlite3$suf" 2>/dev/null || true
+  restic dump latest --tag homeserver "$base$suf" > "vault.sqlite3$suf" 2>/dev/null || true
 done
 sqlite3 vault.sqlite3 'select name, email from users;'    # vault entries stay encrypted
 ```
@@ -225,8 +228,8 @@ sqlite3 vault.sqlite3 'select name, email from users;'    # vault entries stay e
 ### Look without extracting
 
 ```bash
-restic ls latest                      # every path in the snapshot
-restic dump latest <path-from-ls>     # write one file to stdout
+restic ls latest --tag homeserver     # every path in the snapshot
+restic dump latest --tag homeserver <path-from-ls>     # write one file to stdout
 restic mount /mnt/snap                # browse all snapshots read-only (needs fuse3); Ctrl-C to stop
 ```
 

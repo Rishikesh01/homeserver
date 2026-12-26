@@ -35,7 +35,7 @@ run "creates_a_debian_server_with_a_reserved_ip" {
     error_message = "launch.sh expects Debian."
   }
   assert {
-    condition     = digitalocean_droplet.control_plane.ssh_keys == toset([digitalocean_ssh_key.hsctl.fingerprint])
+    condition     = digitalocean_droplet.control_plane.ssh_keys == toset([digitalocean_ssh_key.hsctl[0].fingerprint])
     error_message = "The server must take hsctl's key."
   }
   assert {
@@ -88,4 +88,59 @@ run "never_leaves_ssh_without_addresses" {
     ssh_from = []
   }
   expect_failures = [var.ssh_from]
+}
+
+run "an_app_server_opens_only_ssh_from_the_homeserver" {
+  # A state of its own, as each app server has: not the control plane's server changed over.
+  state_key = "apps"
+  variables {
+    role = "apps"
+    name = "homeserver-apps-media"
+  }
+  assert {
+    condition = toset([
+      for r in digitalocean_firewall.control_plane.inbound_rule : "${r.protocol}/${r.port_range}"
+    ]) == toset(["tcp/22"])
+    error_message = "An app server's firewall must open SSH and nothing else: its apps are reached over the VPN."
+  }
+  assert {
+    condition     = length(digitalocean_ssh_key.hsctl) == 0 && length(digitalocean_droplet.control_plane.ssh_keys) == 0
+    error_message = "An app server must not upload hsctl's key again: DigitalOcean takes a public key once per account."
+  }
+  assert {
+    condition = (strcontains(digitalocean_droplet.control_plane.user_data, var.ssh_public_key)
+    && strcontains(digitalocean_droplet.control_plane.user_data, "docker-compose-plugin"))
+    error_message = "An app server's first boot must install hsctl's key, then run launch.sh."
+  }
+  assert {
+    condition     = strcontains(digitalocean_droplet.control_plane.user_data, "chage -d")
+    error_message = "An app server has no key record, so DigitalOcean expires its root password: the first boot must lift that, or hsctl's logins are refused."
+  }
+  assert {
+    condition     = digitalocean_tag.hsctl.name == "managed-by-hsctl-homeserver-apps-media"
+    error_message = "An app server's tag must be its own, so deleting it leaves the others' tags alone."
+  }
+  assert {
+    condition     = output.ipv4 == "203.0.113.7" && output.ssh_user == "root" && output.name == "homeserver-apps-media"
+    error_message = "The outputs must be the reserved IP, the login user and the server's name."
+  }
+}
+
+run "the_control_plane_keeps_its_key_record_and_tag" {
+  assert {
+    condition     = length(digitalocean_ssh_key.hsctl) == 1 && digitalocean_tag.hsctl.name == "managed-by-hsctl"
+    error_message = "The control plane's server keeps its key record and the tag it always had."
+  }
+  assert {
+    condition     = !strcontains(digitalocean_droplet.control_plane.user_data, var.ssh_public_key)
+    error_message = "The control plane's first boot is launch.sh alone."
+  }
+}
+
+run "takes_no_other_role" {
+  command = plan
+  variables {
+    role = "web"
+  }
+  expect_failures = [var.role]
 }

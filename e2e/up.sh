@@ -1,6 +1,6 @@
 #!/bin/bash
 # Brings the rig's machines up from nothing (e2e/README.md): the pretend internet (DNS and
-# Cloudflare stub, the Pebble test ACME server, the pretend AWS), the two servers, and the
+# Cloudflare stub, the Pebble test ACME server, the pretend AWS, S3 storage), the two servers, and the
 # homeserver running the CURRENT tree's hsctl, with nothing configured yet. No hsctl command is
 # run here: that is base.sh and the scenarios. Safe to run again: what is up is left alone.
 set -euo pipefail
@@ -35,7 +35,7 @@ for v in $VOLUMES; do docker volume inspect $v >/dev/null 2>&1 || docker volume 
 # fresh NAME: true when the container has to be made (again); a stopped one is removed first.
 fresh() { running "$1" && return 1; docker rm -f "$1" >/dev/null 2>&1; return 0; }
 
-say "the pretend internet: Pebble (ACME), the stub (DNS, Cloudflare, 1.1.1.1), floci (AWS)"
+say "the pretend internet: Pebble (ACME), the stub (DNS, Cloudflare, 1.1.1.1), floci (AWS, and S3 storage for the backups)"
 if fresh e2e-pebble; then
   docker run -d --label $LABEL --name e2e-pebble --network $NET_WAN --ip $PEBBLE_IP -e PEBBLE_VA_NOSLEEP=1 -e PEBBLE_WFE_NONCEREJECT=0 -e PEBBLE_AUTHZREUSE=100 \
     -v "$E2E/conf:/rig:ro" $PEBBLE_IMAGE -config /rig/pebble.json -dnsserver $STUB_IP:53 >/dev/null
@@ -49,6 +49,10 @@ if fresh e2e-stub; then
     -v "$RUN/bin:/e2e-bin:ro" -v "$RUN/out:/out" -v "$RUN/out:/e2e:ro" $ALPINE_IMAGE /e2e-bin/stub >/dev/null
 fi
 fresh e2e-floci && docker run -d --label $LABEL --name e2e-floci --network $NET_WAN --ip $FLOCI_IP $FLOCI_IMAGE >/dev/null
+# The backups' S3 storage. A new homeserver starts with storage that holds nothing: the last
+# one's repository opens with a password nobody has any more.
+running e2e-home || docker rm -f -v e2e-s3 >/dev/null 2>&1 || true
+fresh e2e-s3 && docker run -d --label $LABEL --name e2e-s3 --network $NET_WAN --ip $S3_IP -e FLOCI_STORAGE_MODE=persistent $FLOCI_IMAGE >/dev/null
 wait_for "the stub's CA bundle" 120 test -s "$RUN/out/ca-bundle.crt"
 
 say "the servers: e2e-vps ($VPS_IP, the pretend AWS VPS) and e2e-vps2 ($VPS2_IP, a machine of the operator's own)"
@@ -63,7 +67,7 @@ server e2e-vps2 mybox $VPS2_IP e2e-vps2-data
 say "the homeserver: e2e-home (LAN $HOME_LAN_IP, public $HOME_WAN_IP)"
 if fresh e2e-home; then
   # A new homeserver has no records anywhere: the zone starts empty, and nothing is remembered of the last one.
-  rm -f "$RUN/out/stub-records.json" "$RUN/app-passwords.env" "$RUN/first-snapshot"; docker restart e2e-stub >/dev/null
+  rm -f "$RUN/out/stub-records.json" "$RUN/app-passwords.env"; docker restart e2e-stub >/dev/null
   publish=(); [ "$DASH_PORT" = none ] || publish=(-p "127.0.0.1:$DASH_PORT:8088")
   docker create --label $LABEL --privileged --name e2e-home --hostname homeserver --network $NET_LAN --ip "$HOME_LAN_IP" --dns $STUB_IP "${publish[@]}" \
     -e ACCESS_HOST="$HOME_LAN_IP" -e HSCTL_UI_PASSWORD="$UI_PASS" -e SSL_CERT_FILE=/e2e/ca-bundle.crt -e E2E_HOME_WAN_IP=$HOME_WAN_IP \
@@ -80,5 +84,6 @@ fi
 ready() { on "$1" docker info && on "$1" pgrep sshd && on "$1" test -f /var/rig-initialized; }
 wait_for "the servers' sshd and Docker" 300 eval 'ready e2e-vps && ready e2e-vps2'
 wait_for "the homeserver's dashboard" 300 probe e2e-home http http://127.0.0.1:8088/login
+wait_for "the S3 storage" 120 probe e2e-home tcp $S3_IP:4566
 docker ps --filter label=$LABEL --format '{{.Names}}\t{{.Status}}' | sort
 [ "$DASH_PORT" = none ] || echo "the homeserver's dashboard: http://127.0.0.1:$DASH_PORT/  (admin; the password is UI_PASS in e2e/_run/secrets.env)"

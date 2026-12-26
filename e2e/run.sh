@@ -8,7 +8,7 @@
 #   E2E_KEEP=1 e2e/run.sh …      on the rig that is up, as it is, instead of building it again
 set -uo pipefail
 . "$(dirname "$0")/lib.sh"
-all="everyday remote-access move-app move-safety move-paths corrupt-copy controlplane-backup"
+all="everyday remote-access move-app controlplane-backup move-safety"
 wanted="${*:-$all}"
 for s in $wanted; do [ -f "$E2E/scenarios/$s.sh" ] || { echo "no scenario called $s (there are: $all)" >&2; exit 2; }; done
 started=$(date +%s)

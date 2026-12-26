@@ -97,9 +97,9 @@ nothing.
   server, on a small VPS that hsctl creates, or at NetBird Cloud. It can **move later with
   its data**, so no device signs in again.
 - VPS providers are plug-ins. AWS Lightsail and DigitalOcean ship; you can add your own.
-- An app can **move to another server**: a machine of your own, or the control plane's VPS.
-  It keeps its name and certificate, stays in the nightly backup, and works while the
-  homeserver is off. It comes back the same way.
+- The apps can **move to another server**, all together: a machine of your own, or a VPS.
+  They keep their names and certificates, are backed up every night by that server, and
+  work while the homeserver is off. They come back the same way.
 
 It needs a domain whose DNS is at Cloudflare. What each choice needs and costs:
 **[docs/remote-access.md](docs/remote-access.md)**.
@@ -117,7 +117,7 @@ cloud, so the names and logins in them are throwaway ones.
 
 <img src="docs/screenshots/remote-access-setup.gif" alt="Setting up remote access from the dashboard, ending at 'Remote access is on'" width="820">
 
-**Moving an app**: add a machine, check it, and the password manager runs there half a minute later.
+**Moving the apps**: add a machine, check it, and move them there. (The recording is of an earlier version, which moved one app at a time.)
 
 <img src="docs/screenshots/app-move.gif" alt="Backups set up, a machine added and checked, Vaultwarden moved to it from the Apps page" width="820">
 

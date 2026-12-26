@@ -26,7 +26,46 @@ type Snapshot struct {
 	Short string    // the short id restic prints
 	Time  time.Time // when it was taken
 	Paths []string  // what it was taken of: the volumes' folders, staging, the settings files
+	Tags  []string
+	Host  string // the machine that took it
 }
+
+// OfApps reports whether a server took the snapshot, of the apps that run on it (AppsTag).
+func (sn Snapshot) OfApps() bool { return slices.Contains(sn.Tags, AppsTag) }
+
+// Holds reports whether the snapshot was taken of a volume of one of apps.
+func (sn Snapshot) Holds(apps ...string) bool {
+	for _, p := range sn.Paths {
+		if filepath.Base(p) == "_data" {
+			p = filepath.Dir(p)
+		}
+		for _, app := range apps {
+			if strings.HasPrefix(filepath.Base(p), app+"_") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// NewestHolding is the newest snapshot that holds the apps whole: one their server took of them,
+// or one of this box's from when they ran here. Not one a server took with problems
+// (ProblemsTag): a database in it may not open. ok is false when there is none.
+func NewestHolding(snaps []Snapshot, apps ...string) (newest Snapshot, ok bool) {
+	for _, sn := range snaps {
+		if sn.Degraded() {
+			continue
+		}
+		if (sn.OfApps() || sn.Holds(apps...)) && (!ok || sn.Time.After(newest.Time)) {
+			newest, ok = sn, true
+		}
+	}
+	return newest, ok
+}
+
+// Degraded reports whether a server took the snapshot with problems: a database in it was copied
+// while it was written to, or files couldn't be read.
+func (sn Snapshot) Degraded() bool { return slices.Contains(sn.Tags, ProblemsTag) }
 
 // snapshotID is what a snapshot can be called on the command line: restic's hex id (or the start
 // of one), or "latest". Anything else never reaches restic's arguments.
@@ -41,7 +80,8 @@ func (s *Service) SnapshotList() ([]Snapshot, error) {
 	if err := s.RequirePassword(); err != nil {
 		return nil, err
 	}
-	out, err := s.Restic.Output(cfg.Repo, "snapshots", "--json", "--tag", "homeserver")
+	args := []string{"snapshots", "--json", "--tag", "homeserver", "--tag", AppsTag}
+	out, err := s.resticOut(cfg.Repo, args...)
 	if err != nil {
 		return nil, fmt.Errorf("listing the snapshots in %s: %s", cfg.Repo, FirstLine(out))
 	}
@@ -51,6 +91,8 @@ func (s *Service) SnapshotList() ([]Snapshot, error) {
 		Short string    `json:"short_id"`
 		Time  time.Time `json:"time"`
 		Paths []string  `json:"paths"`
+		Tags  []string  `json:"tags"`
+		Host  string    `json:"hostname"`
 	}
 	for _, line := range strings.Split(out, "\n") {
 		if line = strings.TrimSpace(line); strings.HasPrefix(line, "[") {
@@ -66,7 +108,7 @@ func (s *Service) SnapshotList() ([]Snapshot, error) {
 		if short == "" && len(r.ID) >= 8 {
 			short = r.ID[:8]
 		}
-		snaps = append(snaps, Snapshot{ID: r.ID, Short: short, Time: r.Time, Paths: r.Paths})
+		snaps = append(snaps, Snapshot{ID: r.ID, Short: short, Time: r.Time, Paths: r.Paths, Tags: r.Tags, Host: r.Host})
 	}
 	sort.SliceStable(snaps, func(i, j int) bool { return snaps[i].Time.Before(snaps[j].Time) })
 	return snaps, nil
@@ -80,6 +122,13 @@ func FindSnapshot(snaps []Snapshot, id string) (Snapshot, error) {
 		return Snapshot{}, fmt.Errorf("there are no snapshots yet — take one with: sudo hsctl backup run")
 	}
 	if id == "" || id == "latest" {
+		// The newest one this box took: a snapshot a server took of the apps on it (AppsTag)
+		// holds those apps alone, not the stack.
+		for i := len(snaps) - 1; i >= 0; i-- {
+			if !snaps[i].OfApps() {
+				return snaps[i], nil
+			}
+		}
 		return snaps[len(snaps)-1], nil
 	}
 	if !snapshotID.MatchString(id) {
@@ -154,6 +203,7 @@ func (s *Service) ExtractApp(app, snapshot, target string) error {
 	if err := s.RequirePassword(); err != nil {
 		return err
 	}
+	s.clearDeadLocks(cfg.Repo) // of a server lost in the middle of a prune: nothing could be read past it
 	// Where the snapshot has the app's volumes (appIncludes).
 	var snapPaths []string
 	if snaps, err := s.SnapshotList(); err == nil {
@@ -168,7 +218,7 @@ func (s *Service) ExtractApp(app, snapshot, target string) error {
 	for _, inc := range appIncludes(app, snapPaths) {
 		args = append(args, "--include", inc)
 	}
-	return s.Restic.Run(cfg.Repo, args...)
+	return s.restic(cfg.Repo, args...)
 }
 
 // ExtractControlPlane extracts the copy of a control plane on a VPS that a snapshot holds
@@ -186,10 +236,19 @@ func (s *Service) ExtractControlPlane(snapshot, target string) (dir, fetched str
 	if err := s.RequirePassword(); err != nil {
 		return "", "", err
 	}
+	// restic's own "latest" may be a snapshot a server took of the apps on it, which holds no
+	// control plane: the newest this box took is meant.
+	if snapshot == "" || snapshot == "latest" {
+		if snaps, err := s.SnapshotList(); err == nil {
+			if sn, err := FindSnapshot(snaps, ""); err == nil {
+				snapshot = sn.ID
+			}
+		}
+	}
 	if err := PrepareTarget(target); err != nil {
 		return "", "", err
 	}
-	if err := s.Restic.Run(cfg.Repo, "restore", snapshot, "--target", target,
+	if err := s.restic(cfg.Repo, "restore", snapshot, "--target", target,
 		"--include", paths.Staging+"/"+ControlPlaneStaging, "--include", paths.Staging+"/"+ControlPlaneStamp); err != nil {
 		return "", "", err
 	}

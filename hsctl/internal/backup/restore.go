@@ -14,6 +14,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/Rishikesh01/homeserver/hsctl/internal/config"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/docker"
@@ -88,7 +89,16 @@ func (s *Service) Restore(o RestoreOptions) error {
 			}
 		}
 	}
-	if err := s.Restic.Run(cfg.Repo, "restore", snap, "--target", target); err != nil {
+	// restic's own "latest" may be a snapshot a server took of the apps on it, which holds those
+	// apps alone: the latest to restore the stack from is the newest this box took.
+	if snap == "latest" {
+		if snaps, err := s.SnapshotList(); err == nil && len(snaps) > 0 && snaps[len(snaps)-1].OfApps() {
+			if sn, err := FindSnapshot(snaps, ""); err == nil && !sn.OfApps() {
+				snap = sn.ID
+			}
+		}
+	}
+	if err := s.restic(cfg.Repo, "restore", snap, "--target", target); err != nil {
 		return err
 	}
 	fmt.Fprintf(s.Out, "\nExtracted snapshot %q to %s (DB dump + volume data + config files).\n", snap, target)
@@ -326,10 +336,8 @@ func (s *Service) IntoVolumes(target string) (err error) {
 	if err := s.checkAppsState(target, plan.VolsRoot); err != nil {
 		return err
 	}
-	// An app that runs on another server isn't part of this: the copy of its data on this box is
-	// the backups' own, kept in step with the app by the nightly fetch. Rolled back here it would
-	// pass, in the next snapshot that can't reach the app's server, for the app's last good data.
-	// Its volumes, its staged database and the mark of an incomplete copy stay as they are.
+	// An app that runs on another server isn't part of this: it is restored where it runs, by
+	// bringing it home first. What it left on this box stays as it is.
 	away := s.Away()
 	for _, app := range layout.Apps() {
 		if away[app] == "" {
@@ -494,19 +502,14 @@ func restoreMarkAdvice(mark string) string {
 }
 
 // pruneBlocked says why old snapshots mustn't be pruned right now, "" when they may: a restore
-// that broke off, or an app on another server whose copy here a fetch left incomplete. Either way
-// the newest snapshots may lack good data that only older ones hold.
+// that broke off, after which the newest snapshots may lack good data that only older ones hold.
 func (s *Service) pruneBlocked() string {
 	if mark := RestoreMark(s.Repo); fsutil.Exists(mark) {
 		return "a restore into the volumes was begun and didn't go through. " + restoreMarkAdvice(mark)
 	}
-	for _, app := range layout.Apps() {
-		if mark := IncompleteMark(s.Repo, app); fsutil.Exists(mark) {
-			return fmt.Sprintf("the copy of %s's data on this server is incomplete (%s), so the newest snapshots don't hold %s: "+
-				"the older ones are kept until a backup has fetched its data whole again (sudo hsctl backup run)", app, mark, app)
-		}
-	}
-	return ""
+	// The backups of apps on another server aren't arriving: an old snapshot is then the newest
+	// that holds them.
+	return s.awayProblem(s.Away(), time.Now())
 }
 
 // AppsStateError refuses a put-back on a box that doesn't know the snapshot's apps run elsewhere.
@@ -518,8 +521,8 @@ type AppsStateError struct {
 
 func (e *AppsStateError) Error() string {
 	return fmt.Sprintf("this snapshot was taken while %s ran on another server, and this server has no record of that: "+
-		"restored like this, the stack would start a second copy of each on the data kept here, and the backups would stop "+
-		"fetching the real one's. Put the snapshot's record in place first, then run the restore again:\n"+
+		"restored like this, the stack would start a second copy of each on old data here, beside the one that runs there. "+
+		"Put the snapshot's record in place first, then run the restore again:\n"+
 		"  sudo mkdir -p %s && sudo cp -a %s %s\n"+
 		"(the extraction is kept for that; it holds plaintext copies of your data, and the next restore replaces it). "+
 		"Nothing was changed", strings.Join(e.Apps, ", "), filepath.Dir(e.To), e.From, e.To)
@@ -529,7 +532,7 @@ func (e *AppsStateError) Error() string {
 // snapshot records as running on another server: a rebuilt machine whose infra/state/apps.json
 // wasn't copied out of the snapshot first (docs/restore.md, Onto a new machine). Such an app is
 // fine when this box records where it runs, wherever that is now — or when it isn't recorded but
-// has data volumes here: it was brought home since, and its old copy deleted.
+// has data volumes here: it was brought home since.
 func (s *Service) checkAppsState(target, volsRoot string) error {
 	from := findAppsState(target, volsRoot)
 	if from == "" {
@@ -619,20 +622,17 @@ func (s *Service) sayAway(snapshot string, done bool) {
 		apps = append(apps, app)
 	}
 	sort.Strings(apps)
-	which := "--snapshot " + snapshot
-	if snapshot == "" {
-		which = "--snapshot <id>   (this snapshot's id: hsctl backup list)"
-	}
 	verb := "is NOT rolled back by this"
 	if done {
 		verb = "was NOT rolled back"
 	}
 	fmt.Fprintln(s.Out)
 	for _, app := range apps {
-		fmt.Fprintf(s.Out, "!! %s runs on %s and %s: it keeps running there with the data it has, and the copy of that data on\n"+
-			"   this server — the backups' own, kept in step with %s — is left as it is too.\n"+
-			"   To roll %s back to this snapshot as well, bring it here from it: sudo hsctl apps move %s --to homeserver %s\n",
-			app, away[app], verb, away[app], app, app, which)
+		fmt.Fprintf(s.Out, "!! %s runs on %s and %s: it keeps running there with the data it has, and what it left on\n"+
+			"   this server is left as it is too.\n"+
+			"   To roll %s back to this snapshot as well, bring the apps home first (sudo hsctl apps move --to homeserver),\n"+
+			"   then restore it here.\n",
+			app, away[app], verb, app)
 	}
 }
 

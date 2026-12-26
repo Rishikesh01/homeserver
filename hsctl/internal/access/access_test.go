@@ -43,6 +43,7 @@ const (
 	homeIP   = "198.51.100.4" // this line's public address
 	vpsIP    = "203.0.113.7"  // the VPS's static IP (the one at AWS)
 	doIP     = "203.0.113.8"  // the VPS at DigitalOcean
+	mediaIP  = "203.0.113.20" // a server for apps made at AWS (hsctl server create)
 	doVPN    = "100.92.0.30"  // and its address on the VPN
 	homeVPN  = "100.92.0.10"  // this box on the VPN
 	vpsVPN   = "100.92.0.20"  // the VPS on the VPN
@@ -159,7 +160,7 @@ func (w *world) Plan(root infra.Root, vars any) (*infra.Plan, error) {
 func (w *world) newPlan(root infra.Root) *infra.Plan {
 	p := &infra.Plan{Root: root}
 	if root.IsProvider() {
-		p.Provider, _ = provider.Load(provider.Dir(w.repo.Root), string(root))
+		p.Provider, _ = provider.Load(provider.Dir(w.repo.Root), root.Provider())
 	}
 	return p
 }
@@ -223,6 +224,10 @@ func (w *world) Apply(root infra.Root, confirm string) error {
 }
 
 func (w *world) Outputs(root infra.Root) (map[string]any, error) {
+	if root.IsProvider() && root.Server() != "" {
+		name, _ := w.applied[root]["name"].(string)
+		return map[string]any{"ipv4": serverIP[root], "ssh_user": "admin", "name": name}, nil
+	}
 	if root.IsProvider() {
 		return map[string]any{"ipv4": serverIP[root], "ssh_user": "admin", "name": access.VPSName}, nil
 	}
@@ -246,8 +251,8 @@ func (w *world) Outputs(root infra.Root) (map[string]any, error) {
 
 // serverIP is the address of the server each provider makes; machines the host it is here.
 var (
-	serverIP = map[infra.Root]string{"aws": vpsIP, "digitalocean": doIP, "mine": "203.0.113.9"}
-	machines = map[string]host{vpsIP: {name: "vps", vpn: vpsVPN}, doIP: {name: "vps2", vpn: doVPN}}
+	serverIP = map[infra.Root]string{"aws": vpsIP, "digitalocean": doIP, "mine": "203.0.113.9", infra.ServerRoot("aws", "media"): mediaIP}
+	machines = map[string]host{vpsIP: {name: "vps", vpn: vpsVPN}, doIP: {name: "vps2", vpn: doVPN}, mediaIP: {name: "media"}}
 )
 
 func (w *world) Applied(root infra.Root) bool { return w.applied[root] != nil }

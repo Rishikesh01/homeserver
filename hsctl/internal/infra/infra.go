@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -44,12 +45,41 @@ const (
 	NetBird Root = "netbird" // groups, policies, setup keys and the VPN-only zone
 )
 
-// IsProvider reports whether r is a VPS provider's root.
+// IsProvider reports whether r is a VPS provider's root: the control plane's server there, or an
+// app server (ServerRoot).
 func (r Root) IsProvider() bool { return r != DNS && r != NetBird }
+
+// ServerRoot is the root of the app server called name, made at provider: that provider's code,
+// with a state of its own (infra/state/servers/<provider>/<name>), so it stands beside the control
+// plane's server and any other.
+func ServerRoot(provider, name string) Root { return Root(provider + "/" + name) }
+
+// Provider is the provider a VPS root's code is from: the root itself, or an app server's provider.
+func (r Root) Provider() string {
+	p, _, _ := strings.Cut(string(r), "/")
+	return p
+}
+
+// Server is the app server's name for a ServerRoot, "" for every other root.
+func (r Root) Server() string {
+	_, name, _ := strings.Cut(string(r), "/")
+	return name
+}
+
+// stateName is r's folder under infra/state.
+func (r Root) stateName() string {
+	if name := r.Server(); name != "" {
+		return "servers/" + r.Provider() + "/" + name
+	}
+	return string(r)
+}
 
 // Path is r's folder, for messages: infra/dns, infra/providers/aws.
 func (r Root) Path() string {
 	if r.IsProvider() {
+		if name := r.Server(); name != "" {
+			return Folder + "/providers/" + r.Provider() + " (the server " + name + ")"
+		}
 		return Folder + "/providers/" + string(r)
 	}
 	return Folder + "/" + string(r)
@@ -61,6 +91,7 @@ const (
 	vpsService  = "vps"
 	lockService = "lock"
 	providerEnv = "HS_PROVIDER"
+	stateEnv    = "HS_STATE" // the state folder the vps service mounts: the provider's, or an app server's
 	// KeysFile is the file in a provider's state folder that holds its keys.
 	KeysFile = "keys.env"
 )
@@ -70,7 +101,11 @@ const (
 	stateMount = "/state"
 	varsName   = "hsctl.tfvars.json"
 	planName   = "plan.out"
+	stateFile  = "terraform.tfstate"
 )
+
+// serverShape is what an app server can be called (relocate.ValidName says the same, in words).
+var serverShape = regexp.MustCompile(`^[a-z][a-z0-9-]{1,30}$`)
 
 // Docker runs the docker CLI (docker.Client).
 type Docker interface {
@@ -91,15 +126,39 @@ func New(repo paths.Repo, dk Docker) *Runner {
 
 // StateDir is where root's state, installed providers, variables and saved plan live: secrets
 // (setup keys, tokens in plans), so it's closed to everyone but the repo's owner.
-func (r *Runner) StateDir(root Root) string {
-	return r.Repo.Path(Folder, "state", string(root))
+func (r *Runner) StateDir(root Root) string { return stateDir(r.Repo, root) }
+
+func stateDir(repo paths.Repo, root Root) string {
+	return repo.Path(Folder, "state", filepath.FromSlash(root.stateName()))
+}
+
+// ServerRoots are the app servers this box keeps a Terraform state for: standing, made in part by
+// a run that broke off, or torn down (Terraform keeps the emptied state). StandingAt says which
+// still hold something.
+func ServerRoots(repo paths.Repo) []Root {
+	states, _ := filepath.Glob(repo.Path(Folder, "state", "servers", "*", "*", stateFile))
+	var out []Root
+	for _, st := range states {
+		dir := filepath.Dir(st)
+		root := ServerRoot(filepath.Base(filepath.Dir(dir)), filepath.Base(dir))
+		if provider.ValidID(root.Provider()) == nil && serverShape.MatchString(root.Server()) {
+			out = append(out, root)
+		}
+	}
+	return out
+}
+
+// StandingAt is Runner.Applied for a checkout, without running anything: root's state there holds
+// something.
+func StandingAt(repo paths.Repo, root Root) bool {
+	return Standing(filepath.Join(stateDir(repo, root), stateFile))
 }
 
 // Init installs root's providers, exactly the versions and hashes in its .terraform.lock.hcl,
 // and sets up its state. Cheap once done, so every Plan runs it first.
 func (r *Runner) Init(root Root) error {
 	if root.IsProvider() {
-		p, err := provider.Load(provider.Dir(r.Repo.Root), string(root))
+		p, err := provider.Load(provider.Dir(r.Repo.Root), root.Provider())
 		if err != nil {
 			return err
 		}
@@ -130,7 +189,7 @@ func (r *Runner) Lock(root Root) error {
 	}
 	// Code that uses only Terraform's built-in provider has nothing to lock, and Terraform then
 	// writes no file: leave an empty one, so this isn't run again.
-	lock := filepath.Join(provider.Dir(r.Repo.Root), string(root), provider.LockFile)
+	lock := filepath.Join(provider.Dir(r.Repo.Root), root.Provider(), provider.LockFile)
 	if !fsutil.Exists(lock) {
 		if err := fsutil.WritePublic(lock, "# No plugins to lock: this provider's code uses none.\n"); err != nil {
 			return err
@@ -187,12 +246,20 @@ func (r *Runner) service(svc string, root Root, args ...string) (*exec.Cmd, erro
 // container runs as (Terraform then writes its files as that owner, even from a root run) and,
 // for a provider's root, which provider the vps service is this time.
 func (r *Runner) prepare(root Root) error {
+	dirs := []string{r.Repo.Path(Folder, "state"), r.StateDir(root), r.Repo.Path(Folder, "state", "plugins")}
 	if root.IsProvider() {
-		if err := provider.ValidID(string(root)); err != nil {
+		if err := provider.ValidID(root.Provider()); err != nil {
 			return err
 		}
+		if name := root.Server(); name != "" {
+			if !serverShape.MatchString(name) {
+				return fmt.Errorf("%q can't name a server", name)
+			}
+			dirs = []string{r.Repo.Path(Folder, "state"), r.Repo.Path(Folder, "state", "servers"),
+				r.Repo.Path(Folder, "state", "servers", root.Provider()), r.StateDir(root), r.Repo.Path(Folder, "state", "plugins")}
+		}
 	}
-	for _, d := range []string{r.Repo.Path(Folder, "state"), r.StateDir(root), r.Repo.Path(Folder, "state", "plugins")} {
+	for _, d := range dirs {
 		if err := fsutil.MkdirAllOwned(d, 0700); err != nil {
 			return err
 		}
@@ -208,7 +275,7 @@ func (r *Runner) prepare(root Root) error {
 	kv, _ := envfile.Read(env)
 	set := [][2]string{{"TF_UID", strconv.Itoa(uid)}, {"TF_GID", strconv.Itoa(gid)}}
 	if root.IsProvider() {
-		set = append(set, [2]string{providerEnv, string(root)})
+		set = append(set, [2]string{providerEnv, root.Provider()}, [2]string{stateEnv, root.stateName()})
 	}
 	for _, s := range set {
 		if kv[s[0]] != s[1] {
@@ -259,7 +326,7 @@ func (r *Runner) PlanReplacing(root Root, vars any, addrs ...string) (*Plan, err
 // Applied reports whether something root made still stands: its state on this box holds
 // resources. (Terraform keeps the state file, empty, after everything in it is torn down.)
 func (r *Runner) Applied(root Root) bool {
-	return Standing(filepath.Join(r.StateDir(root), "terraform.tfstate"))
+	return StandingAt(r.Repo, root)
 }
 
 // Standing reports whether the Terraform state file at path holds any resource.
@@ -347,7 +414,7 @@ func (r *Runner) saved(root Root) (*Plan, error) {
 	if root.IsProvider() {
 		// A provider that has since been removed still gets its plan read: tearing down what it
 		// made must stay possible. Its resources are then named by their addresses.
-		p.Provider, _ = provider.Load(provider.Dir(r.Repo.Root), string(root))
+		p.Provider, _ = provider.Load(provider.Dir(r.Repo.Root), root.Provider())
 	}
 	return p, nil
 }

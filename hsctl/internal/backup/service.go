@@ -73,12 +73,9 @@ type Service struct {
 	// Away lists the apps that run on another server (app -> that server's name), which a backup
 	// neither dumps nor stops here.
 	Away func() map[string]string
-	// Fetch brings the current data of an app that runs on another server into this box's own
-	// volumes for it, and its database dump (if it has one) into staging, so that the snapshot
-	// holds the app as it is today in the layout it has when it runs here
-	// (relocate.Service.Pull). nil: nothing is fetched, and such an app is backed up as the copy
-	// it left on this box.
-	Fetch func(app, staging string) error
+	// AwaySince is when those apps were moved there; nil or the zero time when that isn't known.
+	// Their server's first backup of its own starts right after the move.
+	AwaySince func() time.Time
 	// FetchControlPlane copies the data of a control plane that runs on a VPS into dir, and
 	// returns where that is ("" when there is nothing to fetch: it runs on this box, or there is
 	// none of the operator's own). An error that says the copy came whole all the same

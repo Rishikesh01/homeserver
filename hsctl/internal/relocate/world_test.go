@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -49,6 +50,7 @@ PATH=/usr/bin:/bin exec df "$@"
 `
 
 const (
+	s3Repo     = "s3:https://s3.example.org/bucket/homeserver"
 	appDomain  = "home.example.com"
 	pgFooter   = "\n" + backup.PgDumpFooter + "\n"
 	serverHost = "box.example.net" // server "nas"
@@ -144,6 +146,9 @@ func newWorld(t *testing.T) *world {
 	itest.WriteFile(t, root, "nextcloud/.env", "POSTGRES_PASSWORD=pg\nREDIS_PASSWORD=rd\nNC_ADMIN_PASSWORD=nc\nNC_TRUSTED_DOMAINS=10.0.0.5\n")
 	itest.WriteFile(t, root, "pihole/.env", "PIHOLE_PASSWORD=ph\n")
 	itest.WriteFile(t, root, paths.ResticPassword, "pw-123456789\n")
+	// The backups are in S3 storage: what a server needs to back the apps up itself.
+	itest.WriteFile(t, root, paths.BackupConf, "RESTIC_REPO="+s3Repo+"\n")
+	itest.WriteFile(t, root, paths.BackupEnv, "AWS_ACCESS_KEY_ID=key\nAWS_SECRET_ACCESS_KEY=secret\n")
 	w.store = config.NewStore(w.repo, config.LocalHost{})
 	c := w.store.Loaded()
 	c.VPN, c.AppDomain = true, appDomain
@@ -158,6 +163,7 @@ func newWorld(t *testing.T) *world {
 	w.backup.Out, w.backup.Err = &w.out, &w.out
 	away := func() map[string]string { return relocate.Away(w.repo) }
 	w.backup.Away = away
+	w.backup.AwaySince = func() time.Time { return relocate.AwaySince(w.repo) }
 
 	w.web = httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) { rw.WriteHeader(w.status) }))
 	t.Cleanup(w.web.Close)
@@ -176,8 +182,6 @@ func newWorld(t *testing.T) *world {
 	}
 	s.VPS = func() (relocate.Server, bool) { return relocate.Server{Host: w.vps, User: "admin"}, w.vps != "" }
 	w.svc = s
-	// As the real hsctl is wired: a backup fetches the data of an app that runs on a server.
-	w.backup.Fetch = s.Pull
 
 	for _, host := range []string{serverHost, otherHost, vpsHost} {
 		w.machine(host)
@@ -281,7 +285,9 @@ type machine struct {
 	off   bool   // it doesn't answer SSH
 	// writeErr makes copying files to it fail.
 	writeErr error
-	mu       sync.Mutex
+	// noRepo: it can't reach the backup repository. noDump: its Nextcloud database can't be dumped.
+	noRepo, noDump bool
+	mu             sync.Mutex
 }
 
 func (w *world) machine(host string) *machine {
@@ -291,6 +297,8 @@ func (w *world) machine(host string) *machine {
 			w.t.Fatal(err)
 		}
 	}
+	// What its Nextcloud database dumps as, once Nextcloud runs there.
+	itest.WriteFile(w.t, m.state, "pgdump", "CREATE TABLE notes_on_server();"+pgFooter)
 	w.machines[host] = m
 	return m
 }
@@ -330,7 +338,32 @@ func (m *machine) Docker(dir string, stdin io.Reader, stdout, stderr io.Writer, 
 	}
 	c := m.command(filepath.Join(relocate.Base, dir), "docker", args...)
 	c.Stdin, c.Stdout, c.Stderr = stdin, stdout, stderr
-	return c.Run()
+	if err := c.Run(); err != nil {
+		return err
+	}
+	// The server's own backup job: what its script does, the fake docker can't.
+	if len(args) >= 5 && args[0] == "exec" && args[1] != "-d" && args[len(args)-4] == relocate.JobContainer {
+		switch args[len(args)-1] {
+		case "check":
+			if m.noRepo {
+				fmt.Fprintln(stderr, "Fatal: unable to open config file: dial tcp: i/o timeout")
+				return errors.New("exit status 1")
+			}
+		case "once":
+			return m.w.restic.takeOn(m)
+		}
+	}
+	return nil
+}
+
+// name is what hsctl calls the machine: the name of the server registered at its address.
+func (m *machine) name() string {
+	for name, srv := range m.w.state().Servers {
+		if srv.Host == m.host {
+			return name
+		}
+	}
+	return m.host
 }
 
 func (m *machine) Run(script string, stdin io.Reader, stdout, stderr io.Writer) error {
@@ -381,12 +414,71 @@ type fakeRestic struct {
 	// failBackup and failRestore make those commands fail.
 	failBackup, failRestore error
 	backups                 int
+	keys                    []fakeKey
 }
 
 type fakeSnap struct {
-	ID   string
-	Time time.Time
-	dir  string
+	ID    string
+	Time  time.Time
+	dir   string
+	Tags  []string
+	Host  string
+	Paths []string
+}
+
+// fakeKey is a key of the repository: the one of this box, or one a server was given.
+type fakeKey struct {
+	ID      string `json:"id"`
+	User    string `json:"userName"`
+	Host    string `json:"hostName"`
+	Current bool   `json:"current"`
+}
+
+// keyHosts lists the servers that hold a key for the repository.
+func (r *fakeRestic) keyHosts() []string {
+	hosts := []string{}
+	for _, k := range r.keys {
+		if !k.Current {
+			hosts = append(hosts, k.Host)
+		}
+	}
+	sort.Strings(hosts)
+	return hosts
+}
+
+// takeOn is the backup a server's own job takes: the volumes of its Docker, its Nextcloud's
+// database dump when that runs, and Vaultwarden's database beside its volume, stored where the
+// job's restic sees them.
+func (r *fakeRestic) takeOn(m *machine) error {
+	r.w.note("restic backup on %s", m.host)
+	if r.failBackup != nil {
+		return r.failBackup
+	}
+	r.backups++
+	r.clock = r.clock.Add(24 * time.Hour)
+	id := strings.Repeat(fmt.Sprintf("%02x", 0xa0+len(r.snaps)+1), 32)
+	snap := fakeSnap{ID: id, Time: r.clock, dir: filepath.Join(r.w.dir, "restic", id), Tags: []string{"apps"}, Host: m.name()}
+	vols := filepath.Join(snap.dir, "var", "lib", "docker")
+	staging := filepath.Join(snap.dir, "job", "backups", "staging")
+	for _, d := range []string{vols, staging} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			return err
+		}
+	}
+	if out, err := exec.Command("cp", "-a", filepath.Join(m.state, "var", "lib", "docker", "volumes"), vols).CombinedOutput(); err != nil {
+		return fmt.Errorf("%v: %s", err, out)
+	}
+	_ = os.RemoveAll(filepath.Join(vols, "volumes", "backup_staging"))
+	if running(m.state, layout.NextcloudDB) && !m.noDump {
+		itest.WriteFile(r.w.t, staging, "nextcloud-db.sql", itest.ReadFile(filepath.Join(m.state, "pgdump")))
+	}
+	db := filepath.Join(vols, "volumes", layout.VaultwardenVolume, "_data", "db.sqlite3")
+	if b, err := os.ReadFile(db); err == nil {
+		itest.WriteFile(r.w.t, filepath.Join(staging, "vaultwarden"), "db.sqlite3", string(b))
+		_ = os.Remove(db)
+	}
+	r.snaps = append(r.snaps, snap)
+	return nil
 }
 
 func (r *fakeRestic) Env(string) []string      { return nil }
@@ -395,6 +487,29 @@ func (r *fakeRestic) Require() error           { return nil }
 func (r *fakeRestic) Version() (string, error) { return "0.18.0", nil }
 
 func (r *fakeRestic) Output(_ string, args ...string) (string, error) {
+	if args[0] == "key" {
+		switch args[1] {
+		case "list":
+			b, _ := json.Marshal(append([]fakeKey{{ID: "k0", User: "root", Host: "homeserver", Current: true}}, r.keys...))
+			return string(b) + "\n", nil
+		case "add":
+			k := fakeKey{ID: fmt.Sprintf("k%d", r.backups*100+len(r.keys)+1)}
+			for i := 2; i+1 < len(args); i += 2 {
+				switch args[i] {
+				case "--host":
+					k.Host = args[i+1]
+				case "--user":
+					k.User = args[i+1]
+				}
+			}
+			r.w.note("restic key add %s", k.Host)
+			r.keys = append(r.keys, k)
+			return "", nil
+		case "remove":
+			r.keys = slices.DeleteFunc(r.keys, func(k fakeKey) bool { return k.ID == args[2] })
+			return "", nil
+		}
+	}
 	if args[0] != "snapshots" {
 		return "", fmt.Errorf("fake restic: %v", args)
 	}
@@ -402,10 +517,13 @@ func (r *fakeRestic) Output(_ string, args ...string) (string, error) {
 		ID    string    `json:"id"`
 		Short string    `json:"short_id"`
 		Time  time.Time `json:"time"`
+		Tags  []string  `json:"tags"`
+		Host  string    `json:"hostname"`
+		Paths []string  `json:"paths"`
 	}
 	rows := []row{}
 	for _, s := range r.snaps {
-		rows = append(rows, row{s.ID, s.ID[:8], s.Time})
+		rows = append(rows, row{s.ID, s.ID[:8], s.Time, s.Tags, s.Host, s.Paths})
 	}
 	b, _ := json.Marshal(rows)
 	return string(b) + "\n", nil
@@ -446,12 +564,13 @@ func (r *fakeRestic) take(args []string) error {
 	exclude := ""
 	for i := 0; i < len(args); i++ {
 		switch a := args[i]; {
-		case a == "--tag":
+		case a == "--tag", a == "--retry-lock":
 			i++
 		case a == "--exclude":
 			i++
 			exclude = args[i]
 		default:
+			snap.Paths = append(snap.Paths, r.stored(a))
 			dst := filepath.Join(snap.dir, r.stored(a))
 			if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
 				return err

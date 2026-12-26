@@ -83,7 +83,7 @@ k2=$(key_blob)
 for m in e2e-vps e2e-vps2; do
   accepts $m "$k2" && ! accepts $m "$k1" && ok "$m takes the new key and no longer the old one" || fail "$m takes the new key and no longer the old one" "$(on $m cat /home/ubuntu/.ssh/authorized_keys)"
 done
-says "mybox is reached with it" "mybox can run an app" hsctl server check mybox
+says "mybox is reached with it" "mybox can run the apps" hsctl server check mybox
 must backup-3 "and the VPS: hsctl backup run" hsctl backup run
 has "which fetched the control plane" "$(log_of backup-3)" "control plane: copied its data"
 # With a server off, it keeps the old key and so does hsctl.
@@ -102,7 +102,7 @@ h sh -c 'umask 077; cp infra/state/ssh/id_ed25519 /tmp/saved-key && rm infra/sta
 says "hsctl infra ssh-key puts a saved copy back" "hsctl's SSH key is now" hsctl infra ssh-key --file /tmp/saved-key
 h rm -f /tmp/saved-key
 [ "$k3" = "$(key_blob)" ] && ok "it is the key that was saved" || fail "it is the key that was saved" ""
-says "mybox is reached with it" "mybox can run an app" hsctl server check mybox
+says "mybox is reached with it" "mybox can run the apps" hsctl server check mybox
 must backup-4 "and the VPS: hsctl backup run" hsctl backup run
 
 step "as it started"

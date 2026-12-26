@@ -181,6 +181,9 @@ output "name" { value = "" }
 		if err != nil || p.Live.Regions == nil || p.Live.Plans == nil {
 			t.Errorf("%s: %v (live regions %v, plans %v)", id, err, p.Live.Regions != nil, p.Live.Plans != nil)
 		}
+		if !p.AppServers {
+			t.Errorf("%s doesn't make servers for apps", id)
+		}
 		if b, _ := os.ReadFile(filepath.Join(dir, id, provider.Manifest)); !strings.Contains(string(b), p.DefaultPlan) {
 			t.Errorf("%s: default plan %q isn't in its manifest", id, p.DefaultPlan)
 		}

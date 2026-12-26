@@ -365,7 +365,7 @@ func TestAwayAppsAreLeftAlone(t *testing.T) {
 	if err := c.Run(nil, true); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"- nextcloud runs on vps and is not checked or updated from here", "sudo hsctl apps move vaultwarden --to homeserver"} {
+	for _, want := range []string{"- nextcloud runs on vps and is not checked or updated from here", "bring the apps home (sudo hsctl apps move --to homeserver)"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("output lacks %q:\n%s", want, out.String())
 		}

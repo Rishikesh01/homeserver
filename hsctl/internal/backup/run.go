@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -78,7 +79,7 @@ func (s *Service) Init() error {
 		}
 	}
 	defer s.handBackLocalRepo(cfg)
-	if err := s.Restic.Run(cfg.Repo, "init"); err != nil {
+	if err := s.restic(cfg.Repo, "init"); err != nil {
 		// A password generated just now must never outlive a failed init: for a repository that
 		// already exists (only detectable for a remote one by trying), it would stand in for the
 		// lost real password and make every later run fail with "wrong password".
@@ -107,7 +108,7 @@ func (s *Service) List() error {
 	if err := s.RequirePassword(); err != nil {
 		return err
 	}
-	out, err := s.Restic.Output(cfg.Repo, "snapshots")
+	out, err := s.resticOut(cfg.Repo, "snapshots")
 	fmt.Fprint(s.Out, out)
 	if err != nil {
 		if restic.RepoMissing(out) {
@@ -123,12 +124,12 @@ func (s *Service) List() error {
 
 // Snapshots returns restic's snapshot listing for the dashboard (its combined output).
 func (s *Service) Snapshots() (string, error) {
-	return s.Restic.Output(s.Settings().Repo, "snapshots")
+	return s.resticOut(s.Settings().Repo, "snapshots")
 }
 
 // Stats says how much room the repository takes, in one line for the dashboard.
 func (s *Service) Stats() (string, error) {
-	out, err := s.Restic.Output(s.Settings().Repo, "stats", "--mode", "raw-data", "--json")
+	out, err := s.resticOut(s.Settings().Repo, "stats", "--mode", "raw-data", "--json")
 	if err != nil {
 		return "", err
 	}
@@ -190,8 +191,17 @@ func (s *Service) Forget() error {
 	if err != nil {
 		return fmt.Errorf("%w\nfix it with: hsctl backup config --retention '%s'", err, RetentionExample)
 	}
-	return s.Restic.Run(cfg.Repo, args...)
+	if len(s.Away()) > 0 {
+		s.clearDeadLocks(cfg.Repo)
+	}
+	return s.restic(cfg.Repo, s.ownSeries(s.Away(), args)...)
 }
+
+// clearDeadLocks takes away the locks a machine left in the repository when it died in the middle
+// of a backup or a prune (restic unlock: only locks nobody has renewed for half an hour, never
+// one in use). Without it such a lock keeps every prune and key change out for good. Only where
+// a server writes to the repository, or did; what it can't do, the command after it says.
+func (s *Service) clearDeadLocks(repo string) { _, _ = s.resticOut(repo, "unlock") }
 
 // Check checks the real repository: restic's structural check plus re-reading subset of the data.
 func (s *Service) Check(subset string) error {
@@ -203,7 +213,7 @@ func (s *Service) Check(subset string) error {
 		return err
 	}
 	fmt.Fprintf(s.Out, "checking %s (structure, plus re-reading %s of the stored data)...\n", cfg.Repo, subset)
-	if err := s.Restic.Run(cfg.Repo, "check", "--read-data-subset="+subset); err != nil {
+	if err := s.restic(cfg.Repo, "check", "--read-data-subset="+subset); err != nil {
 		return fmt.Errorf("the backup repository has problems — see restic's output above: %w", err)
 	}
 	fmt.Fprintln(s.Out, "\nthe backup repository is intact.")
@@ -217,39 +227,6 @@ func (s *Service) Run() error { return s.run(true) }
 // RunKeepingAll is Run without the retention policy, here and on the replica: every older
 // snapshot stays. For a backup taken on the way to restoring one of them (an app's move).
 func (s *Service) RunKeepingAll() error { return s.run(false) }
-
-// ErrCopyBroken is in a Fetch error when the app's volumes on this box were being replaced and
-// that failed part-way: they hold neither the old data nor the new.
-var ErrCopyBroken = errors.New("the copy on this server is incomplete")
-
-// IncompleteMark is the file that says an away app's volumes on this box are being replaced, or
-// were when that broke off. Fetch makes it before it touches them and removes it when they are
-// whole again. While it's there the backup leaves those volumes out of its snapshot: part old,
-// part new, they'd pass for the app's last good data — also on a later night when the app's
-// server can't even be reached.
-func IncompleteMark(repo paths.Repo, app string) string {
-	return repo.Path(paths.Backups, "incomplete-"+app)
-}
-
-// FetchWarning is a Fetch that brought the app's data whole but left something wrong behind it
-// (the app not running again on its server): the snapshot is good, and the backup still ends
-// with a problem, so that it is noticed.
-//
-// Err is what else went wrong, when the data did not come whole: the warning rides along with
-// that failure and is never lost for it.
-type FetchWarning struct {
-	Msg string
-	Err error
-}
-
-func (e *FetchWarning) Error() string {
-	if e.Err != nil {
-		return e.Err.Error() + "\n" + e.Msg
-	}
-	return e.Msg
-}
-
-func (e *FetchWarning) Unwrap() error { return e.Err }
 
 func (s *Service) run(prune bool) error {
 	cfg, err := s.preflight()
@@ -274,11 +251,19 @@ func (s *Service) run(prune bool) error {
 	}
 	// An app that was moved to another server has no containers here to dump or stop: its
 	// database steps are skipped (a container that merely happens to have that name is never
-	// touched). Its data is fetched from where it runs into the volumes it has on this box, which
-	// the snapshot then takes like any other.
+	// touched). Its server backs it up itself, into the same repository; this box only says so
+	// when that has stopped working.
 	away := s.Away()
 	var problems []string // things that went wrong but still left a usable snapshot
-	stale, incomplete, here := s.fetchAway(away, staging, &problems)
+	elsewhere := s.awayApps(away, staging)
+	// stale are the away apps whose server's backups aren't arriving: the newest snapshot that
+	// holds them is an old one, so nothing is pruned behind this one.
+	var stale []string
+	if msg := s.awayProblem(away, time.Now()); msg != "" {
+		fmt.Fprintln(s.Err, msg)
+		problems = append(problems, msg)
+		stale = elsewhere
+	}
 	// unsafe are the apps whose database this snapshot holds only as copied while it was written to
 	// (a step of the consistent copy failed): restored, it may not open. Older snapshots are kept.
 	var unsafe []string
@@ -288,10 +273,8 @@ func (s *Service) run(prune bool) error {
 			problems, unsafe = append(problems, problem), append(unsafe, app)
 		}
 	}
-	// A database is dumped or copied here for an app that runs here — and for one whose copy on
-	// this box couldn't be fetched over because it may be the app itself (HereCopyError).
-	// (Away, Nextcloud's dump is the one fetched from its server — or none, when it's stopped there.)
-	dbHere := func(app string) bool { return away[app] == "" || slices.Contains(here, app) }
+	// A database is dumped or copied here for an app that runs here.
+	dbHere := func(app string) bool { return away[app] == "" }
 	if dbHere(layout.NextcloudFolder) {
 		if err := s.dumpNextcloudDB(staging); err != nil {
 			notSafe(layout.NextcloudFolder, err.Error())
@@ -334,8 +317,9 @@ func (s *Service) run(prune bool) error {
 		return fmt.Errorf("no stack data volumes found — is the stack up (hsctl status)? " +
 			"refusing to take an empty backup that would then prune your good snapshots")
 	}
-	// An away app whose copy here is incomplete stays out of this snapshot.
-	for _, app := range incomplete {
+	// An app that runs on another server stays out of this snapshot: what is left of it here is
+	// the copy it left behind, or one a move home was filling when it broke off.
+	for _, app := range elsewhere {
 		skip := AppVolumes(vols, app)
 		vols = slices.DeleteFunc(vols, func(v string) bool { return slices.Contains(skip, v) })
 	}
@@ -363,11 +347,14 @@ func (s *Service) run(prune bool) error {
 	}
 
 	args := []string{"backup", "--tag", "homeserver"}
+	if len(away) > 0 {
+		s.clearDeadLocks(cfg.Repo) // of their server, if it died in the middle of a prune
+	}
 	for _, glob := range exclude {
 		// The live (torn) databases stay out of the volumes' backup; the consistent copies are in staging.
 		args = append(args, "--exclude", glob)
 	}
-	if err := s.Restic.Run(cfg.Repo, append(args, targets...)...); err != nil {
+	if err := s.restic(cfg.Repo, append(args, targets...)...); err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) && ee.ExitCode() == 3 {
 			// restic saved a snapshot, but some files couldn't be read. Don't prune behind an
@@ -391,7 +378,7 @@ func (s *Service) run(prune bool) error {
 	}
 	if len(stale) > 0 {
 		// Whatever older snapshot holds such an app's last good data must not be the one that goes.
-		problems = append(problems, fmt.Sprintf("old snapshots were NOT pruned, so the last backup that reached %s stays", strings.Join(stale, ", ")))
+		problems = append(problems, fmt.Sprintf("old snapshots were NOT pruned, so this server's last snapshot that still holds %s stays", strings.Join(stale, ", ")))
 	}
 	if len(unsafe) > 0 {
 		// Night after night of it, pruning would leave no snapshot with a database that opens.
@@ -405,7 +392,10 @@ func (s *Service) run(prune bool) error {
 			return fmt.Errorf("the snapshot was saved, but old ones were NOT pruned: %w\n"+
 				"fix it with: hsctl backup config --retention '%s'", err, RetentionExample)
 		}
-		if err := s.Restic.Run(cfg.Repo, args...); err != nil {
+		if len(away) > 0 {
+			s.clearDeadLocks(cfg.Repo)
+		}
+		if err := s.restic(cfg.Repo, s.ownSeries(away, args)...); err != nil {
 			return err
 		}
 	}
@@ -425,7 +415,7 @@ func (s *Service) run(prune bool) error {
 // ProblemsError is a backup that saved its snapshot, but not everything went right.
 type ProblemsError struct {
 	Problems []string
-	// Stale are the apps on another server whose data couldn't be fetched: the snapshot has them
+	// Stale are the apps on another server whose backups from there aren't arriving: the snapshot has them
 	// as of the last backup that reached them, not as they are now.
 	Stale []string
 	// Unsafe are the apps (layout.ControlPlane for the VPN's control plane) whose database the
@@ -440,98 +430,86 @@ func (e *ProblemsError) Error() string {
 	return "the snapshot was saved, but with problems:\n  " + strings.Join(e.Problems, "\n  ")
 }
 
-// HereCopyError is a Fetch that brought nothing because the copy of the app on this box isn't a
-// mirror of it, but may be the app itself: a move between this box and the app's server was cut
-// off after the app was started at its new place, or the app was started here by hand. That copy
-// is backed up like an app that runs here — its database dumped, or copied while it is stopped
-// for a moment, when it runs here — rather than as a mirror beside a database fetched on an
-// earlier night, which a restore would lay over it. Every older snapshot is kept until it's
-// settled.
-//
-// Whole: the copy here was complete when the app was started on it, whatever IncompleteMark says
-// (the mark of a move that filled it and was cut off before it could take the mark away).
-type HereCopyError struct {
-	Err   error
-	Whole bool
+// ownSeries is a prune of the repository while apps run on another server: narrowed to the
+// snapshots this box took. The ones the
+// server takes (AppsTag) are its own to prune: it holds back when its newest is one with
+// problems. With every app here nobody else prunes them, and they age out with the rest.
+func (s *Service) ownSeries(away map[string]string, forget []string) []string {
+	if len(away) == 0 {
+		return forget
+	}
+	return append(slices.Clone(forget), "--tag", "homeserver")
 }
 
-func (e *HereCopyError) Error() string { return e.Err.Error() }
-func (e *HereCopyError) Unwrap() error { return e.Err }
+// restic and resticOut are every restic call this package makes. While apps run on another server that
+// server writes to the repository too, and holds it for itself while it prunes: here, in one
+// place, each command is told what to do about that (sharing).
+func (s *Service) restic(repo string, args ...string) error {
+	return s.Restic.Run(repo, s.sharing(args)...)
+}
 
-// fetchAway brings in the data of every app that runs on another server (Fetch) and returns the
-// apps it couldn't reach, each with a line in problems. Such an app is NOT freshly backed up: the
-// snapshot still takes the volumes it has on this box — its data as of the last backup that
-// reached it — and whatever of it is in staging from then stays there with them.
-//
-// incomplete are those of them whose volumes here were being replaced when a fetch broke off, now
-// or on an earlier night (IncompleteMark): part old, part new, they are left out of the snapshot,
-// which says so. The other apps are backed up as ever, and the next fetch that goes through
-// fills the volumes again.
-//
-// here are those of them whose copy on this box is backed up like an app that runs here
-// (HereCopyError); they are stale too.
-func (s *Service) fetchAway(away map[string]string, staging string, problems *[]string) (stale, incomplete, here []string) {
+func (s *Service) resticOut(repo string, args ...string) (string, error) {
+	return s.Restic.Output(repo, s.sharing(args)...)
+}
+
+// sharing adds to a restic command what it needs beside another writer: one that only reads a
+// list takes no lock, so it never fails on the other's; any other waits for the lock (retryLock).
+// A command about the servers' keys gets it always: a server can still be at its last backup
+// when the apps are on record as home again.
+func (s *Service) sharing(args []string) []string {
+	if len(args) == 0 || (args[0] != "key" && (s.Away == nil || len(s.Away()) == 0)) {
+		return args
+	}
+	switch {
+	case args[0] == "init", args[0] == "unlock":
+		return args
+	case args[0] == "snapshots", args[0] == "stats", args[0] == "cat", args[0] == "key" && len(args) > 1 && args[1] == "list":
+		return append(slices.Clone(args), "--no-lock")
+	}
+	return append(slices.Clone(args), s.retryLock()...)
+}
+
+// retryLock is restic's flag for waiting on a repository another machine has locked, for the
+// versions that have it (0.16 on).
+func (s *Service) retryLock() []string {
+	v, err := s.Restic.Version()
+	if err != nil || !RetriesLock(v) {
+		return nil
+	}
+	return []string{"--retry-lock", "30m"}
+}
+
+// RetriesLock reports whether a restic of that version has --retry-lock.
+func RetriesLock(version string) bool {
+	parts := strings.SplitN(version, ".", 3)
+	if len(parts) < 2 {
+		return false
+	}
+	major, err1 := strconv.Atoi(parts[0])
+	minor, err2 := strconv.Atoi(parts[1])
+	return err1 == nil && err2 == nil && (major > 0 || minor >= 16)
+}
+
+// awayApps lists the apps that run on another server, and says of each that this snapshot
+// doesn't hold it: what is left of it on this box — the copy it left behind, or one a move home
+// was filling when it broke off — would pass for the app's data. What an earlier
+// backup staged of its database goes for the same reason.
+func (s *Service) awayApps(away map[string]string, staging string) (elsewhere []string) {
 	for _, app := range layout.Apps() {
 		place := away[app]
 		if place == "" {
 			continue
 		}
-		if s.Fetch == nil {
-			fmt.Fprintf(s.Out, "%s runs on %s: this snapshot doesn't have its data there — only the copy it left "+
-				"on this server, while that's kept\n", app, place)
-			// A database staged before the move would pass for a fresh one beside that copy.
-			switch app {
-			case layout.NextcloudFolder:
-				_ = os.Remove(filepath.Join(staging, NextcloudDumpFile))
-			case layout.Vaultwarden:
-				_ = os.RemoveAll(filepath.Join(staging, layout.Vaultwarden))
-			}
-			continue
+		fmt.Fprintf(s.Out, "%s runs on %s, which backs it up itself: it isn't in this snapshot\n", app, place)
+		switch app {
+		case layout.NextcloudFolder:
+			_ = os.Remove(filepath.Join(staging, NextcloudDumpFile))
+		case layout.Vaultwarden:
+			_ = os.RemoveAll(filepath.Join(staging, layout.Vaultwarden))
 		}
-		fmt.Fprintf(s.Out, "== %s runs on %s: fetching its data ==\n", app, place)
-		err := s.Fetch(app, staging)
-		if err == nil && fsutil.Exists(IncompleteMark(s.Repo, app)) {
-			// Nothing was fetched (the app has no volumes left on its server), and the copy here
-			// is still the one a fetch broke off in.
-			err = fmt.Errorf("nothing of it was fetched from %s", place)
-		}
-		if err != nil {
-			var warn *FetchWarning
-			if errors.As(err, &warn) {
-				// (Fetch has said it once already, when it happened.)
-				*problems = append(*problems, warn.Msg)
-				if err = warn.Err; err == nil {
-					continue
-				}
-			}
-			var hc *HereCopyError
-			if errors.As(err, &hc) && (hc.Whole || !fsutil.Exists(IncompleteMark(s.Repo, app))) {
-				msg := fmt.Sprintf("%s (recorded on %s) wasn't fetched: %s. This snapshot has the copy of it on this server as it is now, "+
-					"taken the way a backup takes an app that runs here", app, place, FirstLine(err.Error()))
-				fmt.Fprintln(s.Err, msg)
-				*problems = append(*problems, msg)
-				stale, here = append(stale, app), append(here, app)
-				continue
-			}
-			if fsutil.Exists(IncompleteMark(s.Repo, app)) {
-				msg := fmt.Sprintf("%s (on %s) is NOT in this snapshot: the copy of its data on this server is incomplete — replacing it "+
-					"with the data from %s broke off part-way, now or in an earlier backup — and this time: %s. An incomplete copy is "+
-					"left out rather than saved as the app's data; the earlier snapshots hold it. Fix what stopped it (a full disk?); "+
-					"the next backup that fetches its data from %s whole fills the copy again", app, place, place, FirstLine(err.Error()), place)
-				fmt.Fprintln(s.Err, msg)
-				*problems = append(*problems, msg)
-				stale, incomplete = append(stale, app), append(incomplete, app)
-				continue
-			}
-			msg := fmt.Sprintf("%s (on %s) is NOT freshly backed up: its data couldn't be fetched (%s). This snapshot has it as of the "+
-				"last backup that reached it. If %s is gone for good: sudo hsctl apps move %s --to homeserver --source-gone --latest",
-				app, place, FirstLine(err.Error()), place, app)
-			fmt.Fprintln(s.Err, msg)
-			*problems = append(*problems, msg)
-			stale = append(stale, app)
-		}
+		elsewhere = append(elsewhere, app)
 	}
-	return stale, incomplete, here
+	return elsewhere
 }
 
 // ControlPlaneStaging is the folder in staging that holds the copy of a control plane that runs on
@@ -706,17 +684,17 @@ func (s *Service) replicate(cfg Settings, prune bool) error {
 	// First run: create the replica repo. `cat config` is the cheap does-it-exist probe — but only
 	// "no repository there" means create one; anything else (wrong password, host unreachable) is
 	// the real problem to report, not a reason to try `init` over an existing repo.
-	if out, err := s.Restic.Output(cfg.ReplicaRepo, "cat", "config"); err != nil {
+	if out, err := s.resticOut(cfg.ReplicaRepo, "cat", "config"); err != nil {
 		if !restic.RepoMissing(out) {
 			return fmt.Errorf("can't open the replica %s: %s", cfg.ReplicaRepo, FirstLine(out))
 		}
 		fmt.Fprintln(s.Out, "replica repo not initialized yet — creating it...")
-		if err := s.Restic.Run(cfg.ReplicaRepo, "init"); err != nil {
+		if err := s.restic(cfg.ReplicaRepo, "init"); err != nil {
 			return fmt.Errorf("initialize replica %s: %w", cfg.ReplicaRepo, err)
 		}
 	}
 	fmt.Fprintf(s.Out, "copying snapshots to the replica: %s\n", cfg.ReplicaRepo)
-	if err := s.Restic.Run(cfg.ReplicaRepo, "copy",
+	if err := s.restic(cfg.ReplicaRepo, "copy",
 		"--from-repo", cfg.Repo, "--from-password-file", s.Repo.Path(paths.ResticPassword)); err != nil {
 		return fmt.Errorf("copy to replica: %w", err)
 	}
@@ -731,7 +709,7 @@ func (s *Service) replicate(cfg Settings, prune bool) error {
 		if err != nil {
 			return fmt.Errorf("copied, but the replica was NOT pruned: %w", err)
 		}
-		return s.Restic.Run(cfg.ReplicaRepo, args...)
+		return s.restic(cfg.ReplicaRepo, args...)
 	}
 	return nil
 }

@@ -168,14 +168,14 @@ func (s *Service) Down(volumes, keepProxy bool) error {
 		down = append(down, "-v")
 		fmt.Fprintln(s.Out, "!! --volumes: data volumes will be DELETED")
 	}
-	// An app that was moved away has nothing running here, and the copy of its data kept here is
-	// only deleted by `hsctl apps remove-old` — never by --volumes on the way past.
+	// An app that was moved away has nothing running here. The data it left here is the owner's to
+	// delete by hand — never deleted by --volumes on the way past.
 	away := s.Away()
 	s.sayAway(away)
 	if volumes {
 		for _, app := range layout.Apps() {
 			if place := away[app]; place != "" {
-				fmt.Fprintf(s.Out, "!! NOT deleted: the copy of %s's data kept on this server (it runs on %s) — that is `hsctl apps remove-old %s`\n", app, place, app)
+				fmt.Fprintf(s.Out, "!! NOT deleted: the data %s left on this server (it runs on %s). It is as old as the move and no backup takes it: to free the room, delete it by hand (docs/moving-apps.md)\n", app, place)
 			}
 		}
 	}

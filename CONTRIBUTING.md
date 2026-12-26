@@ -102,7 +102,7 @@ Nothing the sandbox does can reach your real Docker, containers, or volumes. See
 If you changed remote access or moving apps — `hsctl controlplane`, `hsctl apps move`, the
 Terraform roots, `caddy/vpn.caddy`, the control plane's or the NetBird client's compose files —
 **run the end-to-end rig**: a pretend homeserver, VPS, second server and phone on your machine,
-with stand-ins for Cloudflare, Let's Encrypt and AWS, in which hsctl does all of it for real.
+with stand-ins for Cloudflare, Let's Encrypt, AWS and S3 storage, in which hsctl does all of it for real.
 
 ```bash
 make e2e                      # build the rig and run every scenario (about a quarter of an hour)

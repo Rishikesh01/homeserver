@@ -65,8 +65,16 @@ func (s *Service) SetEnabled(dir string, enabled bool, w io.Writer) error {
 	// The switch is about the copy on this box. For an app that runs on another server, on would
 	// start a second copy here on the data it left behind, and off would leave it running there.
 	if place := s.Away()[dir]; place != "" {
-		return fmt.Errorf("%s runs on %s, so there's nothing to switch here — bring it home first: "+
-			"sudo hsctl apps move %s --to homeserver", dir, place, dir)
+		return fmt.Errorf("%s runs on %s, so there's nothing to switch here — bring the apps home first: "+
+			"sudo hsctl apps move --to homeserver", dir, place)
+	}
+	// The apps run in one place. Switched on while the others are away, this one would run here,
+	// apart from them.
+	if enabled && layout.HomeOnly[dir] == "" {
+		for _, place := range s.Away() {
+			return fmt.Errorf("the apps run on %s, and %s would run here, apart from them. Bring the apps home first "+
+				"(sudo hsctl apps move --to homeserver), switch it on, and move them there again: it goes along", place, dir)
+		}
 	}
 	c := s.Settings.Loaded()
 	c.SetDisabled(dir, !enabled)

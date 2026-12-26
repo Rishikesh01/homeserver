@@ -30,7 +30,7 @@ run "creates_a_debian_server_with_a_static_ip" {
     error_message = "launch.sh expects Debian."
   }
   assert {
-    condition     = aws_lightsail_instance.control_plane.key_pair_name == aws_lightsail_key_pair.hsctl.name
+    condition     = aws_lightsail_instance.control_plane.key_pair_name == aws_lightsail_key_pair.hsctl[0].name
     error_message = "The server must take hsctl's key."
   }
   assert {
@@ -99,4 +99,47 @@ run "rejects_a_malformed_key" {
     ssh_public_key = "not a key"
   }
   expect_failures = [var.ssh_public_key]
+}
+
+run "an_app_server_opens_only_ssh_from_the_homeserver" {
+  # A state of its own, as each app server has: not the control plane's server changed over.
+  state_key = "apps"
+  variables {
+    role = "apps"
+    name = "homeserver-apps-media"
+  }
+  assert {
+    condition = toset([
+      for p in aws_lightsail_instance_public_ports.control_plane.port_info : "${p.protocol}/${p.from_port}-${p.to_port}"
+    ]) == toset(["tcp/22-22"])
+    error_message = "An app server's firewall must open SSH and nothing else: its apps are reached over the VPN."
+  }
+  assert {
+    condition     = length(aws_lightsail_key_pair.hsctl) == 0
+    error_message = "An app server gets hsctl's key from its first boot, not from a key pair."
+  }
+  assert {
+    condition = (strcontains(aws_lightsail_instance.control_plane.user_data, var.ssh_public_key)
+    && strcontains(aws_lightsail_instance.control_plane.user_data, "docker-compose-plugin"))
+    error_message = "An app server's first boot must install hsctl's key, then run launch.sh."
+  }
+  assert {
+    condition     = aws_lightsail_static_ip.control_plane.name == "homeserver-apps-media-ip"
+    error_message = "An app server's static IP is named after it."
+  }
+}
+
+run "the_control_plane_keeps_its_key_pair" {
+  assert {
+    condition     = length(aws_lightsail_key_pair.hsctl) == 1 && !strcontains(aws_lightsail_instance.control_plane.user_data, var.ssh_public_key)
+    error_message = "The control plane's server keeps its key pair, and its first boot is launch.sh alone."
+  }
+}
+
+run "takes_no_other_role" {
+  command = plan
+  variables {
+    role = "web"
+  }
+  expect_failures = [var.role]
 }

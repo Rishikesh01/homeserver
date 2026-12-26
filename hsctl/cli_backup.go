@@ -36,7 +36,7 @@ func (a *app) backupCmd() *cobra.Command {
 			// holding the lock, disk not mounted, no password) — so a failing nightly backup shows
 			// on the dashboard and, if configured, sends a notification.
 			// That goes for the record of the moved apps too (inRepo's check, made here so that its
-			// refusal is recorded): which apps run elsewhere decides what a backup has to fetch, so a
+			// refusal is recorded): which apps run elsewhere decides what a backup takes, so a
 			// record that can't be read fails the run, and the failure is seen.
 			err := relocate.Check(a.repo)
 			if err == nil {
@@ -106,7 +106,17 @@ func (a *app) backupCmd() *cobra.Command {
 		}))}
 	checkCmd.Flags().String("read-data-subset", "5%", "how much stored data to re-read and verify (e.g. 5%, 1/10, or 100% for all)")
 
-	b.AddCommand(cfgCmd, initCmd, runCmd, listCmd, restoreCmd, verifyCmd, checkCmd, forgetCmd, replicateCmd)
+	downloadCmd := &cobra.Command{Use: "download", Short: "Copy the latest backup into a folder of your own (a USB disk, say), as a small encrypted repository",
+		Args: cobra.NoArgs, RunE: a.inRepo(a.locked("backup download", 0, func(c *cobra.Command, _ []string) error {
+			to, _ := c.Flags().GetString("to")
+			ids, _ := c.Flags().GetStringArray("snapshot")
+			_, err := a.backup.Download(to, ids...)
+			return err
+		}))}
+	downloadCmd.Flags().StringArray("snapshot", nil, "copy this snapshot instead of the latest (an id from hsctl backup list; give it several times for several)")
+	downloadCmd.Flags().String("to", "", "the folder to put it in (default: <repo>/backups/download, where the dashboard's download comes from)")
+
+	b.AddCommand(cfgCmd, initCmd, runCmd, listCmd, restoreCmd, verifyCmd, checkCmd, forgetCmd, replicateCmd, downloadCmd)
 	return b
 }
 

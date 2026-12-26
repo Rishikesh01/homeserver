@@ -82,6 +82,9 @@ type Backup interface {
 	Timer() backup.Timer
 	Snapshots() (string, error)
 	Stats() (string, error)
+	// Downloadable is the copy of the latest backup made for download; WriteDownload sends it.
+	Downloadable() (name, size string, ok bool)
+	WriteDownload(w io.Writer) error
 }
 
 // Restic says whether restic is there, and which.
@@ -142,22 +145,22 @@ type Access interface {
 	AddProvider(id string, files map[string][]byte, replace bool) (provider.Provider, error)
 	RemoveProvider(id string) error
 	RefreshProviders(maxAge time.Duration) error
+	// Providers are the VPS providers, with their regions and plans and whether their keys are in.
+	Providers() []access.ProviderStatus
 }
 
 // Mover is where the apps run and the machines they can be moved to, as the Apps page shows
 // them. Moving itself is done by hsctl, as a job.
 type Mover interface {
-	// Where lists every app with the place it runs and the place its old copy is kept.
+	// Where lists every app with the place it runs.
 	Where() []relocate.Placement
+	// Group are the apps that move, together; Place is where they run, and whether they all do.
+	Group() []string
+	Place() (place string, together bool)
 	// Servers are the machines apps can be moved to, with what is on each.
 	Servers() []relocate.ServerStatus
-	// VPSHost is the control plane's VPS while an app can be moved to it, else "".
+	// VPSHost is the control plane's VPS while the apps can be moved to it, else "".
 	VPSHost() string
-	// Snapshots are the snapshots a move can restore, oldest first.
-	Snapshots() ([]backup.Snapshot, error)
-	// OldCopy says what deleting an app's old copy removes and the word that confirms it; want
-	// is "" when the app has none.
-	OldCopy(app string) (want string, losses []string)
 }
 
 // Deps are the services the dashboard drives.
@@ -233,11 +236,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/apps", s.requireAuth(s.handleApps))
 	mux.HandleFunc("/admin/apps/toggle", s.requireAuth(s.handleAppsToggle))
 	mux.HandleFunc("/admin/apps/move", s.requireAuth(s.handleAppsMove))
-	mux.HandleFunc("/admin/apps/remove-old", s.requireAuth(s.handleAppsRemoveOld))
 	mux.HandleFunc("/admin/apps/token", s.requireAuth(s.handleAppsToken))
 	mux.HandleFunc("/admin/apps/server/add", s.requireAuth(s.handleServerAdd))
 	mux.HandleFunc("/admin/apps/server/check", s.requireAuth(s.handleServerCheck))
 	mux.HandleFunc("/admin/apps/server/remove", s.requireAuth(s.handleServerRemove))
+	mux.HandleFunc("/admin/apps/server/create", s.requireAuth(s.handleServerCreate))
+	mux.HandleFunc("/admin/apps/server/destroy", s.requireAuth(s.handleServerDestroy))
 	mux.HandleFunc("/admin/updates", s.requireAuth(s.handleUpdatesPage))
 	mux.HandleFunc("/admin/updates/check", s.requireAuth(s.handleUpdatesCheck))
 	mux.HandleFunc("/admin/updates/apply", s.requireAuth(s.handleUpdatesApply))
@@ -259,6 +263,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/remote/remove-old", s.requireAuth(s.handleRemoteRemoveOld))
 	mux.HandleFunc("/admin/backup", s.requireAuth(s.handleBackup))
 	mux.HandleFunc("/admin/backup/config", s.requireAuth(s.handleBackupConfig))
+	mux.HandleFunc("/admin/backup/download", s.requireAuth(s.handleBackupDownload))
 	mux.HandleFunc("/admin/backup/password", s.requireAuth(s.handleBackupPassword))
 	mux.HandleFunc("/admin/backup/restore", s.requireAuth(s.handleBackupRestore))
 	mux.HandleFunc("/admin/backup/restore/progress", s.requireAuth(s.handleBackupRestoreProgress))
@@ -895,24 +900,27 @@ func (s *Server) handleTerminalPage(w http.ResponseWriter, r *http.Request) {
 
 type backupData struct {
 	Repo, Retention, Snapshots string
-	Flash                      flash
-	Replica                    string // off-site replica repo, "" if unset
-	ResticOK                   bool
-	ResticVersion              string
-	GuardPath                  string // REQUIRE_MOUNT path, "" if unset
-	GuardOK                    bool   // is that path a real mount right now
-	Stats                      string // restic repo stats, "" if unavailable
-	Busy, JobID                string
-	KeepDaily, KeepWeekly      string // the retention form's fields ("" = not set)
-	KeepMonthly, KeepRest      string
-	RetentionErr               string // the saved policy is invalid (nothing gets pruned)
-	Notify                     string // failure-notification URL, "" if unset
-	Last                       backup.Freshness
-	Timer                      backup.Timer
-	SystemDisk                 string // the repo is on the same disk as this (no real protection)
-	ReplicaAge                 string // when the off-site replica last got a copy, "" if never
-	HasPassword                bool   // .restic-password exists
-	GuardWarn                  string // the repo isn't on the guarded disk
+	// Download is the copy of the latest backup that can be saved from here, "" when none was
+	// made yet; DownloadSize how big it is.
+	Download, DownloadSize string
+	Flash                  flash
+	Replica                string // off-site replica repo, "" if unset
+	ResticOK               bool
+	ResticVersion          string
+	GuardPath              string // REQUIRE_MOUNT path, "" if unset
+	GuardOK                bool   // is that path a real mount right now
+	Stats                  string // restic repo stats, "" if unavailable
+	Busy, JobID            string
+	KeepDaily, KeepWeekly  string // the retention form's fields ("" = not set)
+	KeepMonthly, KeepRest  string
+	RetentionErr           string // the saved policy is invalid (nothing gets pruned)
+	Notify                 string // failure-notification URL, "" if unset
+	Last                   backup.Freshness
+	Timer                  backup.Timer
+	SystemDisk             string // the repo is on the same disk as this (no real protection)
+	ReplicaAge             string // when the off-site replica last got a copy, "" if never
+	HasPassword            bool   // .restic-password exists
+	GuardWarn              string // the repo isn't on the guarded disk
 }
 
 func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
@@ -928,6 +936,7 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 		d.ResticVersion = v
 	}
 	d.Busy, d.JobID = s.busyNote()
+	d.Download, d.DownloadSize, _ = s.Backup.Downloadable()
 	if _, err := backup.ParseRetention(cfg.Retention); err != nil {
 		d.RetentionErr = err.Error()
 	}
@@ -1026,6 +1035,28 @@ func (s *Server) handleBackupConfig(w http.ResponseWriter, r *http.Request) {
 		msg, isErr = "Save failed: "+err.Error(), true
 	}
 	redirectFlash(w, r, "/admin/backup", msg, isErr)
+}
+
+// handleBackupDownload sends the copy of the latest backup that "Prepare download" made, as one
+// tar file. It is an encrypted restic repository: without the backup password it is of no use to
+// whoever gets hold of it.
+func (s *Server) handleBackupDownload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "GET only", http.StatusMethodNotAllowed)
+		return
+	}
+	name, _, ok := s.Backup.Downloadable()
+	if !ok {
+		http.Error(w, "No copy of the latest backup was made yet: click Prepare download on the Backups page first.", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-tar")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`.tar"`)
+	if err := s.Backup.WriteDownload(w); err != nil {
+		// The headers are out: all that can be done is to cut the file short, so that it isn't
+		// taken for a whole one.
+		panic(http.ErrAbortHandler)
+	}
 }
 
 // handleBackupPassword sets or changes the backup password (see setResticPassword): it puts back a

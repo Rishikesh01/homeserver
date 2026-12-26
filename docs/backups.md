@@ -116,8 +116,9 @@ sudo hsctl backup forget      # apply it now
 ```
 
 Nothing is pruned, after a backup or by `backup forget`, while a
-[restore broke off](restore.md#restore-the-whole-stack) or the copy of an app on another
-server is incomplete here: the older snapshots may then be the only good ones. The backup
+[restore broke off](restore.md#restore-the-whole-stack). A backup also prunes nothing when
+a database couldn't be copied safely, or while the backups of apps on another server have
+stopped arriving: the older snapshots may then be the only good ones. The backup
 says so, and what ends it.
 
 Only restic's `--keep-*` options and `--group-by` are accepted. Anything else is refused,
@@ -172,6 +173,28 @@ re-reads 5% of the stored data. `--read-data-subset 100%` re-reads all of it, sl
 
 To see your real data come back in the real apps, without touching the live stack, restore a
 snapshot into the sandbox: [Restore](restore.md#rehearse-a-restore-in-the-sandbox).
+
+## A copy to keep yourself
+
+The latest backup as something you can put on a USB disk or your own computer.
+
+```bash
+sudo hsctl backup download --to /mnt/usb       # a folder homeserver-backup-<date> on that disk
+sudo hsctl backup download --snapshot 1a2b3c4d # that snapshot instead of the latest (ids: hsctl backup list; several times for several)
+```
+
+Or in the dashboard: **Backups → Prepare download**, then **Save …tar**. That way it is made
+on the homeserver first, which needs room for one copy of your data, and then sent to your
+browser as one file.
+
+- It is a small restic repository that holds only the newest snapshot. While the apps run on
+  another server, the newest snapshot that server took of them goes in as well.
+- It is encrypted like the repository it comes from, and opens with the same backup
+  password. Keep the password with it, somewhere other than the homeserver.
+- To restore from it: unpack the tar file if it is one, then
+  `hsctl backup config --repo <the folder>` and [restore](restore.md) as from any repository.
+- In `--to` a folder that is there already is never written over. The dashboard keeps only
+  its newest copy.
 
 ## An off-site replica
 

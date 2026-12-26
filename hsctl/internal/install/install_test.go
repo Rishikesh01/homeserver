@@ -312,6 +312,9 @@ func TestUninstall(t *testing.T) {
 				for _, root := range []string{"aws", "dns", "netbird"} {
 					itest.WriteFile(t, repo.Root, "infra/state/"+root+"/terraform.tfstate", made)
 				}
+				// Servers for apps (hsctl server create): one stands with no app on it, one was deleted.
+				itest.WriteFile(t, repo.Root, "infra/state/servers/aws/media/terraform.tfstate", made)
+				itest.WriteFile(t, repo.Root, "infra/state/servers/digitalocean/old/terraform.tfstate", tornDown)
 				itest.WriteFile(t, repo.Root, "infra/.env", "CLOUDFLARE_API_TOKEN=x\n")
 			}
 
@@ -341,6 +344,15 @@ func TestUninstall(t *testing.T) {
 			if tc.outside && (!strings.Contains(out.String(), "hsctl infra destroy aws ; hsctl infra destroy dns\n") ||
 				strings.Contains(out.String(), "destroy netbird") || strings.Contains(out.String(), "destroy digitalocean")) {
 				t.Errorf("the teardown commands should name the roots that still hold something (aws, dns) and no other:\n%s", out.String())
+			}
+			// A server for apps keeps costing money too, with or without an app on it: named with the
+			// command that deletes it, and only the one that stands.
+			if said := strings.Contains(out.String(), "NOT removed: the servers for apps hsctl made at a VPS provider — media."); said != tc.outside {
+				t.Errorf("warned about the server for apps left standing: %v, want %v\n%s", said, tc.outside, out.String())
+			}
+			if tc.outside && (!strings.Contains(out.String(), "  hsctl server destroy media\n") || strings.Contains(out.String(), "destroy old") ||
+				strings.Contains(out.String(), "infra destroy servers")) {
+				t.Errorf("the server for apps should be deleted with hsctl server destroy media, and nothing else named:\n%s", out.String())
 			}
 			// Terraform's state is the only record of what stands outside: no tier deletes it.
 			if tc.outside && !fileExists(repo.Path("infra/state/aws/terraform.tfstate")) {

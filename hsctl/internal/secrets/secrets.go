@@ -114,8 +114,8 @@ func (s *Service) RotateVWAdmin() error {
 	if s.Away != nil {
 		if on := s.Away()[layout.Vaultwarden]; on != "" {
 			return fmt.Errorf("Vaultwarden runs on %s, not on this server: its admin token can't be changed from here, and nothing was. "+
-				"Move it back first (sudo hsctl apps move %s --to homeserver), change the token, and move it there again",
-				on, layout.Vaultwarden)
+				"Bring the apps home first (sudo hsctl apps move --to homeserver), change the token, and move them there again",
+				on)
 		}
 	}
 	envPath := s.Repo.Path("vaultwarden", ".env")

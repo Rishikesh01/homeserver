@@ -20,8 +20,8 @@ func TestSayAway(t *testing.T) {
 	}
 	s.Away = func() map[string]string { return map[string]string{"vaultwarden": "nas", "nextcloud": "vps"} }
 	s.sayAway("a1b2c3d4", false)
-	for _, want := range []string{"!! nextcloud runs on vps and is NOT rolled back by this", "kept in step with nas", "is left as it is too",
-		"sudo hsctl apps move vaultwarden --to homeserver --snapshot a1b2c3d4\n", "sudo hsctl apps move nextcloud --to homeserver --snapshot a1b2c3d4\n"} {
+	for _, want := range []string{"!! nextcloud runs on vps and is NOT rolled back by this", "is left as it is too",
+		"To roll vaultwarden back to this snapshot as well, bring the apps home first (sudo hsctl apps move --to homeserver)"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("output lacks %q:\n%s", want, out.String())
 		}
@@ -31,8 +31,7 @@ func TestSayAway(t *testing.T) {
 	}
 	out.Reset()
 	s.sayAway("", true)
-	if !strings.Contains(out.String(), "was NOT rolled back") || !strings.Contains(out.String(), "--to homeserver --snapshot <id>") ||
-		strings.Contains(out.String(), "--latest") {
+	if !strings.Contains(out.String(), "was NOT rolled back") || strings.Contains(out.String(), "--snapshot") {
 		t.Errorf("output:\n%s", out.String())
 	}
 }

@@ -42,6 +42,7 @@ func TestValidID(t *testing.T) {
 		{"a/b", "a provider's name is"}, {"aws\n", "a provider's name is"},
 		// infra/state/<name> is taken.
 		{"dns", "is taken"}, {"netbird", "is taken"}, {"plugins", "is taken"}, {"ssh", "is taken"}, {"none", "is taken"},
+		{"servers", "is taken"}, // the app servers' states
 	} {
 		err := provider.ValidID(c.id)
 		if (c.want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), c.want)) {
@@ -113,6 +114,9 @@ func TestParse(t *testing.T) {
 		{name: "no address output", manifest: goodManifest, tf: without(`output "ipv4" { value = "" }`), want: []string{`main.tf declares no output "ipv4"`}},
 		{name: "no login output", manifest: goodManifest, tf: without(`output "ssh_user" { value = "" }`), want: []string{`main.tf declares no output "ssh_user"`}},
 		{name: "no name output", manifest: goodManifest, tf: without(`output "name" { value = "" }`), want: []string{`main.tf declares no output "name"`}},
+		{name: "app servers, with the role variable", manifest: with(`"app_servers":true`), tf: goodTF + "variable \"role\" {}\n"},
+		{name: "app servers without the role variable", manifest: with(`"app_servers":true`), tf: goodTF,
+			want: []string{`main.tf declares no variable "role", which "app_servers" needs`}},
 		{name: "no backend", manifest: goodManifest, tf: without(`  backend "local" {}`), want: []string{`main.tf needs an empty backend "local" {} block`}},
 		{name: "a remote backend", manifest: goodManifest, tf: strings.Replace(goodTF, `backend "local"`, `backend "s3"`, 1), want: []string{`needs an empty backend "local" {} block`}},
 		{name: "everything wrong at once", manifest: `{"keys":[{"env":"x","label":""}],"regions":[{"id":"a b"}]}`, tf: "# nothing",

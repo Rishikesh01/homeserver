@@ -86,13 +86,12 @@ func newApp(repo paths.Repo) *app {
 	}
 	// A VPS isn't deleted from under an app that was moved onto it.
 	a.access.ServerBusy = a.move.Busy
+	a.access.AppServersAt = a.move.MadeAt
 	// An app's VPN name follows it: remote access gives the server its front door and its place on
 	// the VPN, over the connection a move has to that server anyway.
 	a.move.Publish = a.access
 	a.access.Servers = func(place string) (access.AppServer, func(), error) { return a.move.Open(place) }
-	// A backup fetches the data of an app that runs elsewhere, so the snapshots keep holding it.
-	a.backup.Fetch = a.move.Pull
-	// And the data of a control plane that runs on a VPS.
+	// A backup fetches the data of a control plane that runs on a VPS.
 	a.backup.FetchControlPlane = a.access.FetchControlPlane
 	a.secrets.SSHKey = func() (string, string, error) { return access.Keys(repo).Private() }
 	a.access.Saved = func(snapshot string) (string, string, func(), error) {
@@ -106,6 +105,8 @@ func newApp(repo paths.Repo) *app {
 	away := func() map[string]string { return relocate.Away(repo) }
 	a.stack.Away, a.backup.Away, a.vpn.Away, a.updates.Away = away, away, away, away
 	a.secrets.Away = away
+	a.setup.Away = away
+	a.backup.AwaySince = func() time.Time { return relocate.AwaySince(repo) }
 	// Nor do the updates start the copy of the control plane kept here after it moved to a VPS.
 	a.updates.PlaneHere = func() bool { return a.store.Loaded().ControlPlane == config.OnHomeserver }
 	return a

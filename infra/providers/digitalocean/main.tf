@@ -1,8 +1,10 @@
-# The DigitalOcean provider for the control plane's VPS (see ../README.md for what a provider has
-# to offer): a Droplet with a reserved IP and a cloud firewall that opens only what devices need.
+# The DigitalOcean provider (see ../README.md for what a provider has to offer): a Droplet with a
+# reserved IP and a cloud firewall that opens only what is needed. It makes the control plane's VPS
+# (role control-plane), or a server hsctl moves apps to (role apps), which opens nothing to the
+# internet: its apps are reached over the VPN only.
 #
 # The box holds no tokens and no hsctl: hsctl on the homeserver creates it here, then copies the
-# control-plane bundle onto it over SSH.
+# control-plane bundle or the apps onto it over SSH.
 #
 # Auth: DIGITALOCEAN_TOKEN, a personal access token scoped to droplet, reserved_ip, firewall,
 # ssh_key and tag.
@@ -33,6 +35,17 @@ variable "name" {
   validation {
     condition     = can(regex("^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$", var.name))
     error_message = "The name may hold letters, digits, '.' and '-', up to 63 characters."
+  }
+}
+
+variable "role" {
+  description = "What the server is for: control-plane (NetBird's public listener, so 443/tcp and 3478/udp are open to everyone) or apps (a server hsctl moves apps to: only SSH from the homeserver is open)."
+  type        = string
+  default     = "control-plane"
+
+  validation {
+    condition     = contains(["control-plane", "apps"], var.role)
+    error_message = "role is control-plane or apps."
   }
 }
 
@@ -75,13 +88,33 @@ variable "ssh_from" {
   }
 }
 
+locals {
+  control_plane = var.role == "control-plane"
+  # An app server's tag is its own: deleting one server never takes the tag off another.
+  tag = local.control_plane ? "managed-by-hsctl" : "managed-by-hsctl-${var.name}"
+  # DigitalOcean takes a public key only once per account, and the control plane's server (or
+  # another app server) may hold hsctl's already: an app server gets the key from its first-boot
+  # script instead of a key record here.
+  first_boot = local.control_plane ? file("${path.module}/launch.sh") : join("\n", [
+    templatefile("${path.module}/apps-key.sh.tftpl", { ssh_public_key = var.ssh_public_key }),
+    file("${path.module}/launch.sh"),
+  ])
+}
+
 resource "digitalocean_tag" "hsctl" {
-  name = "managed-by-hsctl"
+  name = local.tag
 }
 
 resource "digitalocean_ssh_key" "hsctl" {
+  count      = local.control_plane ? 1 : 0
   name       = "${var.name}-hsctl"
   public_key = var.ssh_public_key
+}
+
+# The key record was a single resource before app servers: the control plane's state keeps it.
+moved {
+  from = digitalocean_ssh_key.hsctl
+  to   = digitalocean_ssh_key.hsctl[0]
 }
 
 resource "digitalocean_droplet" "control_plane" {
@@ -89,8 +122,8 @@ resource "digitalocean_droplet" "control_plane" {
   region    = var.region
   size      = var.plan
   image     = var.image
-  ssh_keys  = [digitalocean_ssh_key.hsctl.fingerprint]
-  user_data = file("${path.module}/launch.sh")
+  ssh_keys  = digitalocean_ssh_key.hsctl[*].fingerprint
+  user_data = local.first_boot
   tags      = [digitalocean_tag.hsctl.id]
   # IPv4 only: the public record is an A record, and nothing should listen where it isn't asked to.
   ipv6 = false
@@ -114,23 +147,22 @@ resource "digitalocean_reserved_ip_assignment" "control_plane" {
 }
 
 # The whole inbound firewall: anything not listed is closed. Never 8450: the admin listener is
-# reached over the VPN only.
+# reached over the VPN only. (The resources keep the names they had when the control plane was all
+# this made: renamed, Terraform would make an existing server anew.)
 resource "digitalocean_firewall" "control_plane" {
   name        = "${var.name}-firewall"
   droplet_ids = [digitalocean_droplet.control_plane.id]
 
-  # NetBird's public listener: device connections, relay over WebSocket, login pages.
-  inbound_rule {
-    protocol         = "tcp"
-    port_range       = "443"
-    source_addresses = ["0.0.0.0/0"]
-  }
-
-  # STUN, so devices learn their public address and can connect directly.
-  inbound_rule {
-    protocol         = "udp"
-    port_range       = "3478"
-    source_addresses = ["0.0.0.0/0"]
+  # The control plane only: NetBird's public listener (device connections, relay over WebSocket,
+  # login pages) on 443/tcp, and STUN on 3478/udp, so devices learn their public address and can
+  # connect directly. An app server answers over the VPN alone, which needs nothing open here.
+  dynamic "inbound_rule" {
+    for_each = local.control_plane ? { tcp = "443", udp = "3478" } : {}
+    content {
+      protocol         = inbound_rule.key
+      port_range       = inbound_rule.value
+      source_addresses = ["0.0.0.0/0"]
+    }
   }
 
   # SSH for hsctl, from the homeserver only. The break-glass way in when the homeserver is down is

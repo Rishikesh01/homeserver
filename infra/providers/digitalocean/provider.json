@@ -68,6 +68,7 @@
     }
   ],
   "default_plan": "s-1vcpu-2gb",
+  "app_servers": true,
   "live": {
     "regions": {
       "url": "https://api.digitalocean.com/v2/regions?per_page=200",

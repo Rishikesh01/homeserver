@@ -95,6 +95,7 @@ Guides: [Backups](backups.md), [Restore](restore.md).
 | `sudo hsctl backup check` | Check the real repository: `restic check`, and re-read a sample of the data |
 | `sudo hsctl backup forget` | Apply the retention policy and prune |
 | `sudo hsctl backup replicate` | Copy every snapshot to the off-site replica |
+| `sudo hsctl backup download [--to DIR] [--snapshot ID]...` | Copy the latest backup (or the snapshots you name) into a folder of your own, as a small encrypted repository |
 
 | Flag | On | Meaning |
 |---|---|---|
@@ -193,43 +194,51 @@ VPN mode is the part of remote access that serves the apps' names from Caddy.
 | `--vpn-range` | `vpn enable` | Where NetBird gives devices their addresses (default `100.64.0.0/10`) |
 | `--confirm` | `vpn join` | The name to type for a step that deletes or replaces something |
 
-## Moving an app to another server
+## Moving the apps to another server
 
-An app other than Pi-hole can run on a machine of your own, or on the control plane's VPS,
-and come back. The steps and what to expect: [Moving an app to another server](moving-apps.md).
+The apps, all but Pi-hole, can run together on a machine of your own, on a server hsctl makes
+for them at a VPS provider, or on the control plane's VPS, and come back. The steps and what
+to expect: [Moving the apps to another server](moving-apps.md).
 
 | Command | What it does |
 |---|---|
 | `hsctl server add NAME USER@HOST [--port N]` | Register a machine. Prints the key it has to accept and pins its SSH host key |
 | `hsctl server check NAME` | Log in and check it can run an app: Linux, Docker with compose, tar, free disk and memory |
-| `hsctl server list` | The registered machines and what is on each |
-| `hsctl server remove NAME` | Forget a machine. Refused while an app or an app's old copy is on it |
+| `hsctl server create NAME --provider P --region R` | Make a server for apps at a VPS provider, wait until it answers with Docker, pin its SSH host key and list it as a place to move apps to. Its firewall opens only SSH from this line. Run it again to tell the firewall this line's new address, or to change the plan. Needs the provider's keys |
+| `hsctl server list` | The registered machines, the servers hsctl made (and where), and what is on each |
+| `hsctl server remove NAME` | Forget a machine. Refused while the apps run on it, and for a server hsctl made: forgotten, it would keep running |
+| `hsctl server destroy NAME` | Delete a server hsctl made, at its provider, and forget it. Asks for its name. Refused while the apps run on it: bring them home first |
 | `hsctl infra token cloudflare-servers --file FILE` | Store the Cloudflare token the other servers get certificates with. Needed once, before the first move away |
-| `hsctl apps where` | Where each app runs, its VPN name and where that name leads |
-| `sudo hsctl apps move APP --to NAME` | Move an app to a registered machine, to `vps`, or back with `--to homeserver` |
-| `hsctl apps remove-old APP --confirm APP` | Delete the stopped copy the app left where it ran before |
+| `hsctl apps where` | Where the apps run, their VPN names and where each name leads |
+| `sudo hsctl apps move --to NAME` | Move the apps, all together, to a registered machine, to `vps`, or back with `--to homeserver`. With the apps there already, it finishes a move that was cut off |
 
 | Flag | On | Meaning |
 |---|---|---|
-| `--snapshot ID` | `apps move` | Restore this older snapshot instead of the app as it is now (ids: `hsctl backup list`). What changed since stays behind in the old copy |
-| `--latest` | `apps move` | From a server: restore the newest snapshot there is, without fetching what changed on the server since |
-| `--source-gone` | `apps move` | The server the app runs on can't be reached: nothing is stopped or fetched there and no old copy is kept. Needs `--snapshot` or `--latest` |
-| `--unreachable` | `apps remove-old` | If the server with the old copy can't be reached, forget the copy instead. Nothing is deleted on that machine |
-| `--confirm APP` | `apps move` | Only when the move replaces an old copy that holds data no backup has (after a move away from a server with `--snapshot` or `--latest`). The move says so and asks |
+| `--snapshot ID` | `apps move` | Only with `--source-gone`: the snapshot the apps come back as, when it isn't to be the newest (ids: `hsctl backup list`) |
+| `--source-gone` | `apps move` | With `--to homeserver`: the server the apps run on can't be reached any more. Nothing is stopped or backed up there, and the apps come back as the newest snapshot has them. Asks first |
+| `--confirm WORD` | `apps move` | The word a move asks for when it gives data up: the lost server's name with `--source-gone` |
+| `--provider`, `--region` | `server create` | The VPS provider (one whose manifest says `app_servers`: `hsctl infra providers`) and its region. Both may be left out when the server was made before |
+| `--plan` | `server create` | The server's size (default: the provider's own default) |
+| `--confirm` | `server create`, `server destroy` | The name to type: for `create`, when Terraform would make the server anew; for `destroy`, the server's name |
 
-- A move stops the app where it runs, backs it up, restores that snapshot at the new place
-  and starts it there. If any step fails, or you press Ctrl-C, the app is started again
-  where it was and what was made at the new place is removed.
+- The apps move together: every app that is switched on, but Pi-hole. A move stops them
+  where they run, backs them up once, restores that snapshot at the new place and starts them
+  there, then writes the move down. If any step before that fails, or you press Ctrl-C, the
+  apps are started again where they were and what was made at the new place is removed.
+- Once the move is written down, the same command again finishes whatever was cut off (the
+  names, the cleaning up) and moves nothing a second time.
 - `hsctl updates` doesn't check or update an app on another server.
 - After a move away the app is reached at its VPN name only, also while this server is off.
   Its port is published on the other machine's `127.0.0.1` too, for `ssh -L`. Nothing is
   opened to the internet.
-- The place the app left keeps its data, stopped, until `apps remove-old`.
+- Nothing of the apps is kept on a server they leave. On this server the data they left stays, unused, until they come back.
 - `vps` is a destination only while the control plane runs on a VPS that hsctl made. That
   VPS can't be deleted, and the control plane can't leave it, while an app is on it.
-- `hsctl backup run` fetches the data of an app on another server. If the server can't be
-  reached, the backup still saves the rest, ends with an error that names the app, and
-  prunes no old snapshot.
+- A server made with `server create` doesn't depend on where the control plane runs: it works
+  with NetBird Cloud as well. It costs what the provider charges until `server destroy`.
+- A move to another server needs the backups in S3 storage: that server backs the apps up
+  itself, every night, into the same repository. `hsctl backup run` on the homeserver leaves
+  them out, and says so when the server's backups stop arriving.
 
 ## Shell completion
 
@@ -244,7 +253,7 @@ page it belongs to.
 | Where | Commands |
 |---|---|
 | Command Center | `up`, `down --keep-proxy`, `down --volumes --keep-proxy`, `restart`, `status`, `updates`, `updates --apply all`, `images`, `setup --yes`, `setup --yes --force`, `get-ca`, `install`, the `backup` commands except `config` and `restore`, `controlplane status\|up\|down\|rollback`, `vpn status\|enable\|disable\|join`, `infra plan`, `secrets show`, `secrets rotate-vw-admin`, `apps where`, `server list` |
-| Apps page | `apps enable\|disable`, `apps move` (with `--snapshot`), `apps remove-old`, `server add\|check\|remove`, `infra token cloudflare-servers` |
+| Apps page | `apps enable\|disable`, `apps move` (with `--source-gone`), `server add\|check\|remove\|create\|destroy`, `infra token cloudflare-servers` |
 | Updates page | `updates --apply` |
 | Backups page | `backup config`, `backup restore --into-volumes` |
 | Remote access page | `controlplane setup\|move\|remove-old`, `infra token`, `infra provider add\|remove` |

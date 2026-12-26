@@ -62,6 +62,8 @@ type Service struct {
 	Ask       Asker
 	Docker    Docker
 	Priv      Privileged
+	// Away lists the apps that run on another server (app -> its name); nil for none.
+	Away func() map[string]string
 	// DashboardActive reports whether the dashboard runs as a service.
 	DashboardActive func() bool
 
@@ -141,6 +143,28 @@ func (s *Service) Run(o Options) error {
 	s.Store.Normalize(&c)
 	if err := config.Validate(c); err != nil {
 		return err
+	}
+	// The switch is about the copy on this box: an app switched off while it runs on another
+	// server would stay running there, and the next move would leave it behind. Asked of what the
+	// settings come to, not of what this run changed: setup.conf can be edited by hand.
+	if s.Away != nil {
+		away := s.Away()
+		for app, place := range away {
+			if c.IsDisabled(app) {
+				return fmt.Errorf("%s runs on %s, so it can't be switched off here (take it out of DISABLED_APPS in %s if it "+
+					"was put there) — bring the apps home first: sudo hsctl apps move --to homeserver", app, place, paths.SetupConf)
+			}
+		}
+		// The apps run in one place: one switched on while the others are away would run here, apart.
+		for _, app := range layout.Apps() {
+			if len(away) > 0 && layout.HomeOnly[app] == "" && !c.IsDisabled(app) && away[app] == "" {
+				for _, place := range away {
+					return fmt.Errorf("the apps run on %s, and %s would run here, apart from them (it was switched off when they "+
+						"went: keep it in DISABLED_APPS in %s). Bring the apps home first (sudo hsctl apps move --to homeserver), "+
+						"switch it on, and move them there again: it goes along", place, app, paths.SetupConf)
+				}
+			}
+		}
 	}
 	if !config.LocalIPv4(c.ServerIP) {
 		fmt.Fprintf(s.Err, "warning: %s isn't an address of this machine — the apps will only be "+
