@@ -42,7 +42,11 @@ func TestDownload(t *testing.T) {
 	if _, err := svc.Download(""); err == nil {
 		t.Error("a copy was made of a repository that isn't there")
 	}
-	data := t.TempDir()
+	// What is backed up stands for a volume of an app: this server's snapshots hold the apps.
+	data := filepath.Join(t.TempDir(), "vaultwarden_data")
+	if err := os.MkdirAll(data, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	take := func(body string, args ...string) {
 		t.Helper()
 		itest.WriteFile(t, data, "file.txt", body)
