@@ -82,6 +82,15 @@ type Backup interface {
 	Timer() backup.Timer
 	Snapshots() (string, error)
 	Stats() (string, error)
+	// Downloadable is the copy of the latest backup made for download; WriteDownload sends it.
+	Downloadable() (name, size string, ok bool)
+	WriteDownload(w io.Writer) error
+	// StorageKeys is what is stored of the S3 storage's keys, and SetStorageKeys stores them.
+	StorageKeys() backup.StorageKeys
+	SetStorageKeys(id, secret, region string) error
+	// Shared says why a server the apps move to couldn't back them up into the repository; nil
+	// when it can (the backups are in S3 storage).
+	Shared() error
 }
 
 // Restic says whether restic is there, and which.
@@ -142,22 +151,22 @@ type Access interface {
 	AddProvider(id string, files map[string][]byte, replace bool) (provider.Provider, error)
 	RemoveProvider(id string) error
 	RefreshProviders(maxAge time.Duration) error
+	// Providers are the VPS providers, with their regions and plans and whether their keys are in.
+	Providers() []access.ProviderStatus
 }
 
 // Mover is where the apps run and the machines they can be moved to, as the Apps page shows
 // them. Moving itself is done by hsctl, as a job.
 type Mover interface {
-	// Where lists every app with the place it runs and the place its old copy is kept.
+	// Where lists every app with the place it runs.
 	Where() []relocate.Placement
+	// Group are the apps that move, together; Place is where they run, and whether they all do.
+	Group() []string
+	Place() (place string, together bool)
 	// Servers are the machines apps can be moved to, with what is on each.
 	Servers() []relocate.ServerStatus
-	// VPSHost is the control plane's VPS while an app can be moved to it, else "".
+	// VPSHost is the control plane's VPS while the apps can be moved to it, else "".
 	VPSHost() string
-	// Snapshots are the snapshots a move can restore, oldest first.
-	Snapshots() ([]backup.Snapshot, error)
-	// OldCopy says what deleting an app's old copy removes and the word that confirms it; want
-	// is "" when the app has none.
-	OldCopy(app string) (want string, losses []string)
 }
 
 // Deps are the services the dashboard drives.
@@ -233,11 +242,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/apps", s.requireAuth(s.handleApps))
 	mux.HandleFunc("/admin/apps/toggle", s.requireAuth(s.handleAppsToggle))
 	mux.HandleFunc("/admin/apps/move", s.requireAuth(s.handleAppsMove))
-	mux.HandleFunc("/admin/apps/remove-old", s.requireAuth(s.handleAppsRemoveOld))
 	mux.HandleFunc("/admin/apps/token", s.requireAuth(s.handleAppsToken))
 	mux.HandleFunc("/admin/apps/server/add", s.requireAuth(s.handleServerAdd))
 	mux.HandleFunc("/admin/apps/server/check", s.requireAuth(s.handleServerCheck))
 	mux.HandleFunc("/admin/apps/server/remove", s.requireAuth(s.handleServerRemove))
+	mux.HandleFunc("/admin/apps/server/create", s.requireAuth(s.handleServerCreate))
+	mux.HandleFunc("/admin/apps/server/destroy", s.requireAuth(s.handleServerDestroy))
 	mux.HandleFunc("/admin/updates", s.requireAuth(s.handleUpdatesPage))
 	mux.HandleFunc("/admin/updates/check", s.requireAuth(s.handleUpdatesCheck))
 	mux.HandleFunc("/admin/updates/apply", s.requireAuth(s.handleUpdatesApply))
@@ -259,7 +269,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/remote/remove-old", s.requireAuth(s.handleRemoteRemoveOld))
 	mux.HandleFunc("/admin/backup", s.requireAuth(s.handleBackup))
 	mux.HandleFunc("/admin/backup/config", s.requireAuth(s.handleBackupConfig))
+	mux.HandleFunc("/admin/backup/download", s.requireAuth(s.handleBackupDownload))
 	mux.HandleFunc("/admin/backup/password", s.requireAuth(s.handleBackupPassword))
+	mux.HandleFunc("/admin/backup/storage", s.requireAuth(s.handleBackupStorage))
 	mux.HandleFunc("/admin/backup/restore", s.requireAuth(s.handleBackupRestore))
 	mux.HandleFunc("/admin/backup/restore/progress", s.requireAuth(s.handleBackupRestoreProgress))
 	return s.logRequests(mux)
@@ -895,24 +907,33 @@ func (s *Server) handleTerminalPage(w http.ResponseWriter, r *http.Request) {
 
 type backupData struct {
 	Repo, Retention, Snapshots string
-	Flash                      flash
-	Replica                    string // off-site replica repo, "" if unset
-	ResticOK                   bool
-	ResticVersion              string
-	GuardPath                  string // REQUIRE_MOUNT path, "" if unset
-	GuardOK                    bool   // is that path a real mount right now
-	Stats                      string // restic repo stats, "" if unavailable
-	Busy, JobID                string
-	KeepDaily, KeepWeekly      string // the retention form's fields ("" = not set)
-	KeepMonthly, KeepRest      string
-	RetentionErr               string // the saved policy is invalid (nothing gets pruned)
-	Notify                     string // failure-notification URL, "" if unset
-	Last                       backup.Freshness
-	Timer                      backup.Timer
-	SystemDisk                 string // the repo is on the same disk as this (no real protection)
-	ReplicaAge                 string // when the off-site replica last got a copy, "" if never
-	HasPassword                bool   // .restic-password exists
-	GuardWarn                  string // the repo isn't on the guarded disk
+	// Download is the copy of the latest backup that can be saved from here, "" when none was
+	// made yet; DownloadSize how big it is.
+	Download, DownloadSize string
+	Flash                  flash
+	Replica                string // off-site replica repo, "" if unset
+	ResticOK               bool
+	ResticVersion          string
+	GuardPath              string // REQUIRE_MOUNT path, "" if unset
+	GuardOK                bool   // is that path a real mount right now
+	Stats                  string // restic repo stats, "" if unavailable
+	Busy, JobID            string
+	KeepDaily, KeepWeekly  string // the retention form's fields ("" = not set)
+	KeepMonthly, KeepRest  string
+	RetentionErr           string // the saved policy is invalid (nothing gets pruned)
+	Notify                 string // failure-notification URL, "" if unset
+	Last                   backup.Freshness
+	Timer                  backup.Timer
+	SystemDisk             string // the repo is on the same disk as this (no real protection)
+	ReplicaAge             string // when the off-site replica last got a copy, "" if never
+	HasPassword            bool   // .restic-password exists
+	GuardWarn              string // the repo isn't on the guarded disk
+	// S3: the backups or their replica are in S3 storage. Keys is what is stored of its keys.
+	S3   bool
+	Keys backup.StorageKeys
+	// AwayOn is the server the apps run on, "" when they are here: it backs them up itself, with
+	// a copy of the repository's address and the storage's keys.
+	AwayOn string
 }
 
 func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
@@ -920,7 +941,8 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 	d := backupData{Repo: cfg.Repo, Retention: cfg.Retention, Replica: cfg.ReplicaRepo,
 		ResticOK: s.Restic.Installed(), Flash: takeFlash(w, r), GuardPath: cfg.RequireMount,
 		Notify: cfg.NotifyURL, Last: s.Backup.Freshness(), Timer: s.Backup.Timer(),
-		ReplicaAge: s.Backup.ReplicaAge(), HasPassword: fsutil.Exists(s.Repo.Path(paths.ResticPassword))}
+		ReplicaAge: s.Backup.ReplicaAge(), HasPassword: fsutil.Exists(s.Repo.Path(paths.ResticPassword)),
+		S3: backup.IsS3(cfg.Repo) || backup.IsS3(cfg.ReplicaRepo), Keys: s.Backup.StorageKeys(), AwayOn: s.awayOn()}
 	if cfg.RequireMount != "" {
 		d.GuardOK = s.Backup.RequireMount(cfg) == nil // is the backup disk actually mounted now?
 	}
@@ -928,6 +950,7 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 		d.ResticVersion = v
 	}
 	d.Busy, d.JobID = s.busyNote()
+	d.Download, d.DownloadSize, _ = s.Backup.Downloadable()
 	if _, err := backup.ParseRetention(cfg.Retention); err != nil {
 		d.RetentionErr = err.Error()
 	}
@@ -987,9 +1010,11 @@ func (s *Server) handleBackupConfig(w http.ResponseWriter, r *http.Request) {
 		guardEdited = v != cfg.RequireMount
 		cfg.RequireMount = v
 	}
+	moved := false
 	if v := strings.TrimSpace(r.FormValue("repo")); v != "" && v != cfg.Repo {
 		old := cfg.Repo
 		cfg.Repo = v
+		moved = true
 		if !guardEdited {
 			if g, changed := backup.FollowGuard(cfg.RequireMount, old, v); changed {
 				cfg.RequireMount = g
@@ -1022,10 +1047,80 @@ func (s *Server) handleBackupConfig(w http.ResponseWriter, r *http.Request) {
 	if w := backup.GuardMismatch(cfg); w != "" {
 		msg += " Warning: " + w + "."
 	}
+	if moved {
+		// What a new destination still needs before a backup goes there, said in the order it is done.
+		if backup.IsS3(cfg.Repo) && !s.Backup.StorageKeys().Stored() {
+			msg += " Next: store the storage's keys under S3 storage keys, then click Initialize repo and Back up now."
+		} else {
+			msg += " Next: click Initialize repo if nothing was backed up there before, then Back up now."
+		}
+		if at := s.awayOn(); at != "" {
+			msg += " The apps run on " + at + ", which still backs them up into the old destination: once the new one is initialized, " +
+				"move the apps to " + at + " again on the Apps page (it moves nothing, and gives that server the new destination)."
+		}
+	}
 	if err := s.Backup.SaveSettings(cfg); err != nil {
 		msg, isErr = "Save failed: "+err.Error(), true
 	}
 	redirectFlash(w, r, "/admin/backup", msg, isErr)
+}
+
+// awayOn is the server the apps run on, "" while they run here.
+func (s *Server) awayOn() string {
+	if at, _ := s.Move.Place(); at != relocate.Home {
+		return at
+	}
+	return ""
+}
+
+// handleBackupStorage stores the keys of the S3 storage the backups are kept in. Neither the page
+// nor the log shows the secret again. It takes the operation lock: a backup or a move running at
+// the same time reads the same file.
+func (s *Server) handleBackupStorage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Redirect(w, r, "/admin/backup", http.StatusSeeOther)
+		return
+	}
+	lock, err := s.Lock.Acquire("dashboard: S3 storage keys", 0)
+	if err != nil {
+		redirectFlash(w, r, "/admin/backup#storage", "Not saved — "+err.Error(), true)
+		return
+	}
+	defer lock.Release()
+	if err := s.Backup.SetStorageKeys(r.FormValue("key_id"), r.FormValue("secret"), r.FormValue("region")); err != nil {
+		s.Log.Warn("S3 storage keys not stored", "err", err, "from", remoteIP(r))
+		redirectFlash(w, r, "/admin/backup#storage", "Not saved — "+err.Error(), true)
+		return
+	}
+	s.Log.Info("S3 storage keys stored", "from", remoteIP(r))
+	msg := "Saved the S3 storage keys. The secret isn't shown again."
+	if at := s.awayOn(); at != "" {
+		msg += " The apps run on " + at + ", which backs them up with the keys it was given: move the apps to " + at +
+			" again on the Apps page (it moves nothing, and gives that server the new keys)."
+	}
+	redirectFlash(w, r, "/admin/backup#storage", msg, false)
+}
+
+// handleBackupDownload sends the copy of the latest backup that "Prepare download" made, as one
+// tar file. It is an encrypted restic repository: without the backup password it is of no use to
+// whoever gets hold of it.
+func (s *Server) handleBackupDownload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "GET only", http.StatusMethodNotAllowed)
+		return
+	}
+	name, _, ok := s.Backup.Downloadable()
+	if !ok {
+		http.Error(w, "No copy of the latest backup was made yet: click Prepare download on the Backups page first.", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-tar")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`.tar"`)
+	if err := s.Backup.WriteDownload(w); err != nil {
+		// The headers are out: all that can be done is to cut the file short, so that it isn't
+		// taken for a whole one.
+		panic(http.ErrAbortHandler)
+	}
 }
 
 // handleBackupPassword sets or changes the backup password (see setResticPassword): it puts back a

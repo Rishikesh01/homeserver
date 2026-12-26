@@ -3,7 +3,6 @@
 package web_test
 
 import (
-	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -11,9 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
-	"github.com/Rishikesh01/homeserver/hsctl/internal/backup"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/config"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/envfile"
 	"github.com/Rishikesh01/homeserver/hsctl/internal/itest"
@@ -25,43 +22,38 @@ import (
 
 // fakeMover is where the apps run, as a test says it.
 type fakeMover struct {
-	apps    map[string]relocate.Placement // the apps that were moved; the rest run at home
+	on      string // where the apps run; "" is this server
+	apart   bool   // not all of them are there
 	servers []relocate.ServerStatus
 	vps     string
-	snaps   []backup.Snapshot
-	snapErr error
-	asked   int // how often the snapshots were listed
 }
+
+// The apps that move in the tests' checkout: the ones that are switched on, but Pi-hole.
+var movers = []string{"vaultwarden", "it-tools", "imagetools"}
 
 func (f *fakeMover) Where() []relocate.Placement {
 	var out []relocate.Placement
 	for _, app := range layout.Apps() {
-		p := f.apps[app]
-		p.App = app
-		if p.On == "" {
-			p.On = relocate.Home
+		p := relocate.Placement{App: app, On: relocate.Home}
+		if f.on != "" && slices.Contains(movers, app) && !(f.apart && app == "imagetools") {
+			p.On = f.on
 		}
 		out = append(out, p)
 	}
 	return out
 }
 
+func (f *fakeMover) Group() []string { return movers }
+
+func (f *fakeMover) Place() (string, bool) {
+	if f.on == "" {
+		return relocate.Home, true
+	}
+	return f.on, !f.apart
+}
+
 func (f *fakeMover) Servers() []relocate.ServerStatus { return f.servers }
 func (f *fakeMover) VPSHost() string                  { return f.vps }
-
-func (f *fakeMover) Snapshots() ([]backup.Snapshot, error) {
-	f.asked++
-	return f.snaps, f.snapErr
-}
-
-// OldCopy asks for a word that isn't the app's name, so the page can only have it from here.
-func (f *fakeMover) OldCopy(app string) (string, []string) {
-	p := f.apps[app]
-	if p.Previous == "" {
-		return "", nil
-	}
-	return "bin-" + app, []string{"Delete the stopped copy of " + app + " on " + p.Previous}
-}
 
 // fakeJobs records the jobs the dashboard starts instead of running them.
 type fakeJobs struct {
@@ -120,11 +112,28 @@ func serversTokenStored(t *testing.T, repo paths.Repo, stored bool) {
 	itest.WriteFile(t, repo.Root, "infra/.env", "CF_SERVERS_API_TOKEN='"+v+"'\n")
 }
 
+// The keys of S3 storage as a provider makes them; the tests' own, never real ones.
+const (
+	s3KeyID  = "AKIAITESTKEY00000001"
+	s3Secret = "itestS3SecretKey0123456789abcdefghijklmn"
+)
+
+// s3Backups keeps the backups in S3 storage with its keys stored, where a server the apps move to
+// reaches them too, or on this server's own disk.
+func s3Backups(t *testing.T, repo paths.Repo, on bool) {
+	t.Helper()
+	if !on {
+		itest.WriteFile(t, repo.Root, paths.BackupConf, "RESTIC_REPO="+repo.Path("backups", "restic")+"\n")
+		itest.WriteFile(t, repo.Root, paths.BackupEnv, "")
+		return
+	}
+	itest.WriteFile(t, repo.Root, paths.BackupConf, "RESTIC_REPO=s3:https://s3.example.org/bucket/homeserver\n")
+	itest.WriteFile(t, repo.Root, paths.BackupEnv, "AWS_ACCESS_KEY_ID="+s3KeyID+"\nAWS_SECRET_ACCESS_KEY="+s3Secret+"\n")
+}
+
 var (
 	movePanel   = regexp.MustCompile(`(?s)<details class="panel" id="move">.*?\n</details>\n`)
 	moveForm    = regexp.MustCompile(`(?s)<form method="post" action="/admin/apps/move".*?</form>`)
-	oldPanel    = regexp.MustCompile(`(?s)<section class="panel warn" id="old">.*?</section>`)
-	appOption   = regexp.MustCompile(`<option value="([a-z-]+)" data-to="([a-z0-9 -]*)">([^<]*)</option>`)
 	plainOption = regexp.MustCompile(`<option value="([a-z0-9-]*)">([^<]*)</option>`)
 	selectOf    = func(id string) *regexp.Regexp {
 		return regexp.MustCompile(`(?s)<select class="in" id="` + id + `".*?</select>`)
@@ -148,100 +157,78 @@ func TestAppsMovePage(t *testing.T) {
 
 	var (
 		nas     = server("nas", "ops", "nas.example.net", 0)
-		moved   = "2026-12-01T10:00:00Z"
-		older   = backup.Snapshot{ID: strings.Repeat("a1", 32), Short: "a1a1a1a1", Time: time.Date(2026, 11, 30, 3, 0, 0, 0, time.UTC)}
-		newer   = backup.Snapshot{ID: strings.Repeat("b2", 32), Short: "b2b2b2b2", Time: time.Date(2026, 12, 1, 3, 0, 0, 0, time.UTC)}
+		busy    = server("nas", "ops", "nas.example.net", 2222, "vaultwarden runs there", "it-tools runs there", "imagetools runs there")
 		noRem   = "Remote access isn't set up"
 		noToken = "need a Cloudflare token of their own"
 		noSrv   = "There's no machine to move an app to yet"
+		noS3    = "the backups have to be in S3 storage"
+		finish  = ": finish a move that was cut off"
 	)
 	for _, c := range []struct {
 		name          string
 		remote, token bool
+		local         bool // the backups are on this server's own disk, not in S3 storage
 		mover         fakeMover
 
-		wantApps   []string // the apps that can be moved, as "app>the places it can go to"; none: no form
-		wantPlaces []string // the destinations offered, as "id=label"
-		wantSnaps  []string // the snapshot choices' values, in order
+		wantPlaces []string // the destinations offered, as "id=label"; none: no form
 		want, not  []string // what the page says, and doesn't
 		rows       map[string][]string
-		old        []string // what the old copies' panel says; none: there is no such panel
 		servers    map[string][]string
 	}{
 		{name: "nothing moved, nothing set up",
-			want: []string{noRem, noToken, noSrv, `<span class="tag bad">missing</span>`, `href="/admin/remote"`, "Add a machine", "Move an app to another server"},
-			not:  []string{"Runs on", "Its old copy is kept", "<table>", "No app can be moved"},
-			rows: map[string][]string{"Passwords": {`data-body="app=vaultwarden&amp;action=disable"`}}},
-		{name: "remote access on, the token missing, no machine", remote: true,
-			want: []string{noToken, noSrv, `<span class="tag bad">missing</span>`}, not: []string{noRem}},
-		{name: "the token stored, no machine", remote: true, token: true,
-			want: []string{noSrv, `<span class="tag ok">stored</span>`}, not: []string{noRem, noToken}},
+			// Home is offered all the same: it finishes a move home that was cut off.
+			wantPlaces: []string{"homeserver=This server — where they are" + finish},
+			want:       []string{noRem, noToken, noSrv, `<span class="tag bad">missing</span>`, `href="/admin/remote"`, "Add a machine", "Move the apps to another server", "They run on <b>this server</b>: Passwords, "},
+			not:        []string{"Runs on", "old copy", "<table>", "No app can be moved", "is gone for good"},
+			rows:       map[string][]string{"Passwords": {`data-body="app=vaultwarden&amp;action=disable"`}}},
 		{name: "a machine, remote access off", token: true, mover: fakeMover{servers: []relocate.ServerStatus{nas}},
-			want: []string{noRem}, not: []string{noToken, noSrv},
+			wantPlaces: []string{"homeserver=This server — where they are" + finish},
+			want:       []string{noRem}, not: []string{noToken, noSrv},
 			servers: map[string][]string{"nas": {"<code>ops@nas.example.net</code>", "nothing", "Check", "Remove"}}},
 		{name: "a machine, the token missing", remote: true, mover: fakeMover{servers: []relocate.ServerStatus{nas}},
-			want: []string{noToken}, not: []string{noRem, noSrv}},
-		{name: "a machine, nothing moved", remote: true, token: true,
-			mover:    fakeMover{servers: []relocate.ServerStatus{nas}, snaps: []backup.Snapshot{older, newer}},
-			wantApps: []string{"vaultwarden>nas", "it-tools>nas", "imagetools>nas"}, wantPlaces: []string{"nas=nas (nas.example.net)"},
-			wantSnaps: []string{"", newer.ID, older.ID},
-			want:      []string{"A fresh backup taken now", "(b2b2b2b2)", "(a1a1a1a1)", "Passwords (on this server)"},
-			not:       []string{noRem, noToken, noSrv, "Runs on", "Its old copy is kept"}},
-		{name: "the control plane's VPS and no machine", remote: true, token: true, mover: fakeMover{vps: "203.0.113.7"},
-			wantApps: []string{"vaultwarden>vps", "it-tools>vps", "imagetools>vps"}, wantPlaces: []string{"vps=The control plane's VPS (203.0.113.7)"},
-			wantSnaps: []string{""}, not: []string{noSrv},
-			servers: map[string][]string{"vps": {"<code>203.0.113.7</code>", "Check", "!Remove"}}},
-		{name: "the snapshots can't be listed", remote: true, token: true,
-			mover:    fakeMover{servers: []relocate.ServerStatus{nas}, snapErr: errors.New("the backup disk isn't mounted at /mnt/backup\nmount it")},
-			wantApps: []string{"vaultwarden>nas", "it-tools>nas", "imagetools>nas"}, wantPlaces: []string{"nas=nas (nas.example.net)"},
-			wantSnaps: []string{""}, want: []string{"The older snapshots can't be listed: the backup disk isn&#39;t mounted at /mnt/backup"}, not: []string{"mount it"}},
-		{name: "an app away on a machine", remote: true, token: true,
-			mover: fakeMover{apps: map[string]relocate.Placement{"vaultwarden": {On: "nas", Previous: "homeserver", MovedAt: moved}},
-				servers: []relocate.ServerStatus{server("nas", "ops", "nas.example.net", 2222, "vaultwarden runs there")}, vps: "203.0.113.7"},
-			// While its old copy is at home, the only way for it is back.
-			wantApps:   []string{"vaultwarden>homeserver", "it-tools>nas vps", "imagetools>nas vps"},
-			wantPlaces: []string{"homeserver=This server", "nas=nas (nas.example.net)", "vps=The control plane's VPS (203.0.113.7)"}, wantSnaps: []string{""},
-			want: []string{"Passwords (on nas)"},
+			wantPlaces: []string{"homeserver=This server — where they are" + finish},
+			want:       []string{noToken}, not: []string{noRem, noSrv}},
+		{name: "a machine and the VPS, the apps at home", remote: true, token: true,
+			mover:      fakeMover{servers: []relocate.ServerStatus{nas}, vps: "203.0.113.7"},
+			wantPlaces: []string{"nas=nas (nas.example.net)", "vps=The control plane's VPS (203.0.113.7)", "homeserver=This server — where they are" + finish},
+			want:       []string{"They run on <b>this server</b>", `<span class="tag ok">stored</span>`},
+			not:        []string{noRem, noToken, noSrv, noS3, "Runs on", "is gone for good", "Not all of them"},
+			servers:    map[string][]string{"vps": {"<code>203.0.113.7</code>", "Check", "!Remove"}}},
+		{name: "everything but the backups in S3 storage", remote: true, token: true, local: true,
+			mover: fakeMover{servers: []relocate.ServerStatus{nas}, vps: "203.0.113.7"},
+			// No server could back the apps up: none is offered.
+			wantPlaces: []string{"homeserver=This server — where they are" + finish},
+			want:       []string{noS3, `href="/admin/backup"`}, not: []string{noRem, noToken, noSrv, "brought back as a lost server"}},
+		{name: "the apps away, the backups moved out of S3 storage since", remote: true, token: true, local: true,
+			mover:      fakeMover{on: "nas", servers: []relocate.ServerStatus{busy}},
+			wantPlaces: []string{"homeserver=This server", "nas=nas (nas.example.net) — where they are" + finish + ", or set its backup up again"},
+			want:       []string{noS3, "brought back as a lost server"}},
+		{name: "the apps away on a machine", remote: true, token: true,
+			mover: fakeMover{on: "nas", servers: []relocate.ServerStatus{busy}, vps: "203.0.113.7"},
+			// From a machine the only way is home; another machine comes after that.
+			wantPlaces: []string{"homeserver=This server", "nas=nas (nas.example.net) — where they are" + finish + ", or set its backup up again"},
+			want:       []string{"They run on <b>nas</b>: Passwords, ", "<b>nas is gone for good</b>"},
+			not:        []string{"Not all of them"},
 			rows: map[string][]string{
 				"Passwords": {`<span class="tag">on nas</span>`, "Runs on <b>nas</b>", `<a href="https://vault.home.example.com">https://vault.home.example.com</a>`,
-					"It can't be switched here while it is there", "Its old copy is kept on this server", "disabled", "!data-post", "!running", "!stopped"},
-				"Utilities": {`data-body="app=it-tools&amp;action=disable"`, "!Runs on", "!old copy"}},
-			old:     []string{"Passwords: kept on this server since 1 Dec 2026, ", "Delete the stopped copy of vaultwarden on homeserver.", "Type <code>bin-vaultwarden</code> to confirm", `name="app" value="vaultwarden"`, "Delete the old copy"},
+					"It can't be switched here while it is there", "disabled", "!data-post", "!running", "!stopped"},
+				"Utilities": {"Runs on <b>nas</b>"}},
 			servers: map[string][]string{"nas": {"<code>ops@nas.example.net:2222</code>", "vaultwarden runs there", "Check", "Remove"}}},
-		{name: "an app away, remote access switched off since", token: true,
-			mover: fakeMover{apps: map[string]relocate.Placement{"vaultwarden": {On: "nas", Previous: "homeserver", MovedAt: moved}},
-				servers: []relocate.ServerStatus{nas}},
-			wantApps: []string{"vaultwarden>homeserver"}, wantPlaces: []string{"homeserver=This server"}, wantSnaps: []string{""},
-			want: []string{noRem},
-			rows: map[string][]string{"Passwords": {"Runs on <b>nas</b>.", "!href"}},
-			old:  []string{"kept on this server"}},
-		{name: "an app on the VPS, its old copy deleted", remote: true, token: true,
-			mover: fakeMover{apps: map[string]relocate.Placement{"it-tools": {On: "vps", MovedAt: moved}},
-				servers: []relocate.ServerStatus{nas, server("vps", "admin", "203.0.113.7", 0, "it-tools runs there")}, vps: "203.0.113.7"},
-			wantApps:   []string{"vaultwarden>nas vps", "it-tools>homeserver nas", "imagetools>nas vps"},
-			wantPlaces: []string{"homeserver=This server", "nas=nas (nas.example.net)", "vps=The control plane's VPS (203.0.113.7)"}, wantSnaps: []string{""},
-			rows: map[string][]string{"Utilities": {"Runs on <b>vps</b>", `<a href="https://tools.home.example.com">`, "disabled", "!old copy"},
-				"Passwords": {`data-body="app=vaultwarden&amp;action=disable"`}},
-			servers: map[string][]string{"vps": {"<code>admin@203.0.113.7</code>", "it-tools runs there", "Check", "!Remove"}, "nas": {"Remove"}}},
-		{name: "an app back home, its old copy on a machine", remote: true, token: true,
-			mover: fakeMover{apps: map[string]relocate.Placement{"vaultwarden": {On: "homeserver", Previous: "nas", MovedAt: moved}},
-				servers: []relocate.ServerStatus{server("nas", "ops", "nas.example.net", 0, "the old copy of vaultwarden is kept there")}, vps: "203.0.113.7"},
-			wantApps:   []string{"vaultwarden>nas", "it-tools>nas vps", "imagetools>nas vps"},
-			wantPlaces: []string{"nas=nas (nas.example.net)", "vps=The control plane's VPS (203.0.113.7)"}, wantSnaps: []string{""},
-			rows:    map[string][]string{"Passwords": {"Its old copy is kept on nas", `data-body="app=vaultwarden&amp;action=disable"`, "!Runs on", "!disabled"}},
-			old:     []string{"Passwords: kept on nas since 1 Dec 2026, ", "Type <code>bin-vaultwarden</code> to confirm"},
-			servers: map[string][]string{"nas": {"the old copy of vaultwarden is kept there"}}},
-		{name: "old copies at home and on a machine", remote: true, token: true,
-			mover: fakeMover{apps: map[string]relocate.Placement{"vaultwarden": {On: "nas", Previous: "homeserver", MovedAt: moved},
-				"it-tools": {On: "homeserver", Previous: "nas", MovedAt: "long ago"}}, servers: []relocate.ServerStatus{nas}},
-			wantApps: []string{"vaultwarden>homeserver", "it-tools>nas", "imagetools>nas"}, wantPlaces: []string{"homeserver=This server", "nas=nas (nas.example.net)"},
-			wantSnaps: []string{""},
-			old: []string{"Passwords: kept on this server since 1 Dec 2026, ", "Utilities: kept on nas since long ago", "Type <code>bin-vaultwarden</code>", "Type <code>bin-it-tools</code>",
-				`name="app" value="it-tools"`}},
+		{name: "the apps away, remote access switched off since", token: true,
+			mover:      fakeMover{on: "nas", servers: []relocate.ServerStatus{busy}},
+			wantPlaces: []string{"homeserver=This server", "nas=nas (nas.example.net) — where they are" + finish + ", or set its backup up again"},
+			want:       []string{noRem},
+			rows:       map[string][]string{"Passwords": {"Runs on <b>nas</b>.", "!href"}}},
+		{name: "not all of them in one place", remote: true, token: true,
+			mover:      fakeMover{on: "nas", apart: true, servers: []relocate.ServerStatus{busy}},
+			wantPlaces: []string{"homeserver=This server", "nas=nas (nas.example.net) — where they are" + finish + ", or set its backup up again"},
+			want:       []string{"Not all of them are in the same place: moving brings them together."},
+			rows:       map[string][]string{"Image tool": {"!Runs on"}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			remoteAccess(t, repo, c.remote)
 			serversTokenStored(t, repo, c.token)
+			s3Backups(t, repo, !c.local)
 			mover := c.mover
 			d.s.Move = &mover
 			resp, page := d.get("/admin/apps")
@@ -250,7 +237,7 @@ func TestAppsMovePage(t *testing.T) {
 			}
 			panel := movePanel.FindString(page)
 			if panel == "" {
-				t.Fatalf("no collapsed panel to move an app:\n%s", page)
+				t.Fatalf("no collapsed panel to move the apps:\n%s", page)
 			}
 			for _, w := range c.want {
 				if !strings.Contains(page, w) {
@@ -267,34 +254,21 @@ func TestAppsMovePage(t *testing.T) {
 			}
 
 			form := moveForm.FindString(panel)
-			if (form != "") != (len(c.wantApps) > 0) {
-				t.Fatalf("a form to move an app: %v, want %v", form != "", len(c.wantApps) > 0)
+			if (form != "") != (len(c.wantPlaces) > 0) {
+				t.Fatalf("a form to move the apps: %v, want %v", form != "", len(c.wantPlaces) > 0)
 			}
-			var apps, places, snaps []string
-			for _, m := range appOption.FindAllStringSubmatch(selectOf("mvapp").FindString(form), -1) {
-				apps = append(apps, m[1]+">"+m[2])
-			}
+			var places []string
 			for _, m := range plainOption.FindAllStringSubmatch(selectOf("mvto").FindString(form), -1) {
-				places = append(places, m[1]+"="+m[2])
-			}
-			for _, m := range plainOption.FindAllStringSubmatch(selectOf("mvsnap").FindString(form), -1) {
-				snaps = append(snaps, m[1])
-			}
-			for i := range places {
-				places[i] = strings.ReplaceAll(places[i], "&#39;", "'")
-			}
-			if !slices.Equal(apps, c.wantApps) {
-				t.Errorf("the apps that can be moved = %q\nwant %q", apps, c.wantApps)
+				places = append(places, strings.ReplaceAll(m[1]+"="+m[2], "&#39;", "'"))
 			}
 			if !slices.Equal(places, c.wantPlaces) {
 				t.Errorf("the places to move to = %q\nwant %q", places, c.wantPlaces)
 			}
-			if !slices.Equal(snaps, c.wantSnaps) {
-				t.Errorf("the snapshots to choose from = %q\nwant %q", snaps, c.wantSnaps)
-			}
-			// The snapshots are only asked for when there is a move to choose one for.
-			if want := min(len(c.wantApps), 1); mover.asked != want {
-				t.Errorf("the snapshots were listed %d times, want %d", mover.asked, want)
+			// The apps move together: there is nothing to tick, and no snapshot to choose.
+			for _, gone := range []string{`name="app"`, `name="snapshot"`, "remove-old"} {
+				if strings.Contains(page, gone) {
+					t.Errorf("the page still has %s", gone)
+				}
 			}
 
 			check := func(what, in string, wants []string) {
@@ -319,19 +293,6 @@ func TestAppsMovePage(t *testing.T) {
 			for name, wants := range c.servers {
 				check("server row for "+name, serverRowOf(name).FindString(panel), wants)
 			}
-			old := oldPanel.FindString(page)
-			if (old != "") != (len(c.old) > 0) {
-				t.Fatalf("a panel for the old copies: %v, want %v", old != "", len(c.old) > 0)
-			}
-			if old != "" {
-				check("the old copies' panel", old, c.old)
-			}
-			// Pi-hole and the apps that are switched off are never offered.
-			for _, app := range []string{"pihole", "nextcloud", "stirling"} {
-				if strings.Contains(form, `value="`+app+`"`) {
-					t.Errorf("%s is offered for a move", app)
-				}
-			}
 		})
 	}
 }
@@ -345,57 +306,33 @@ func TestAppsMoveForms(t *testing.T) {
 	d.login()
 	remoteAccess(t, repo, true)
 	serversTokenStored(t, repo, true)
+	s3Backups(t, repo, true)
 	jr := &fakeJobs{}
 	d.s.Jobs = jr
-	// vaultwarden is away with its old copy at home, it-tools is back with its old copy on nas,
-	// imagetools never moved.
-	d.s.Move = &fakeMover{vps: "203.0.113.7", servers: []relocate.ServerStatus{server("nas", "ops", "nas.example.net", 0), server("box2", "ops", "10.0.0.9", 0)},
-		apps: map[string]relocate.Placement{"vaultwarden": {On: "nas", Previous: "homeserver"}, "it-tools": {On: "homeserver", Previous: "nas"}}}
-	snap := strings.Repeat("a1", 32)
+	// The apps are at home; two machines and the control plane's VPS can take them.
+	d.s.Move = &fakeMover{vps: "203.0.113.7", servers: []relocate.ServerStatus{server("nas", "ops", "nas.example.net", 0), server("box2", "ops", "10.0.0.9", 0)}}
 
 	t.Run("refused", func(t *testing.T) {
-		const move, old, add, check, remove = "/admin/apps/move", "/admin/apps/remove-old", "/admin/apps/server/add", "/admin/apps/server/check", "/admin/apps/server/remove"
+		const move, add, check, remove = "/admin/apps/move", "/admin/apps/server/add", "/admin/apps/server/check", "/admin/apps/server/remove"
 		for _, c := range []struct {
 			name, path string
 			form       url.Values
 			want       int
 			say        string
 		}{
-			{"move: no app", move, url.Values{"to": {"nas"}}, 400, "Choose the app"},
-			{"move: not an app", move, url.Values{"app": {"../../etc"}, "to": {"nas"}}, 400, "Choose the app"},
-			{"move: the proxy", move, url.Values{"app": {"caddy"}, "to": {"nas"}}, 400, "Choose the app"},
-			{"move: an app and a flag", move, url.Values{"app": {"imagetools --source-gone"}, "to": {"nas"}}, 400, "Choose the app"},
-			{"move: an app with a space after it", move, url.Values{"app": {"imagetools "}, "to": {"nas"}}, 400, "Choose the app"},
-			{"move: Pi-hole", move, url.Values{"app": {"pihole"}, "to": {"nas"}}, 400, "pihole can't be moved: it answers the home network's DNS"},
-			{"move: nowhere", move, url.Values{"app": {"imagetools"}}, 400, "Choose where to move it"},
-			{"move: a place that is a flag", move, url.Values{"app": {"imagetools"}, "to": {"--source-gone"}}, 400, "Choose where to move it"},
-			{"move: a place of two words", move, url.Values{"app": {"imagetools"}, "to": {"nas --latest"}}, 400, "Choose where to move it"},
-			{"move: a place with a command", move, url.Values{"app": {"imagetools"}, "to": {"nas;reboot"}}, 400, "Choose where to move it"},
-			{"move: a place with a substitution", move, url.Values{"app": {"imagetools"}, "to": {"$(id)"}}, 400, "Choose where to move it"},
-			{"move: a place that is a path", move, url.Values{"app": {"imagetools"}, "to": {"../nas"}}, 400, "Choose where to move it"},
-			{"move: a place in capitals", move, url.Values{"app": {"imagetools"}, "to": {"NAS"}}, 400, "Choose where to move it"},
-			{"move: a place with a line break", move, url.Values{"app": {"imagetools"}, "to": {"nas\n--latest"}}, 400, "Choose where to move it"},
-			{"move: a machine that isn't registered", move, url.Values{"app": {"imagetools"}, "to": {"attic"}}, 400, "imagetools can't be moved to attic"},
-			{"move: to where it runs", move, url.Values{"app": {"imagetools"}, "to": {"homeserver"}}, 400, "imagetools can't be moved to this server"},
-			{"move: an app that is switched off", move, url.Values{"app": {"stirling"}, "to": {"nas"}}, 400, "stirling can't be moved to nas"},
-			{"move: past the old copy that is kept", move, url.Values{"app": {"vaultwarden"}, "to": {"box2"}}, 400, "vaultwarden can't be moved to box2"},
-			{"move: another app's name to confirm", move, url.Values{"app": {"imagetools"}, "to": {"nas"}, "confirm": {"vaultwarden"}}, 400, "takes the name of the app being moved (imagetools)"},
-			{"move: a flag to confirm", move, url.Values{"app": {"imagetools"}, "to": {"nas"}, "confirm": {"imagetools --source-gone"}}, 400, "nothing was started"},
-			{"move: a snapshot that is a flag", move, url.Values{"app": {"imagetools"}, "to": {"nas"}, "snapshot": {"--latest"}}, 400, "snapshot ID"},
-			{"move: the snapshot called latest", move, url.Values{"app": {"imagetools"}, "to": {"nas"}, "snapshot": {"latest"}}, 400, "snapshot ID"},
-			{"move: a snapshot of two words", move, url.Values{"app": {"imagetools"}, "to": {"nas"}, "snapshot": {"a1a1a1a1 --source-gone"}}, 400, "snapshot ID"},
-			{"move: a snapshot with a command", move, url.Values{"app": {"imagetools"}, "to": {"nas"}, "snapshot": {"a1a1a1a1;id"}}, 400, "snapshot ID"},
-			{"move: a snapshot in capitals", move, url.Values{"app": {"imagetools"}, "to": {"nas"}, "snapshot": {"A1A1A1A1"}}, 400, "snapshot ID"},
-			{"move: a snapshot that is a path", move, url.Values{"app": {"imagetools"}, "to": {"nas"}, "snapshot": {"../a1a1a1a1"}}, 400, "snapshot ID"},
-			{"move: too short a snapshot", move, url.Values{"app": {"imagetools"}, "to": {"nas"}, "snapshot": {"a1a1"}}, 400, "snapshot ID"},
-
-			{"old copy: not an app", old, url.Values{"app": {"etc"}, "confirm": {"etc"}}, 400, "unknown app"},
-			{"old copy: an app that has none", old, url.Values{"app": {"imagetools"}, "confirm": {"imagetools"}}, 409, "no old copy of imagetools"},
-			{"old copy: nothing typed", old, url.Values{"app": {"vaultwarden"}}, 403, "Type bin-vaultwarden to confirm"},
-			{"old copy: the app's name, which isn't the word", old, url.Values{"app": {"vaultwarden"}, "confirm": {"vaultwarden"}}, 403, "nothing was deleted"},
-			{"old copy: another app's word", old, url.Values{"app": {"vaultwarden"}, "confirm": {"bin-it-tools"}}, 403, "nothing was deleted"},
-			{"old copy: in capitals", old, url.Values{"app": {"vaultwarden"}, "confirm": {"BIN-VAULTWARDEN"}}, 403, "nothing was deleted"},
-			{"old copy: the word and more", old, url.Values{"app": {"vaultwarden"}, "confirm": {"bin-vaultwarden --unreachable"}}, 403, "nothing was deleted"},
+			{"move: nowhere", move, url.Values{}, 400, "Choose where to move the apps"},
+			{"move: a place that is a flag", move, url.Values{"to": {"--source-gone"}}, 400, "Choose where to move the apps"},
+			{"move: a place of two words", move, url.Values{"to": {"nas --source-gone"}}, 400, "Choose where to move the apps"},
+			{"move: a place with a command", move, url.Values{"to": {"nas;reboot"}}, 400, "Choose where to move the apps"},
+			{"move: a place with a substitution", move, url.Values{"to": {"$(id)"}}, 400, "Choose where to move the apps"},
+			{"move: a place that is a path", move, url.Values{"to": {"../nas"}}, 400, "Choose where to move the apps"},
+			{"move: a place in capitals", move, url.Values{"to": {"NAS"}}, 400, "Choose where to move the apps"},
+			{"move: a place with a line break", move, url.Values{"to": {"nas\n--source-gone"}}, 400, "Choose where to move the apps"},
+			{"move: a machine that isn't registered", move, url.Values{"to": {"attic"}}, 400, "The apps can't be moved to attic"},
+			{"move: a lost server, with the apps at home", move, url.Values{"to": {"homeserver"}, "gone": {"1"}}, 400, "Leaving a lost server behind"},
+			{"move: a lost server, to another one", move, url.Values{"to": {"nas"}, "gone": {"1"}}, 400, "Leaving a lost server behind"},
+			{"move: a flag to confirm", move, url.Values{"to": {"nas"}, "confirm": {"nas --source-gone"}}, 400, "nothing was started"},
+			{"move: a command to confirm", move, url.Values{"to": {"nas"}, "confirm": {"$(id)"}}, 400, "nothing was started"},
 
 			{"add: no name", add, url.Values{"target": {"ops@nas.example.net"}}, 400, "a server's name is"},
 			{"add: a name in capitals", add, url.Values{"name": {"NAS"}, "target": {"ops@nas.example.net"}}, 400, "a server's name is"},
@@ -438,20 +375,20 @@ func TestAppsMoveForms(t *testing.T) {
 		for _, missing := range []string{"remote access", "the token"} {
 			remoteAccess(t, repo, missing != "remote access")
 			serversTokenStored(t, repo, missing != "the token")
-			if resp, body := d.post(move, url.Values{"app": {"imagetools"}, "to": {"nas"}}); resp.StatusCode != 400 || !strings.Contains(body, "can't be moved to nas") {
+			if resp, body := d.post(move, url.Values{"to": {"nas"}}); resp.StatusCode != 400 || !strings.Contains(body, "can't be moved to nas") {
 				t.Errorf("without %s, a move to nas: %d %q", missing, resp.StatusCode, body)
 			}
 		}
 		remoteAccess(t, repo, true)
 		serversTokenStored(t, repo, true)
 		// Opened as a page, each of them leads back to Apps.
-		for _, path := range []string{move, old, add, check, remove, "/admin/apps/token"} {
+		for _, path := range []string{move, add, check, remove, "/admin/apps/token"} {
 			if resp, _ := d.get(path); resp.StatusCode != 303 || resp.Header.Get("Location") != "/admin/apps" {
 				t.Errorf("GET %s = %d to %q, want a redirect to the page", path, resp.StatusCode, resp.Header.Get("Location"))
 			}
 		}
 		// From another site, none of them is listened to.
-		for _, path := range []string{move, old, add, check, remove, "/admin/apps/token"} {
+		for _, path := range []string{move, add, check, remove, "/admin/apps/token"} {
 			if resp, _ := d.do("POST", path, url.Values{"app": {"imagetools"}, "to": {"nas"}, "name": {"nas"}, "value": {serversToken}},
 				map[string]string{"Origin": "https://evil.example"}); resp.StatusCode != 403 {
 				t.Errorf("POST %s from another site = %d, want 403", path, resp.StatusCode)
@@ -473,20 +410,15 @@ func TestAppsMoveForms(t *testing.T) {
 			title      string
 			args       []string
 		}{
-			{"move to a machine, with a fresh backup", "/admin/apps/move", url.Values{"app": {"imagetools"}, "to": {"nas"}, "snapshot": {""}},
-				"apps-move", "Move imagetools to nas", []string{"apps", "move", "imagetools", "--to", "nas"}},
-			{"move to the VPS", "/admin/apps/move", url.Values{"app": {"imagetools"}, "to": {"vps"}},
-				"apps-move", "Move imagetools to vps", []string{"apps", "move", "imagetools", "--to", "vps"}},
-			{"move with an older snapshot", "/admin/apps/move", url.Values{"app": {"imagetools"}, "to": {"box2"}, "snapshot": {" " + snap + "\n"}},
-				"apps-move", "Move imagetools to box2", []string{"apps", "move", "imagetools", "--to", "box2", "--snapshot", snap}},
-			{"move back home", "/admin/apps/move", url.Values{"app": {"vaultwarden"}, "to": {"homeserver"}, "latest": {"1"}, "source-gone": {"1"}},
-				"apps-move", "Move vaultwarden to this server", []string{"apps", "move", "vaultwarden", "--to", "homeserver"}},
-			{"move again after a run asked for the app's name", "/admin/apps/move", url.Values{"app": {"imagetools"}, "to": {"nas"}, "confirm": {" imagetools\n"}},
-				"apps-move", "Move imagetools to nas", []string{"apps", "move", "imagetools", "--to", "nas", "--confirm", "imagetools"}},
-			{"move back to the old copy on a machine, from a snapshot", "/admin/apps/move", url.Values{"app": {"it-tools"}, "to": {"nas"}, "snapshot": {"a1a1a1a1"}},
-				"apps-move", "Move it-tools to nas", []string{"apps", "move", "it-tools", "--to", "nas", "--snapshot", "a1a1a1a1"}},
-			{"delete an old copy: the word as hsctl has it, however it was typed", "/admin/apps/remove-old", url.Values{"app": {"vaultwarden"}, "confirm": {"  bin-vaultwarden\n"}, "unreachable": {"1"}},
-				"apps-remove-old", "Delete the old copy of vaultwarden", []string{"apps", "remove-old", "vaultwarden", "--confirm", "bin-vaultwarden"}},
+			{"move to a machine", "/admin/apps/move", url.Values{"to": {"nas"}, "app": {"imagetools"}, "snapshot": {"a1a1a1a1"}},
+				"apps-move", "Move the apps to nas", []string{"apps", "move", "--to", "nas"}},
+			{"move to the VPS", "/admin/apps/move", url.Values{"to": {"vps"}},
+				"apps-move", "Move the apps to vps", []string{"apps", "move", "--to", "vps"}},
+			{"finish a move home", "/admin/apps/move", url.Values{"to": {"homeserver"}},
+				"apps-move", "Move the apps to this server", []string{"apps", "move", "--to", "homeserver"}},
+			{"move again after a run asked for a word", "/admin/apps/move", url.Values{"to": {"nas"}, "confirm": {" box2\n"}},
+				"apps-move", "Move the apps to nas", []string{"apps", "move", "--to", "nas", "--confirm", "box2"}},
+
 			{"add a machine", "/admin/apps/server/add", url.Values{"name": {"attic"}, "target": {"ops@nas.example.net"}, "port": {""}},
 				"server-add", "Add the machine attic", []string{"server", "add", "attic", "ops@nas.example.net"}},
 			{"add a machine by address, on a port", "/admin/apps/server/add", url.Values{"name": {"box-3"}, "target": {"_svc@192.168.1.20"}, "port": {" 2222 "}},
@@ -523,7 +455,7 @@ func TestAppsMoveForms(t *testing.T) {
 		}
 		defer lock.Release()
 		before := len(jr.started)
-		if resp, body := d.post("/admin/apps/move", url.Values{"app": {"imagetools"}, "to": {"nas"}}); resp.StatusCode != 409 || !strings.Contains(body, "a backup") {
+		if resp, body := d.post("/admin/apps/move", url.Values{"to": {"nas"}}); resp.StatusCode != 409 || !strings.Contains(body, "a backup") {
 			t.Errorf("a move during a backup: %d %q", resp.StatusCode, body)
 		}
 		if resp, _ := d.post("/admin/apps/token", url.Values{"value": {serversToken}}); resp.StatusCode != 303 {
@@ -624,31 +556,32 @@ func TestAppsMoveReal(t *testing.T) {
 	d.login()
 	remoteAccess(t, repo, true)
 	serversTokenStored(t, repo, true)
-	const state = `{"servers":{"nas":{"host":"127.0.0.1","user":"ops","port":1}},"apps":{"it-tools":{"on":"homeserver","previous":"nas","moved_at":"2026-12-01T10:00:00Z"}}}`
+	const state = `{"servers":{"nas":{"host":"127.0.0.1","user":"ops","port":1}},"apps":{"vaultwarden":{"on":"nas"},"it-tools":{"on":"nas"},"imagetools":{"on":"nas"}}}`
 	itest.WriteFile(t, repo.Root, "infra/state/apps.json", state)
+	// The backups are where a server reaches them too: what a move to or from one asks for first.
+	itest.WriteFile(t, repo.Root, "backup.conf", "RESTIC_REPO=s3:https://s3.example.org/bucket/homeserver\n")
 
 	_, page := d.get("/admin/apps")
 	for _, want := range []string{
-		"Utilities: kept on nas since 1 Dec 2026, ", "Delete the stopped copy of it-tools on nas", "Type <code>it-tools</code> to confirm",
-		"<code>ops@127.0.0.1:1</code>", "the old copy of it-tools is kept there",
-		`<option value="it-tools" data-to="nas">`, `<option value="vaultwarden" data-to="nas">`,
+		"They run on <b>nas</b>: Passwords, ", "<code>ops@127.0.0.1:1</code>", "vaultwarden runs there",
+		`<option value="homeserver">This server</option>`, "<b>nas is gone for good</b>",
 	} {
 		if !strings.Contains(page, want) {
-			t.Errorf("the page lacks %q:\n%s", want, oldPanel.FindString(page)+movePanel.FindString(page))
+			t.Errorf("the page lacks %q:\n%s", want, movePanel.FindString(page))
 		}
-	}
-	if resp, body := d.post("/admin/apps/remove-old", url.Values{"app": {"it-tools"}, "confirm": {"nas"}}); resp.StatusCode != 403 || !strings.Contains(body, "Type it-tools to confirm") {
-		t.Errorf("deleting the old copy with the wrong word: %d %q", resp.StatusCode, body)
 	}
 	for _, c := range []struct {
 		name, path string
 		form       url.Values
 		cmd, say   string
 	}{
-		{"move", "/admin/apps/move", url.Values{"app": {"imagetools"}, "to": {"nas"}}, "apps move imagetools --to nas", "can't log in to nas"},
-		{"delete the old copy", "/admin/apps/remove-old", url.Values{"app": {"it-tools"}, "confirm": {"it-tools"}}, "apps remove-old it-tools --confirm it-tools", "can't log in to nas"},
+		{"move home", "/admin/apps/move", url.Values{"to": {"homeserver"}}, "apps move --to homeserver", "can't log in to nas"},
+		// (The snapshot they'd come back as is looked up before the word is asked for; this box has no backups.)
+		{"move home without the server", "/admin/apps/move", url.Values{"to": {"homeserver"}, "gone": {"1"}},
+			"apps move --to homeserver --source-gone", "no backup password"},
+		{"finish a move there", "/admin/apps/move", url.Values{"to": {"nas"}}, "apps move --to nas", "can't be reached"},
 		{"check", "/admin/apps/server/check", url.Values{"name": {"nas"}}, "server check nas", "can't log in to nas"},
-		{"remove", "/admin/apps/server/remove", url.Values{"name": {"nas"}}, "server remove nas", "nas is still in use: the old copy of it-tools is kept there"},
+		{"remove", "/admin/apps/server/remove", url.Values{"name": {"nas"}}, "server remove nas", "nas is still in use: vaultwarden runs there"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			st := d.waitJob(d.startJob(c.path, c.form))
@@ -662,53 +595,5 @@ func TestAppsMoveReal(t *testing.T) {
 				t.Errorf("hsctl's records changed:\n%s", got)
 			}
 		})
-	}
-}
-
-// TestAppsMoveOverUnsavedCopy: an app whose old copy holds data no backup has is only moved back
-// over that copy once its name was typed, and the page says why.
-func TestAppsMoveOverUnsavedCopy(t *testing.T) {
-	itest.NeedDocker(t)
-	repo := configured(t)
-	d := newDash(t, repo, nil)
-	d.login()
-	remoteAccess(t, repo, true)
-	serversTokenStored(t, repo, true)
-	jr := &fakeJobs{}
-	d.s.Jobs = jr
-	d.s.Move = &fakeMover{servers: []relocate.ServerStatus{server("nas", "ops", "nas.example.net", 0)},
-		apps: map[string]relocate.Placement{"it-tools": {On: "homeserver", Previous: "nas", Unsaved: true}}}
-
-	_, page := d.get("/admin/apps")
-	for _, want := range []string{"holds what was written to the app there", `name="confirm" placeholder="(usually empty)" autocomplete="off" style`, "To go ahead, type <code>it-tools</code>"} {
-		if !strings.Contains(page, want) {
-			t.Errorf("the page lacks %q:\n%s", want, oldPanel.FindString(page)+movePanel.FindString(page))
-		}
-	}
-	for _, typed := range []string{"", "nas", "IT-TOOLS", "it-tools --source-gone"} {
-		resp, body := d.post("/admin/apps/move", url.Values{"app": {"it-tools"}, "to": {"nas"}, "confirm": {typed}})
-		if resp.StatusCode != 403 || !strings.Contains(body, "holds data no backup has") || !strings.Contains(body, "nothing was started") {
-			t.Errorf("move back with %q typed: %d %q", typed, resp.StatusCode, body)
-		}
-	}
-	if len(jr.started) != 0 {
-		t.Fatalf("a refused move started a job: %+v", jr.started)
-	}
-	if resp, body := d.post("/admin/apps/move", url.Values{"app": {"it-tools"}, "to": {"nas"}, "confirm": {" it-tools "}}); resp.StatusCode != 200 {
-		t.Fatalf("the confirmed move: %d %q", resp.StatusCode, body)
-	}
-	if want := []string{"apps", "move", "it-tools", "--to", "nas", "--confirm", "it-tools"}; len(jr.started) != 1 || !slices.Equal(jr.started[0].args, want) {
-		t.Errorf("started %+v, want %v", jr.started, want)
-	}
-	// Another app's move asks for nothing, and takes no name but its own.
-	jr.started = nil
-	if resp, body := d.post("/admin/apps/move", url.Values{"app": {"imagetools"}, "to": {"nas"}, "confirm": {"it-tools"}}); resp.StatusCode != 400 || len(jr.started) != 0 {
-		t.Fatalf("another app's move with this app's name typed: %d %q, started %+v", resp.StatusCode, body, jr.started)
-	}
-	if resp, body := d.post("/admin/apps/move", url.Values{"app": {"imagetools"}, "to": {"nas"}}); resp.StatusCode != 200 {
-		t.Fatalf("another app's move: %d %q", resp.StatusCode, body)
-	}
-	if want := []string{"apps", "move", "imagetools", "--to", "nas"}; len(jr.started) != 1 || !slices.Equal(jr.started[0].args, want) {
-		t.Errorf("started %+v, want %v", jr.started, want)
 	}
 }

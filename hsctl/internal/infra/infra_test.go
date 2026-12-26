@@ -330,6 +330,41 @@ func TestTokensStayWithTheirRoot(t *testing.T) {
 	}
 }
 
+// An app server's runs mount its own state folder, with its provider's keys: no other server's
+// state, so a teardown of one never sees another.
+func TestAppServerState(t *testing.T) {
+	itest.NeedDocker(t)
+	repo := checkout(t)
+	itest.WriteFile(t, repo.Path(infra.Folder), ".env", "HS_PROVIDER=aws\nHS_STATE=servers/aws/media\n")
+	itest.WriteFile(t, repo.Path(infra.Folder, "state", "aws"), infra.KeysFile, "AWS_ACCESS_KEY_ID='secret-id'\n")
+	out := itest.Docker(t, "compose", "--project-directory", repo.Path(infra.Folder), "config", "--format", "json")
+	var cfg struct {
+		Services map[string]struct {
+			Environment map[string]*string                `json:"environment"`
+			Volumes     []struct{ Source, Target string } `json:"volumes"`
+		} `json:"services"`
+	}
+	if err := json.Unmarshal([]byte(out), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	vps := cfg.Services["vps"]
+	if v := vps.Environment["AWS_ACCESS_KEY_ID"]; v == nil || *v != "secret-id" {
+		t.Errorf("the app server's run doesn't get its provider's keys: %v", v)
+	}
+	for _, v := range vps.Volumes {
+		switch v.Target {
+		case "/state":
+			if want := repo.Path(infra.Folder, "state", "servers", "aws", "media"); v.Source != want {
+				t.Errorf("the app server's run mounts state %s, want %s", v.Source, want)
+			}
+		case "/work":
+			if filepath.Base(v.Source) != "aws" {
+				t.Errorf("the app server's run mounts code %s, want its provider's", v.Source)
+			}
+		}
+	}
+}
+
 // A provider someone added, made of Terraform's built-in terraform_data so no account is needed:
 // its code is planned, applied and torn down like the ones that come with the repo, it gets its
 // keys and only its keys, and its lock file is written the first time it runs.
@@ -349,6 +384,10 @@ variable "plan" {
 variable "name" { type = string }
 variable "ssh_public_key" { type = string }
 variable "ssh_from" { type = list(string) }
+variable "role" {
+  type    = string
+  default = "control-plane"
+}
 
 # The key reaches the code as the environment variable its manifest names.
 variable "token" {
@@ -396,6 +435,46 @@ output "authed" { value = terraform_data.box.output.authed }
 	if err != nil || out["ipv4"] != "203.0.113.9" || out["name"] != "homeserver-netbird" || out["authed"] != true {
 		t.Fatalf("outputs = %v, %v", out, err)
 	}
+
+	// A server for apps at the same provider has a state of its own beside the control plane's: made
+	// and torn down without touching it, with the provider's keys all the same.
+	var ce *infra.ConfirmError
+	apps := infra.ServerRoot("mine", "media")
+	if got, want := r.StateDir(apps), repo.Path(infra.Folder, "state", "servers", "mine", "media"); got != want {
+		t.Errorf("the app server's state is in %s, want %s", got, want)
+	}
+	if r.Applied(apps) {
+		t.Fatal("an app server that was never made counts as standing")
+	}
+	vars["name"], vars["role"] = "homeserver-apps-media", "apps"
+	if plan, err = r.Plan(apps, vars); err != nil {
+		t.Fatal(err)
+	}
+	if got := plan.Sentences(); !slices.Equal(got, []string{"Create the box at Mine"}) {
+		t.Errorf("the app server's plan reads %q (the control plane's box must not be in it)", got)
+	}
+	if err := r.Apply(apps, ""); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := r.Outputs(apps); err != nil || out["name"] != "homeserver-apps-media" || out["authed"] != true {
+		t.Fatalf("the app server's outputs = %v, %v", out, err)
+	}
+	if !r.Applied(apps) || !r.Applied("mine") {
+		t.Fatalf("both servers stand: apps %v, control plane %v", r.Applied(apps), r.Applied("mine"))
+	}
+	if plan, err = r.PlanDestroy(apps); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Apply(apps, "mine"); !errors.As(err, &ce) || ce.Want != "media" {
+		t.Fatalf("tearing the app server down asks for its own name, got %v", err)
+	}
+	if err := r.Apply(apps, "media"); err != nil {
+		t.Fatal(err)
+	}
+	if r.Applied(apps) || !r.Applied("mine") {
+		t.Fatalf("after the app server's teardown: apps %v (want false), control plane %v (want true)", r.Applied(apps), r.Applied("mine"))
+	}
+
 	// Tearing it down deletes the server, so it has to be confirmed: by the server's name when the
 	// resource has one, else (as here) by the provider's.
 	if plan, err = r.PlanDestroy("mine"); err != nil {
@@ -404,7 +483,6 @@ output "authed" { value = terraform_data.box.output.authed }
 	if got := plan.Sentences(); !slices.Equal(got, []string{"Delete the box at Mine and everything on it"}) {
 		t.Errorf("the teardown reads %q", got)
 	}
-	var ce *infra.ConfirmError
 	if err := r.Apply("mine", "yes"); !errors.As(err, &ce) || ce.Want != "mine" {
 		t.Fatalf("tearing down without the name = %v", err)
 	}
@@ -551,10 +629,17 @@ func TestRoots(t *testing.T) {
 		{infra.NetBird, false, "infra/netbird"},
 		{"aws", true, "infra/providers/aws"},
 		{"my-cloud", true, "infra/providers/my-cloud"},
+		{infra.ServerRoot("aws", "media"), true, "infra/providers/aws (the server media)"},
 	} {
 		if c.root.IsProvider() != c.provider || c.root.Path() != c.path {
 			t.Errorf("%s: IsProvider %v, Path %q; want %v, %q", c.root, c.root.IsProvider(), c.root.Path(), c.provider, c.path)
 		}
+	}
+	if r := infra.ServerRoot("aws", "media"); r.Provider() != "aws" || r.Server() != "media" {
+		t.Errorf("ServerRoot: provider %q, server %q", r.Provider(), r.Server())
+	}
+	if r := infra.Root("aws"); r.Provider() != "aws" || r.Server() != "" {
+		t.Errorf("a control plane's root: provider %q, server %q", r.Provider(), r.Server())
 	}
 }
 

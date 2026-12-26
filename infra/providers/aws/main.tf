@@ -1,11 +1,12 @@
-# The AWS provider for the control plane's VPS (see ../README.md for what a provider has to offer):
-# the VPS the NetBird control plane runs on when it isn't on the homeserver, as an AWS Lightsail
-# instance with a static IP and a firewall that opens only what devices need. Lightsail rather
+# The AWS provider (see ../README.md for what a provider has to offer): an AWS Lightsail instance
+# with a static IP and a firewall that opens only what is needed. It makes the VPS the NetBird
+# control plane runs on when it isn't on the homeserver (role control-plane), or a server hsctl
+# moves apps to (role apps), which opens nothing to the internet: its apps are reached over the VPN. Lightsail rather
 # than EC2: a fixed monthly price that includes the public IPv4 and a data-transfer allowance (3 TB
 # on the default plan), which matters because relayed VPN traffic flows through this box.
 #
 # The box holds no tokens and no hsctl: hsctl on the homeserver creates it here, then copies the
-# control-plane bundle onto it over SSH.
+# control-plane bundle or the apps onto it over SSH.
 #
 # Auth: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY of an IAM user limited to Lightsail.
 
@@ -50,6 +51,17 @@ variable "name" {
   }
 }
 
+variable "role" {
+  description = "What the server is for: control-plane (NetBird's public listener, so 443/tcp and 3478/udp are open to everyone) or apps (a server hsctl moves apps to: only SSH from the homeserver is open)."
+  type        = string
+  default     = "control-plane"
+
+  validation {
+    condition     = contains(["control-plane", "apps"], var.role)
+    error_message = "role is control-plane or apps."
+  }
+}
+
 variable "plan" {
   description = "The Lightsail plan. small_3_0: 2 vCPU, 2 GB, 60 GB disk, 3 TB transfer, public IPv4."
   type        = string
@@ -90,11 +102,25 @@ variable "ssh_from" {
 
 locals {
   availability_zone = var.availability_zone != "" ? var.availability_zone : "${var.region}a"
+  control_plane     = var.role == "control-plane"
+  # An app server gets hsctl's key from its first-boot script rather than a key pair here, so no
+  # two of hsctl's servers depend on importing the same public key twice.
+  first_boot = local.control_plane ? file("${path.module}/launch.sh") : join("\n", [
+    templatefile("${path.module}/apps-key.sh.tftpl", { ssh_public_key = var.ssh_public_key }),
+    file("${path.module}/launch.sh"),
+  ])
 }
 
 resource "aws_lightsail_key_pair" "hsctl" {
+  count      = local.control_plane ? 1 : 0
   name       = "${var.name}-hsctl"
   public_key = var.ssh_public_key
+}
+
+# The key pair was a single resource before app servers: the control plane's state keeps it.
+moved {
+  from = aws_lightsail_key_pair.hsctl
+  to   = aws_lightsail_key_pair.hsctl[0]
 }
 
 resource "aws_lightsail_instance" "control_plane" {
@@ -102,10 +128,11 @@ resource "aws_lightsail_instance" "control_plane" {
   availability_zone = local.availability_zone
   blueprint_id      = var.blueprint
   bundle_id         = var.plan
-  key_pair_name     = aws_lightsail_key_pair.hsctl.name
+  # An app server's: Lightsail's default key pair, which hsctl never uses (see first_boot).
+  key_pair_name = one(aws_lightsail_key_pair.hsctl[*].name)
   # IPv4 only: the public record is an A record, and nothing should listen where it isn't asked to.
   ip_address_type = "ipv4"
-  user_data       = file("${path.module}/launch.sh")
+  user_data       = local.first_boot
 
   lifecycle {
     # Lightsail can only apply these by replacing the server, which would wipe the control plane.
@@ -130,20 +157,17 @@ resource "aws_lightsail_static_ip_attachment" "control_plane" {
 resource "aws_lightsail_instance_public_ports" "control_plane" {
   instance_name = aws_lightsail_instance.control_plane.name
 
-  # NetBird's public listener: device connections, relay over WebSocket, login pages.
-  port_info {
-    protocol  = "tcp"
-    from_port = 443
-    to_port   = 443
-    cidrs     = ["0.0.0.0/0"]
-  }
-
-  # STUN, so devices learn their public address and can connect directly.
-  port_info {
-    protocol  = "udp"
-    from_port = 3478
-    to_port   = 3478
-    cidrs     = ["0.0.0.0/0"]
+  # The control plane only: NetBird's public listener (device connections, relay over WebSocket,
+  # login pages) on 443/tcp, and STUN on 3478/udp, so devices learn their public address and can
+  # connect directly. An app server answers over the VPN alone, which needs nothing open here.
+  dynamic "port_info" {
+    for_each = local.control_plane ? { tcp = 443, udp = 3478 } : {}
+    content {
+      protocol  = port_info.key
+      from_port = port_info.value
+      to_port   = port_info.value
+      cidrs     = ["0.0.0.0/0"]
+    }
   }
 
   # SSH for hsctl, from the homeserver only, and for Lightsail's browser console (the break-glass

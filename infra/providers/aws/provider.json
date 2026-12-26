@@ -87,6 +87,7 @@
     }
   ],
   "default_plan": "small_3_0",
+  "app_servers": true,
   "live": {
     "regions": {
       "url": "https://lightsail.us-east-1.amazonaws.com/",

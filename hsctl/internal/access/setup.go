@@ -122,7 +122,7 @@ func (s *Service) Setup(o SetupOptions) error {
 			// Its setup has to be finished where it is (its server was torn down, say): apps on
 			// other servers are reached over this VPN, and another place would start a new one.
 			return fmt.Errorf("%s runs on another server and is reached over the VPN of the control plane on the %s, whose setup isn't finished. "+
-				"Finish it there (hsctl controlplane setup --on %s), or bring every app home first (sudo hsctl apps move <app> --to homeserver)",
+				"Finish it there (hsctl controlplane setup --on %s), or bring every app home first (sudo hsctl apps move --to homeserver)",
 				s.movedWords(st.Names), was, was)
 		}
 		if !st.Unfinished || st.Previous != "" {
@@ -136,7 +136,7 @@ func (s *Service) Setup(o SetupOptions) error {
 	} else if was != "" && was != c.ControlPlane {
 		if names := s.LoadState().Names; len(names) > 0 {
 			return fmt.Errorf("%s runs on another server and is reached over the VPN that a rebuild replaces. "+
-				"Bring every app home first (hsctl apps where; sudo hsctl apps move <app> --to homeserver)", s.movedWords(names))
+				"Bring every app home first (hsctl apps where; sudo hsctl apps move --to homeserver)", s.movedWords(names))
 		}
 		// A rebuild keeps one old place, the one it leaves, and never takes an old copy's data up
 		// again: one still kept from an earlier move or rebuild would be forgotten where it stands —
@@ -164,7 +164,7 @@ func (s *Service) Setup(o SetupOptions) error {
 		before.NetBirdDomain != "" && before.NetBirdDomain != c.NetBirdDomain {
 		if len(st.Names) > 0 {
 			return fmt.Errorf("%s runs on another server and is reached over the VPN of the control plane at %s. Under another name "+
-				"that server would be cut off from it. Bring every app home first (hsctl apps where; sudo hsctl apps move <app> --to homeserver), "+
+				"that server would be cut off from it. Bring every app home first (hsctl apps where; sudo hsctl apps move --to homeserver), "+
 				"then change the name", s.movedWords(st.Names), before.NetBirdDomain)
 		}
 		if strings.TrimSpace(o.Confirm) != RenameWord {

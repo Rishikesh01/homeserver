@@ -250,6 +250,51 @@ func TestBackupPages(t *testing.T) {
 		{"a notification address that isn't a URL", func() (int, string) {
 			return flash("/admin/backup/config", url.Values{"notify": {"ntfy.sh/x"}})
 		}, []string{"must be an http(s):// URL"}, nil},
+		{"S3 storage, its keys not stored yet", func() (int, string) {
+			return flash("/admin/backup/config", url.Values{"repo": {"s3:https://s3.example.org/bucket/homeserver"}})
+		}, []string{"Saved.", "under S3 storage keys", `<span class="tag bad">not stored</span>`, "its keys aren't stored yet"}, func() string {
+			if kv, _ := envfile.Read(repo.Path(paths.BackupConf)); kv["RESTIC_REPO"] != "s3:https://s3.example.org/bucket/homeserver" || kv["REQUIRE_MOUNT"] != "" {
+				return fmt.Sprintf("backup.conf: %v", kv)
+			}
+			return ""
+		}},
+		{"a secret key with a space in it", func() (int, string) {
+			return flash("/admin/backup/storage", url.Values{"key_id": {s3KeyID}, "secret": {"two words"}})
+		}, []string{"Not saved —"}, func() string {
+			if fsutil.Exists(repo.Path(paths.BackupEnv)) {
+				return ".backup-env was written all the same"
+			}
+			return ""
+		}},
+		{"the storage's keys, with a region", func() (int, string) {
+			// A line of the operator's own stays in the file.
+			itest.WriteFile(t, repo.Root, paths.BackupEnv, "# mine\nB2_ACCOUNT_ID=kept\n")
+			return flash("/admin/backup/storage", url.Values{"key_id": {" " + s3KeyID + " "}, "secret": {s3Secret}, "region": {"eu-central-1"}})
+		}, []string{"Saved the S3 storage keys", `<span class="tag ok">stored</span> <code>` + s3KeyID + `</code>`, "region <code>eu-central-1</code>"}, func() string {
+			kv, _ := envfile.Read(repo.Path(paths.BackupEnv))
+			if kv["AWS_ACCESS_KEY_ID"] != s3KeyID || kv["AWS_SECRET_ACCESS_KEY"] != s3Secret || kv["AWS_DEFAULT_REGION"] != "eu-central-1" || kv["B2_ACCOUNT_ID"] != "kept" {
+				return fmt.Sprintf(".backup-env: %v", kv)
+			}
+			if fi, err := os.Stat(repo.Path(paths.BackupEnv)); err != nil || fi.Mode().Perm() != 0600 {
+				return fmt.Sprintf(".backup-env's mode: %v %v", fi, err)
+			}
+			if _, page := d.get("/admin/backup"); strings.Contains(page, s3Secret) {
+				return "the page shows the secret key"
+			}
+			if strings.Contains(d.log.String(), s3Secret) {
+				return "the log shows the secret key"
+			}
+			return ""
+		}},
+		{"the region taken out, the secret left as it is", func() (int, string) {
+			return flash("/admin/backup/storage", url.Values{"key_id": {s3KeyID}, "secret": {""}, "region": {""}})
+		}, []string{"Saved the S3 storage keys"}, func() string {
+			kv, _ := envfile.Read(repo.Path(paths.BackupEnv))
+			if _, has := kv["AWS_DEFAULT_REGION"]; has || kv["AWS_SECRET_ACCESS_KEY"] != s3Secret || kv["B2_ACCOUNT_ID"] != "kept" {
+				return fmt.Sprintf(".backup-env: %v", kv)
+			}
+			return ""
+		}},
 		{"passwords that don't match", func() (int, string) {
 			return flash("/admin/backup/password", url.Values{"password": {"a-long-password-1"}, "confirm": {"a-long-password-2"}})
 		}, []string{"don&#39;t match"}, nil},

@@ -80,8 +80,8 @@ func (c *Checker) AwayNote() []string {
 	var out []string
 	for _, app := range apps {
 		out = append(out, fmt.Sprintf("%s runs on %s and is not checked or updated from here: it keeps the versions it was moved with. "+
-			"To update it, move it back (sudo hsctl apps move %s --to homeserver), update it here, and move it there again",
-			app, away[app], app))
+			"To update it, bring the apps home (sudo hsctl apps move --to homeserver), update them here, and move them there again",
+			app, away[app]))
 	}
 	return out
 }
@@ -371,8 +371,8 @@ func (c *Checker) Apply(statuses []Status, targets []string, yes bool) error {
 		for _, t := range targets {
 			st, ok := byName[t]
 			if on := c.Away()[layout.FolderFor(t)]; !ok && on != "" {
-				return fmt.Errorf("%s runs on %s: it can't be updated from here. Move it back first (sudo hsctl apps move %s --to homeserver), "+
-					"update it here, and move it there again", t, on, layout.FolderFor(t))
+				return fmt.Errorf("%s runs on %s: it can't be updated from here. Bring the apps home first (sudo hsctl apps move --to homeserver), "+
+					"update it here, and move them there again", t, on)
 			}
 			if !ok && layout.FolderFor(t) == layout.ControlPlane && !c.PlaneHere() {
 				return fmt.Errorf("%s is the control plane's, which doesn't run on this server: what is here is the stopped copy "+

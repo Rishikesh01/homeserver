@@ -161,17 +161,14 @@ const (
 func sqlDump(what string) string { return "-- " + what + "\n" + backup.PgDumpFooter + "\n" }
 
 // TestRestoreLeavesAwayAppAlone: a put-back doesn't reach an app that runs on another server —
-// not there, and not the copy of its data here, which the nightly fetch keeps. Rolled back, that
-// copy would be saved by the next backup that can't reach the app as the app's last good data.
+// not there, and not the data it left here.
 func TestRestoreLeavesAwayAppAlone(t *testing.T) {
 	p := newPutBack(t)
 	p.svc.Away = func() map[string]string { return map[string]string{"nextcloud": "nas"} }
-	// The copy here, as last night's fetch left it — and marked incomplete, as a fetch that broke off would.
-	p.live(ncDatabase, "PG_VERSION", "fetched last night")
-	p.live(ncFiles, "photo.jpg", "fetched last night")
+	// What Nextcloud left here when it moved.
+	p.live(ncDatabase, "PG_VERSION", "left at the move")
+	p.live(ncFiles, "photo.jpg", "left at the move")
 	staged := itest.WriteFile(t, p.repo.Root, paths.Staging+"/"+backup.NextcloudDumpFile, sqlDump("last night, from nas"))
-	mark := backup.IncompleteMark(p.repo, "nextcloud")
-	itest.WriteFile(t, p.repo.Root, "backups/incomplete-nextcloud", "x\n")
 	p.live(vaultData, "db.sqlite3", "today")
 	// The snapshot: a month old, from when Nextcloud still ran here.
 	p.inSnapshot(ncDatabase, "PG_VERSION", "a month ago")
@@ -185,15 +182,12 @@ func TestRestoreLeavesAwayAppAlone(t *testing.T) {
 	if got := p.read(vaultData, "db.sqlite3"); got != "a month ago" {
 		t.Errorf("Vaultwarden, which runs here, wasn't put back: %q", got)
 	}
-	if p.read(ncDatabase, "PG_VERSION") != "fetched last night" || p.read(ncFiles, "photo.jpg") != "fetched last night" ||
+	if p.read(ncDatabase, "PG_VERSION") != "left at the move" || p.read(ncFiles, "photo.jpg") != "left at the move" ||
 		p.exists(filepath.Join(p.dk.dir(ncFiles), "old.txt")) {
 		t.Errorf("the copy of Nextcloud's data here was touched: db=%q photo=%q", p.read(ncDatabase, "PG_VERSION"), p.read(ncFiles, "photo.jpg"))
 	}
 	if b, _ := os.ReadFile(staged); !strings.Contains(string(b), "last night") {
 		t.Errorf("its staged dump was touched: %q", b)
-	}
-	if !p.exists(mark) {
-		t.Error("the mark of its incomplete copy was removed, though nothing made the copy whole")
 	}
 	if len(p.dk.commands) != 0 {
 		t.Errorf("its database was rebuilt here: %v", p.dk.commands)
@@ -205,27 +199,17 @@ func TestRestoreLeavesAwayAppAlone(t *testing.T) {
 		t.Error("a restore that went through left its mark")
 	}
 
-	// The next backup can't reach nas: what it saves as Nextcloud's is still last night's.
-	p.svc.Fetch = func(string, string) error { return errors.New("nas: connection timed out") }
-	var partial *backup.ProblemsError
-	if err := p.svc.Run(); !errors.As(err, &partial) || partial.Unrestored {
-		t.Fatalf("Run = %v", err)
-	}
-	if p.read(ncFiles, "photo.jpg") != "fetched last night" {
-		t.Error("the copy isn't last night's any more")
-	}
-
 	t.Run("a vault kept whole in staging isn't put back for an away Vaultwarden", func(t *testing.T) {
 		p := newPutBack(t)
 		p.svc.Away = func() map[string]string { return map[string]string{"vaultwarden": "nas"} }
-		p.live(vaultData, "db.sqlite3", "fetched last night")
+		p.live(vaultData, "db.sqlite3", "left at the move")
 		p.live(vaultData, "rsa_key.pem", "key")
 		p.inSnapshot(caddyData, "ca.crt", "ca")
 		itest.WriteFile(t, p.target, "opt/homeserver/backups/staging/vaultwarden/db.sqlite3", "a year ago")
 		if err := p.svc.IntoVolumes(p.target); err != nil {
 			t.Fatalf("IntoVolumes: %v\n%s", err, p.out)
 		}
-		if p.read(vaultData, "db.sqlite3") != "fetched last night" || p.read(vaultData, "rsa_key.pem") != "key" {
+		if p.read(vaultData, "db.sqlite3") != "left at the move" || p.read(vaultData, "rsa_key.pem") != "key" {
 			t.Errorf("the copy of Vaultwarden's data here was replaced: %q", p.read(vaultData, "db.sqlite3"))
 		}
 	})
@@ -233,7 +217,7 @@ func TestRestoreLeavesAwayAppAlone(t *testing.T) {
 	t.Run("a snapshot with nothing for this server is refused", func(t *testing.T) {
 		p := newPutBack(t)
 		p.svc.Away = func() map[string]string { return map[string]string{"nextcloud": "nas"} }
-		p.live(ncFiles, "photo.jpg", "fetched last night")
+		p.live(ncFiles, "photo.jpg", "left at the move")
 		p.inSnapshot(ncFiles, "old.txt", "a month ago")
 		err := p.svc.IntoVolumes(p.target)
 		if err == nil || !strings.Contains(err.Error(), "nothing was changed") {
@@ -324,35 +308,9 @@ func TestRestoreBrokenOffHoldsPrune(t *testing.T) {
 	}
 }
 
-// TestPruneByHandWaitsForIncompleteCopy: while the copy of an away app here is marked incomplete
-// the newest snapshots leave the app out, so the older ones aren't pruned by hand either.
-func TestPruneByHandWaitsForIncompleteCopy(t *testing.T) {
-	p := newPutBack(t)
-	itest.WriteFile(t, p.repo.Root, paths.BackupConf, "RESTIC_REPO=/mnt/repo\nREPLICA_REPO=/mnt/replica\n")
-	itest.WriteFile(t, p.repo.Root, "backups/incomplete-nextcloud", "x\n")
-	if err := p.svc.Forget(); err == nil || !strings.Contains(err.Error(), "nextcloud") {
-		t.Errorf("Forget = %v", err)
-	}
-	if err := p.svc.Replicate(); err != nil {
-		t.Errorf("Replicate = %v", err)
-	}
-	if len(p.rs.ran("copy")) != 1 || len(p.rs.ran("forget")) != 0 {
-		t.Errorf("the copy must go off-site, unpruned: %v", p.rs.runs)
-	}
-	if !strings.Contains(p.out.String(), "the replica was NOT pruned") {
-		t.Errorf("Replicate didn't say it held the prune back:\n%s", p.out)
-	}
-	if err := os.Remove(backup.IncompleteMark(p.repo, "nextcloud")); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.svc.Forget(); err != nil || len(p.rs.ran("forget")) != 1 {
-		t.Errorf("Forget with no mark = %v, %v", err, p.rs.runs)
-	}
-}
-
 // TestRestoreNeedsAppsState: a snapshot that records an app on another server isn't put back on
 // a box that has no record of it (a rebuilt machine) — it would start the app here, on the copy
-// kept for the backups, and stop fetching the real one.
+// it left here, beside the one that runs on its server.
 func TestRestoreNeedsAppsState(t *testing.T) {
 	const recorded = `{"servers":{"nas":{"host":"10.0.0.9","user":"me"}},"apps":{"nextcloud":{"on":"nas","previous":"homeserver"}}}`
 	cases := []struct {
@@ -530,53 +488,5 @@ func TestConsistentCopyThatFails(t *testing.T) {
 				t.Errorf("staged = %v, live one excluded = %v, want %v: %v", staged, excluded, tc.wantStaged, p.rs.runs)
 			}
 		})
-	}
-}
-
-// TestCopyThatMayBeTheAppIsBackedUpAsHere: an app recorded on a server whose copy here may be the
-// app itself (a move home cut off after it was started here) is backed up as an app at home is:
-// its database dumped here, not the dump fetched from its server before the move, which a restore
-// would lay over what was written here since. The mark left by the move that filled the copy
-// doesn't keep it out; old snapshots are kept until the move is finished.
-func TestCopyThatMayBeTheAppIsBackedUpAsHere(t *testing.T) {
-	p := newPutBack(t)
-	itest.WriteFile(t, p.repo.Root, paths.BackupConf, "RESTIC_REPO=/mnt/repo\n")
-	p.live(ncDatabase, "PG_VERSION", "18")
-	p.live(ncFiles, "a.txt", "written here since the move")
-	p.live(caddyData, "ca.crt", "x")
-	stagedDump := p.repo.Path(paths.Staging, backup.NextcloudDumpFile)
-	itest.WriteFile(t, p.repo.Root, filepath.Join(paths.Staging, backup.NextcloudDumpFile), sqlDump("fetched from nas before the move"))
-	itest.WriteFile(t, p.repo.Root, "backups/incomplete-nextcloud", "x\n")
-	p.dk.running = map[string]bool{"nextcloud-db": true}
-	p.dk.dump = sqlDump("dumped here tonight")
-	p.svc.Away = func() map[string]string { return map[string]string{"nextcloud": "nas"} }
-	whole := true
-	p.svc.Fetch = func(string, string) error {
-		return &backup.HereCopyError{Err: errors.New("a move of nextcloud to homeserver was broken off"), Whole: whole}
-	}
-
-	var partial *backup.ProblemsError
-	if err := p.svc.Run(); !errors.As(err, &partial) || !slices.Contains(partial.Stale, "nextcloud") ||
-		!strings.Contains(err.Error(), "has the copy of it on this server as it is now") {
-		t.Fatalf("Run = %v", err)
-	}
-	if got := itest.ReadFile(stagedDump); got != sqlDump("dumped here tonight") {
-		t.Errorf("the staged dump is %q", got)
-	}
-	if !strings.Contains(p.rs.ran("backup")[0], p.dk.dir(ncFiles)) {
-		t.Errorf("the copy here was left out: %v", p.rs.runs)
-	}
-	if got := p.rs.ran("forget"); len(got) != 0 {
-		t.Errorf("pruned while the move is unfinished: %v", got)
-	}
-
-	// A copy that may not be whole is left out, as ever.
-	whole = false
-	p.rs.runs = nil
-	if err := p.svc.Run(); !errors.As(err, &partial) || !strings.Contains(err.Error(), "is NOT in this snapshot") {
-		t.Fatalf("Run = %v", err)
-	}
-	if strings.Contains(p.rs.ran("backup")[0], p.dk.dir(ncFiles)) {
-		t.Errorf("an incomplete copy went into the snapshot: %v", p.rs.runs)
 	}
 }

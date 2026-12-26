@@ -24,7 +24,7 @@ password: [Security](security.md#changing-passwords).
 | Page | Address | What you do there |
 |---|---|---|
 | **Overview** | `/admin` | See the server's health and the containers; start, restart and stop the apps; shut the server down |
-| **Apps** | `/admin/apps` | Switch an app off or on. Its data is kept. Move an app to another server and back |
+| **Apps** | `/admin/apps` | Switch an app off or on. Its data is kept. Move the apps to another server and back |
 | **Updates** | `/admin/updates` | Check for newer app versions and apply them |
 | **Backups** | `/admin/backup` | Set up backups, run and check them, restore |
 | **Drives** | `/admin/devices` | See attached disks, mount one for backups, eject |
@@ -49,22 +49,24 @@ power-off. The apps start again on the next boot unless you stopped them first.
 One switch per app, and one *Update* button per app with a newer version. Both are described
 in [Everyday use](everyday-use.md#switch-an-app-on-or-off).
 
-The Apps page also moves an app to another server. An app that runs elsewhere says so in
-its row, with its VPN address, and its switch is off limits until it is back. The rest is
-in the panel **Move an app to another server**, closed until you open it:
+The Apps page also moves the apps to another server, all together. An app that runs
+elsewhere says so in its row, with its VPN address, and its switch is off limits until it is
+back. The rest is in the panel **Move the apps to another server**, closed until you open it:
 
-- **The move form**: the app, where to, and the data to move with: a fresh backup taken
-  now, or an older snapshot. It offers only the moves that can work. What is missing is
-  said above it: remote access, the Cloudflare token for the other servers, or a machine.
-- **Servers**: the machines you registered and what is on each, with **Check** and
-  **Remove**. **Add a machine** shows the key line the machine has to accept and the
-  fingerprint of its SSH host key.
+- **The move form**: where to. While the apps are away it also has a tick for a server that
+  is gone for good, and a field for the word that move asks you to type. What is missing is
+  said above it: remote access, the
+  Cloudflare token for the other servers, or a machine.
+- **Servers**: the machines you registered, the servers this server made, and what is on
+  each, with **Check** and **Remove** (for a server it made, **Delete**, at its provider).
+  **Make a server for apps at a VPS provider** rents one with a provider's stored keys.
+  **Add a machine** shows the key line the machine has to accept and the fingerprint of its
+  SSH host key.
 - **Cloudflare token for the other servers**: stored here, never shown again.
 
-![The Apps page with an app on another server, its old copy, and the move panel](screenshots/apps-move.png)
+![The Apps page with the apps on another server and the move panel](screenshots/apps-move.png)
 
-While an app's old copy is kept, the page has an **Old copies** panel. Deleting a copy asks
-you to type a word first. See [Moving an app to another server](moving-apps.md).
+See [Moving the apps to another server](moving-apps.md).
 
 ### Backups
 
@@ -73,8 +75,8 @@ you to type a word first. See [Moving an app to another server](moving-apps.md).
 The last backup, the nightly timer and the off-site replica at a glance; then the
 destination, disk guard, retention, failure alert and repository size. Buttons: **Back up
 now**, **Initialize repo**, **List snapshots**, **Self-test backups**, **Check backups**,
-**Copy off-site**, **Prune old snapshots**. Below them are the settings form, the backup
-password form, and **Restore from a backup…**, which asks you to type `RESTORE`. See
+**Copy off-site**, **Prune old snapshots**. Below them are the settings form, the form for
+the keys of S3 storage (the secret is never shown again), the backup password form, and **Restore from a backup…**, which asks you to type `RESTORE`. See
 [Backups](backups.md) and [Restore](restore.md).
 
 ### Drives

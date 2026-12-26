@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -140,15 +141,39 @@ func (x *site) exists(path string) bool {
 	return x.m != nil && x.m.Run("test -e "+quote(path), nil, io.Discard, io.Discard) == nil
 }
 
-// deployed reports whether hsctl put the app's folder on the server: it carries hsctl's marker.
-func (x *site) deployed(app string) bool { return x.exists(folder(app) + "/" + Marker) }
+// deployed reports whether this hsctl put the app's folder on the server.
+func (x *site) deployed(app string) bool { return x.mine(folder(app)) }
+
+// mine reports whether the folder on the server carries hsctl's marker, and not that of another
+// homeserver's hsctl. (A marker that names nobody is from before they did, and counts as ours.)
+func (x *site) mine(dir string) bool {
+	owner, marked := x.owner(dir)
+	return marked && (owner == "" || owner == x.s.LoadState().ID)
+}
+
+// owner is who the marker in a folder on the server names, and whether there is a marker at all.
+func (x *site) owner(dir string) (id string, marked bool) {
+	if x.m == nil {
+		return "", false
+	}
+	var out bytes.Buffer
+	if x.m.Run("cat "+quote(dir+"/"+Marker), nil, &out, io.Discard) != nil {
+		return "", false
+	}
+	for _, line := range strings.Split(out.String(), "\n") {
+		if v, ok := strings.CutPrefix(line, ownerLine); ok {
+			return strings.TrimSpace(v), true
+		}
+	}
+	return "", true
+}
 
 // claim decides what the app's names on a destination server mean before anything is written
 // there. A folder, containers or volumes with those names that hsctl didn't put there are someone
 // else's: writing over them would destroy data hsctl knows nothing about. With hsctl's marker
-// there but no record of an old copy, they're what an interrupted move left, to be cleared first
+// there, they're what an interrupted move left, to be cleared first
 // (leftover).
-func (x *site) claim(app string, oldCopy bool) (leftover bool, err error) {
+func (x *site) claim(app string) (leftover bool, err error) {
 	if x.m == nil {
 		return false, nil // on this box the app's names are the app's
 	}
@@ -167,12 +192,16 @@ func (x *site) claim(app string, oldCopy bool) (leftover bool, err error) {
 		if len(theirs) == 0 && x.exists(folder(app)) {
 			theirs, what = []string{"~/" + folder(app)}, "a folder"
 		}
+		if _, marked := x.owner(folder(app)); marked {
+			return false, fmt.Errorf("%s already has %s, put there by the hsctl of another homeserver. A machine runs the apps of one "+
+				"homeserver: take them off it from that one first (sudo hsctl apps move --to homeserver, there)", x.name, app)
+		}
 		if len(theirs) > 0 {
 			return false, fmt.Errorf("%s already has %s that hsctl didn't put there: %s. Moving %s there would overwrite it — "+
 				"remove or rename it on that machine first", x.name, what, strings.Join(theirs, ", "), app)
 		}
 	}
-	return deployed && !oldCopy, nil
+	return deployed, nil
 }
 
 // free is how many bytes are free where the site keeps Docker's volumes.
@@ -394,7 +423,7 @@ func (s *Service) folderFiles(app string) (files map[string]string, subdirs []st
 		return nil, nil, fmt.Errorf("%s has no docker-compose.yml on this server", root)
 	}
 	files[layout.ComposeOverride] = s.override(app)
-	files[Marker] = "hsctl put this folder here when " + app + " was moved to this machine, and deletes it when the app leaves.\n"
+	files[Marker] = s.marker("hsctl put this folder here when " + app + " was moved to this machine, and deletes it when the app leaves.")
 	return files, subdirs, nil
 }
 
@@ -598,4 +627,21 @@ func tarEntry(tw *tar.Writer, path, name string, fi os.FileInfo) error {
 	// it's an extraction nobody else writes to — but a short copy must be an error, not a hang).
 	_, err = io.CopyN(tw, f, hdr.Size)
 	return err
+}
+
+// running reports whether a container runs at the site. A container that isn't there doesn't; one
+// that can't be asked about is an error, never "stopped": taken for at rest, a database that runs
+// would be copied as it is written to.
+func (x *site) running(container string) (bool, error) {
+	out, err := x.docker("", "ps", "-a", "--format", "{{.Names}}")
+	if err != nil {
+		return false, err
+	}
+	if !slices.Contains(strings.Fields(out), container) {
+		return false, nil
+	}
+	if out, err = x.docker("", "inspect", "-f", "{{.State.Status}}", container); err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(out) == "running", nil
 }

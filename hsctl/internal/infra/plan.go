@@ -56,8 +56,8 @@ func (p *Plan) Losses() []Change {
 }
 
 // Confirmation is what the operator has to type before Apply carries out a plan that loses
-// something: the name of the server it deletes or replaces, else the root's name. It's "" when
-// nothing is lost.
+// something: the name of the server it deletes or replaces, else the root's name (an app server's
+// own name for its root). It's "" when nothing is lost.
 func (p *Plan) Confirmation() string {
 	losses := p.Losses()
 	if len(losses) == 0 {
@@ -67,6 +67,9 @@ func (p *Plan) Confirmation() string {
 		if n, _ := c.Before["name"].(string); c.Type == p.Provider.Server && n != "" {
 			return n
 		}
+	}
+	if name := p.Root.Server(); name != "" {
+		return name
 	}
 	return string(p.Root)
 }

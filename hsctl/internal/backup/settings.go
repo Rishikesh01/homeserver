@@ -32,7 +32,7 @@ var ConfigFiles = []string{paths.BackupConf, paths.ResticPassword, paths.BackupE
 var SnapshotConfigFiles = []string{
 	paths.SetupConf, paths.PiholeList, paths.UIPassword, paths.Services, paths.BackupConf, paths.BackupEnv,
 	// Without it a rebuilt box takes every app for one that runs here: it would start a second
-	// copy of each moved app on the data left here, and stop fetching the real one's.
+	// copy of each moved app on the data left here, beside the one that runs on its server.
 	paths.AppsState,
 }
 
@@ -100,6 +100,14 @@ func (s *Service) Configure(opts Options) error {
 	cfg := s.Settings()
 	if opts.Repo != nil {
 		old := cfg.Repo
+		if away := s.Away(); len(away) > 0 && *opts.Repo != old {
+			// Their server backs them up into the old one, with a key for it, until it is told.
+			for _, place := range away {
+				fmt.Fprintf(s.Out, "The apps run on %s, which still backs them up into %s. Once the new repository is there "+
+					"(sudo hsctl backup init), give it to that server too: sudo hsctl apps move --to %s\n", place, old, place)
+				break
+			}
+		}
 		cfg.Repo = *opts.Repo
 		// A destination on an external-disk mountpoint gets the disk guard automatically, so a
 		// backup can't land on the system disk while the disk is unplugged.
